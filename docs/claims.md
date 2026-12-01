@@ -83,6 +83,8 @@ AGY_REAL_ACP=1 npx vitest run tests/real-usage-accounting.test.ts    # 单步/�
 
 ✅ На одном и том же активном профиле `session/new` у `agy acp` 1.5.21 объявил Hydrogen, а у отдельного ACP 1.5.2 — Neon, Carbon и Hydrogen. В отдельном ACP подтверждён выбор каждой из моделей Neon и Carbon; обе вернули запрошенный контрольный текст со статусом `end_turn`. Штатный `AntigravityAcpAdapter.discoverModels()` получил все три ID. Это наблюдение для данной установки и аккаунта, не гарантия глобальной доступности моделей.
 
+✅ В локальном журнале ACP 1.5.2 на Windows при продолжении с Carbon за сохранённым сообщением пользователя последовал `failed to construct executor: unexpected end of JSON input` из `AugmentToolDefinitionWithField → AugmentWithSummaryField → newToolManager`. DSH получил единственную текстовую строку `Agent execution error: unexpected end of JSON input`, без вызова инструментов и без статистики модели, но в ru.4 ошибочно записал `stop`. Журнал не указывает, описание какого инструмента не удалось разобрать.
+
 ## 约定
 
 - 新增对上游行为的判断时，必须在本表登记并写明证据等级；没有验证的写 ⚪，

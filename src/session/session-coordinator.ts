@@ -28,6 +28,10 @@ import {
   toolsDigest,
 } from './session-reuse.js'
 import type { SessionMapEntry, SessionStore } from './session-store.js'
+import { ACP_EXECUTOR_JSON_NOTICE } from './turn-runner.js'
+
+// В ru.4 этот сбой ACP мог сохраниться как единственный текст успешного ответа.
+const executorJsonNoticeHash = outputHash([{ type: 'text', text: ACP_EXECUTOR_JSON_NOTICE }])
 
 export interface LiveSession {
   key: string
@@ -86,6 +90,9 @@ export function evaluateRecordContinuity(
   cwd: string,
   currentAccountId?: string,
 ): { ok: true; needsConfigUpdate: boolean } | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; reason: string } {
+  if (record.outputHash === executorJsonNoticeHash) {
+    return { ok: false, kind: 'reset-fresh', reason: 'Предыдущий ход завершился ошибкой ACP. Создаём сессию заново с историей DSH.' }
+  }
   if (record.inFlight === true) {
     return { ok: false, kind: 'reset-fresh', reason: '上一轮在途时进程中断或未正常收尾，按新会话继续（历史保留）' }
   }

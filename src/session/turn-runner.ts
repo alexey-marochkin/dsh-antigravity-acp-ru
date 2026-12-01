@@ -34,6 +34,7 @@ export const AGY_TURN_ERROR = {
 } as const
 
 export const AGY_TURN_UNEXPECTED = 'AGY_UNEXPECTED'
+export const ACP_EXECUTOR_JSON_NOTICE = 'Agent execution error: unexpected end of JSON input'
 
 type FinishChunk = Extract<StreamChunk, { type: 'finish' }>
 
@@ -503,6 +504,7 @@ export class PromptTurn {
 
 export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean): string | undefined {
   if (toolCallSeen) return undefined
+  if (text.trim() === ACP_EXECUTOR_JSON_NOTICE) return `Antigravity ACP не выполнил запрос. ${ACP_EXECUTOR_JSON_NOTICE}`
   const match = /^\s*⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\n]*?)\s*$/.exec(text)
   if (match === null) return undefined
   const status = match[1] ?? ''

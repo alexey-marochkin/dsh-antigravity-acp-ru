@@ -247,6 +247,10 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect(evaluateRecordContinuity({ ...record, inFlight: true }, { ...base, reasoningEffort: effort('high'), messages: [u1, a1, u2] }, '/work', 'primary'))
       .toMatchObject({ ok: false, kind: 'reset-fresh' })
 
+    const executorFailure = { ...record, outputHash: outputHash([{ type: 'text', text: 'Agent execution error: unexpected end of JSON input' }]) }
+    expect(evaluateRecordContinuity(executorFailure, { ...base, messages: [u1, a1, u2] }, '/work', 'primary'))
+      .toMatchObject({ ok: false, kind: 'reset-fresh' })
+
     // 8. 上下文压缩（/compact）使消息条数 ≤ sentCount 且含 compact-checkpoint → reset-fresh（不得误判死）
     const compactedRecord = { ...record, sentCount: 413 }
     const checkpoint = createUserMessage({
@@ -430,6 +434,14 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect(findModelSelector(opts)?.currentValue).toBe('gemini-4-neon')
     expect(findThoughtLevelSelector(opts)?.currentValue).toBe('high')
     expect(normalizeEffort(ReasoningEffortId('HIGH'))).toBe('high')
+  })
+
+  it('распознаёт отдельное сообщение о сбое JSON от ACP 1.5.2, но не цитату и не результат работы с инструментом', () => {
+    const notice = 'Agent execution error: unexpected end of JSON input'
+    expect(describeUpstreamErrorNotice(`\n${notice}\n`, false)).toContain(notice)
+    expect(describeUpstreamErrorNotice(`Причина: ${notice}`, false)).toBeUndefined()
+    expect(describeUpstreamErrorNotice(`${notice}\nДальше идёт обычный текст`, false)).toBeUndefined()
+    expect(describeUpstreamErrorNotice(notice, true)).toBeUndefined()
   })
 
   it('releaseConversation preserves persisted mapping by default (live→cold) and only deletes on explicit deletePersisted', async () => {
