@@ -1,16 +1,15 @@
 /**
  * Cloud Code Assist HTTP 套餐额度取数（`loadCodeAssist` → `retrieveUserQuotaSummary`）。
  *
- * 只读目标账号 HOME 下的官方 CLI 登录态，过期时在内存中换发 access_token（不写回磁盘），
+ * Квота профиля берётся по его ACP credentials; refresh выполняется в памяти без записи токенов.
  * 线身份头复用 `@cortexkit/antigravity-auth-core` 的 `buildAntigravityHarnessBootstrapHeaders`。
  */
-import { homedir } from 'node:os'
 import { buildAntigravityHarnessBootstrapHeaders } from '@cortexkit/antigravity-auth-core'
 import type { QuotaErrorCode, QuotaGroup, QuotaSnapshot } from '../shared/rpc-contract.js'
 import { redactSensitiveText } from '../runtime/redact.js'
-import { refreshAccessToken, resolveOAuthClient } from './oauth-client.js'
-import { isTokenUsable, readCliTokenDetail } from './token-store.js'
-import type { KeyringReader, TokenState } from './token-store.js'
+import { refreshAccessToken } from './oauth-client.js'
+import { isTokenUsable, managedRefreshClient, readCliTokenDetail, readManagedCredentials } from './token-store.js'
+import type { KeyringReader, ManagedCredentials } from './token-store.js'
 
 export const CODE_ASSIST_BASE_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal'
 export const QUOTA_CACHE_MS = 300_000
@@ -172,15 +171,16 @@ function failure(updatedAt: string, code: QuotaErrorCode, message: string): Quot
   return { status: 'error', updatedAt, groups: [], error: { code, message: redactSensitiveText(message) } }
 }
 
-async function refreshInMemory(state: TokenState, deps: CodeAssistDeps): Promise<string> {
+// Использует клиент того же источника credentials и не записывает ответ на диск.
+async function refreshInMemory(credentials: ManagedCredentials, deps: CodeAssistDeps): Promise<string> {
+  const { state } = credentials
   if (!state.refreshToken) {
     throw new QuotaError('token-expired', 'access token 已过期且登录态缺少 refresh_token，请重新登录')
   }
-  const client = resolveOAuthClient(deps.env)
   try {
     const refreshed = await refreshAccessToken({
       refreshToken: state.refreshToken,
-      client,
+      client: managedRefreshClient(credentials, deps.env),
       fetchImpl: deps.fetchImpl,
       tokenUrl: deps.tokenUrl,
       timeoutMs: effectiveTimeoutMs(deps),
@@ -203,42 +203,46 @@ async function queryQuotaWithToken(accessToken: string, updatedAt: string, deps:
   }
 }
 
-/** 读取一次套餐额度快照（无内部缓存，缓存与合并由 remote/service.ts 统一管理）。 */
-export async function fetchQuotaSnapshot(deps: CodeAssistDeps = {}): Promise<QuotaSnapshot> {
+// Читает квоту переданного профиля; системные HOME и keyring не входят в поиск.
+export function fetchManagedQuotaSnapshot(home: string, deps: CodeAssistDeps = {}): Promise<QuotaSnapshot> {
+  return quotaSnapshot(deps, () => readManagedCredentials(home, deps.readFileImpl))
+}
+
+// Старый интерфейс чтения CLI; изолированные профили его не вызывают.
+export function fetchQuotaSnapshot(deps: CodeAssistDeps = {}): Promise<QuotaSnapshot> {
+  return quotaSnapshot(deps, async () => {
+    const home = deps.homedir?.()
+    if (!home) return undefined
+    const detail = await readCliTokenDetail(home, deps)
+    if (detail.keyringStatus === 'denied' && !detail.state) {
+      throw new QuotaError('token-missing', '无法读取系统钥匙串中的官方 CLI 登录态（钥匙串已锁定或未授权），请解锁钥匙串或改用「添加账号」登录')
+    }
+    return detail.state && { source: 'cli', state: detail.state }
+  })
+}
+
+// И при истечении срока, и после отказа HTTP запрашивает refresh у того же OAuth-клиента.
+async function quotaSnapshot(
+  deps: CodeAssistDeps,
+  readCredentials: () => Promise<ManagedCredentials | undefined>,
+): Promise<QuotaSnapshot> {
   const now = deps.now ?? Date.now
   const updatedAt = new Date(now()).toISOString()
   try {
-    const home = (deps.homedir ?? homedir)()
-    const detail = await readCliTokenDetail(home, {
-      ...(deps.readFileImpl ? { readFileImpl: deps.readFileImpl } : {}),
-      ...(deps.readKeyring ? { readKeyring: deps.readKeyring } : {}),
-    })
-    const state = detail.state
-    if (!state) {
-      if (detail.keyringStatus === 'denied') {
-        return failure(
-          updatedAt,
-          'token-missing',
-          '无法读取系统钥匙串中的官方 CLI 登录态（钥匙串已锁定或未授权），请解锁钥匙串或改用「添加账号」登录',
-        )
-      }
-      const message = deps.readKeyring
-        ? '读不到官方 CLI 登录态（antigravity-oauth-token 与系统钥匙串均未找到），请先用 agy 登录或改用「添加账号」'
-        : '读不到官方 CLI 登录态（antigravity-oauth-token）'
-      return failure(updatedAt, 'token-missing', message)
+    const credentials = await readCredentials()
+    if (!credentials || (!credentials.state.accessToken && !credentials.state.refreshToken)) {
+      return failure(updatedAt, 'token-missing', 'Данные входа профиля недоступны. Войдите в профиль заново.')
     }
-    if (!state.accessToken && !state.refreshToken) {
-      return failure(updatedAt, 'token-missing', '官方 CLI 登录态里没有可用 token，请先在 Antigravity 登录')
-    }
+    const { state } = credentials
     const accessToken = isTokenUsable(state, now())
       ? (state.accessToken as string)
-      : await refreshInMemory(state, deps)
+      : await refreshInMemory(credentials, deps)
 
     try {
       return await queryQuotaWithToken(accessToken, updatedAt, deps)
     } catch (error) {
       if (error instanceof QuotaError && error.code === 'request-failed' && (error.status === 401 || error.status === 403)) {
-        const freshToken = await refreshInMemory(state, deps)
+        const freshToken = await refreshInMemory(credentials, deps)
         return await queryQuotaWithToken(freshToken, updatedAt, deps)
       }
       throw error

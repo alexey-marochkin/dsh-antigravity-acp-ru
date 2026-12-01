@@ -76,7 +76,7 @@ export interface AntigravityAdapterOptions {
   catalog: CatalogStore
   getLink: (handlers: AgentLinkHandlers, signal?: AbortSignal) => Promise<AgentLink>
   recycleLink: (link: AgentLink) => Promise<void>
-  resolveAccount?: () => AdapterAccountRef
+  resolveAccount?: () => AdapterAccountRef | undefined
   /** 查询指定 DSH 会话是否为分叉/种子会话（`session.header.isSeeded === true`），用于首轮允许平滑 `reset-fresh`。 */
   isSeededSession?: (dshSessionId: string) => boolean
   onLinkIdle?: (link: AgentLink) => void
@@ -166,6 +166,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
+    if (this.#options.resolveAccount && !this.#options.resolveAccount()) return []
     return this.#catalog.listVisibleModels(provider)
   }
 
@@ -318,6 +319,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   async *#runNewRound(lockKey: string, options: GenerateOptions): AsyncGenerator<StreamChunk> {
     const settings = this.#options.readSettings()
     const account = this.#options.resolveAccount?.()
+    if (this.#options.resolveAccount && !account) {
+      throw new LlmError('Добавьте аккаунт на вкладке «Аккаунты» в настройках Antigravity ACP.', 'AGY_ACCOUNT_REQUIRED')
+    }
     const chatKey = reusableSessionKey(options)
     const bridgeOwner = chatKey ?? lockKey
     const tools = options.tools ?? []

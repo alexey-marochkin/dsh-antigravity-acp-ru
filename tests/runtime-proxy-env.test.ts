@@ -40,7 +40,7 @@ import {
   parseAgyModels,
   parseAgyUsage,
 } from '../src/runtime/agy-cli.js'
-import { createRealSubprocessRuntime, REAL_AGY_BIN, REAL_TESTS_ENABLED } from './helpers/real-env.js'
+import { createRealSubprocessRuntime, REAL_AGY_BIN, REAL_READY_ACCOUNTS, REAL_TESTS_ENABLED } from './helpers/real-env.js'
 
 const tempDirs: string[] = []
 afterEach(() => {
@@ -112,6 +112,8 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(winHome.USERPROFILE).toBe('C:\\Users\\alice')
     expect(winHome.HOMEDRIVE).toBe('C:')
     expect(winHome.HOMEPATH).toBe('\\Users\\alice')
+    expect(winHome.APPDATA).toBe(join(winHome.USERPROFILE!, 'AppData', 'Roaming'))
+    expect(winHome.LOCALAPPDATA).toBe(join(winHome.USERPROFILE!, 'AppData', 'Local'))
     expect(winHome.DBUS_SESSION_BUS_ADDRESS).toBeUndefined()
 
     const binaryDir = join(tmpdir(), 'agy')
@@ -269,11 +271,11 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(credits).toEqual({ remainingCredits: 4200, planName: 'Pro' })
   })
 
-  it.skipIf(!REAL_TESTS_ENABLED || !REAL_AGY_BIN)('runs real `agy models` and folds real per-family tiers', async () => {
+  it.skipIf(!REAL_TESTS_ENABLED || !REAL_AGY_BIN || !REAL_READY_ACCOUNTS[0]?.hasCliToken)('runs real `agy models` and folds real per-family tiers', async () => {
     const { runtime, killAll } = createRealSubprocessRuntime()
     const cliRun = createSubprocessCliRun(runtime, () => resolveHttpsProxy(undefined))
     try {
-      const families = await fetchAgyModels(cliRun, REAL_AGY_BIN!)
+      const families = await fetchAgyModels(cliRun, REAL_AGY_BIN!, REAL_READY_ACCOUNTS[0]!.dir)
       expect(families.length).toBeGreaterThan(3)
       const neon = families.find((f) => f.id === 'gemini-4-neon')
       const claude = families.find((f) => f.id === 'claude-sonnet-5-5')

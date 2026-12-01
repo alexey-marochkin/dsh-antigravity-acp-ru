@@ -75,7 +75,7 @@ export function buildAuthorizeUrl(input: AuthorizeUrlInput): string {
   url.searchParams.set('code_challenge_method', 'S256')
   url.searchParams.set('state', input.state)
   url.searchParams.set('access_type', 'offline')
-  url.searchParams.set('prompt', 'consent')
+  url.searchParams.set('prompt', 'select_account consent')
   return url.toString()
 }
 

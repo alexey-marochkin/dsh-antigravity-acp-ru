@@ -13,7 +13,7 @@
 - **按账号共享常驻 ACP 进程**：[`src/runtime/acp-runtime.ts`](src/runtime/acp-runtime.ts) 按 `(accountId, revision)` 维护单一共享 `AgentLink`；切换账号或重新登录后自动回收旧进程。
 - **多作用域并发 MCP 桥**：[`src/bridge/mcp-bridge.ts`](src/bridge/mcp-bridge.ts) 为每个对话作用域独立维护 Bearer token、工具目录、HTTP 会话、`pending` 队列与 `onParked` 监听器，支持多对话真正并发。
 - **模块化会话核心**：[`src/session/`](src/session/) 将原巨型适配器拆分为 `catalog-store`、`model-router`、`session-coordinator`、`session-reuse`、`session-store`、`transcript`、`turn-runner`、`usage-accounting`、`permission`、`tool-args` 与薄外观 `adapter`。
-- **统一凭据域**：[`src/auth/`](src/auth/) 集中管理 OAuth/PKCE、`acp_token.json` 准备与 Cloud Code Assist HTTP 额度；系统账号官方 CLI 文件严格只读。
+- **统一凭据域**：[`src/auth/`](src/auth/) 集中管理 OAuth/PKCE、`acp_token.json` 准备与 Cloud Code Assist HTTP 额度；本分支只使用插件管理的隔离账号；不探测系统 CLI 的账号或钥匙串。
 - **共享 RPC 契约 + TSX 客户端**：[`src/shared/rpc-contract.ts`](src/shared/rpc-contract.ts) 唯一定义 `remote.antigravity` 的 9 个方法与严格 codec；[`src/client/`](src/client/) 为纯 TypeScript + JSX（经 `scripts/build-client.mjs` 用 rolldown 打包至 `dist/client.js`，禁止导入 `node:*`）。
 
 ## 关键设计取舍与红线

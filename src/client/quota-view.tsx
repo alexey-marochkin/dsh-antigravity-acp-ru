@@ -179,19 +179,26 @@ export function AgYQuotaPill({
   const model = snapshot?.current?.model
   const [data, setData] = React.useState<QuotaSnapshot | null>(null)
   const [refreshing, setRefreshing] = React.useState(false)
+  const [noAccount, setNoAccount] = React.useState(false)
   const loadRef = React.useRef<((force: boolean) => Promise<void>) | undefined>(undefined)
 
   // 同账号下切模型不重发 RPC：单次快照已含所有额度组，仅前端切换展示分组。
   React.useEffect(() => {
     if (!isAcp) return
     let alive = true
+    let version = 0
     const load = async (force: boolean) => {
-      if (alive && force) setRefreshing(true)
+      const request = ++version
+      if (force) setRefreshing(true)
       try {
         const value = await api.readCurrentQuota({ force })
-        if (alive) setData(value)
+        if (alive && request === version) {
+          setNoAccount(!value)
+          setData(value)
+        }
       } catch (error) {
-        if (alive) {
+        if (alive && request === version) {
+          setNoAccount(false)
           setData({
             status: 'error',
             updatedAt: new Date().toISOString(),
@@ -200,13 +207,13 @@ export function AgYQuotaPill({
           })
         }
       } finally {
-        if (alive && force) setRefreshing(false)
+        if (alive && request === version) setRefreshing(false)
       }
     }
     loadRef.current = load
     void load(false)
     const offQuota = api.subscribeCurrentQuota((next) => { if (alive) setData(next) })
-    const offAccount = api.subscribeAccountChanged(() => { void load(true) })
+    const offAccount = api.subscribeAccountChanged(() => { setData(null); setNoAccount(false); void load(true) })
     const timer = setInterval(() => { void load(false) }, POLL_INTERVAL_MS)
     return () => {
       alive = false
@@ -218,6 +225,7 @@ export function AgYQuotaPill({
   }, [api, isAcp])
 
   if (!isAcp) return null
+  if (noAccount) return <span className="dpui-field-desc">{t('accounts.noActive')}</span>
 
   const groups = groupedQuotas(data, t)
   const activeModel = model ?? data?.requestedModel

@@ -32,6 +32,8 @@ export function isolatedHomeEnv(
   }
   if (platform === 'win32') {
     env.USERPROFILE = homeDir
+    env.APPDATA = join(homeDir, 'AppData', 'Roaming')
+    env.LOCALAPPDATA = join(homeDir, 'AppData', 'Local')
     const match = /^([A-Za-z]:)(.*)$/.exec(homeDir)
     if (match) {
       env.HOMEDRIVE = match[1] as string

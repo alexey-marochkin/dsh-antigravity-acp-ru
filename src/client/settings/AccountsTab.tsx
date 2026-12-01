@@ -14,16 +14,42 @@ import { QuotaDetails } from '../quota-view.js'
 
 const DEFAULT_T = createStaticTranslator('zh')
 
+type LoginTarget = { mode: 'add' | 'relogin'; id?: string; alias?: string }
+
+/** Переводим только сгенерированную метку; пользовательские имена и сохранённые данные не меняем. */
+function accountLabel(account: AccountView, t: TranslateFn): string {
+  const number = /^账号 (\d+)$/.exec(account.alias)?.[1]
+  return number ? t('accounts.numbered', { number }) : account.alias
+}
+
+/** Если подписи совпадают, в действии и статусе показываем также адрес или устойчивый ID. */
+function targetLabel(account: AccountView, accounts: AccountView[], t: TranslateFn): string {
+  const label = accountLabel(account, t)
+  const same = accounts.filter(row => !row.system && accountLabel(row, t) === label)
+  if (same.length < 2) return label
+  const uniqueEmail = account.email && !same.some(row => row.id !== account.id && row.email === account.email)
+  return `${label} (${uniqueEmail ? account.email : account.id})`
+}
+
+/** Показываем, создаётся ли карточка или обновляется вход конкретного аккаунта. */
+function loginLabel(target: LoginTarget, t: TranslateFn): string {
+  return target.mode === 'relogin'
+    ? t('accounts.reloginFor', { account: target.alias || target.id || '' })
+    : t('accounts.addLogin') + (target.alias ? `: ${target.alias}` : '')
+}
+
 function AccountQuotaBlock({
   api,
   account,
   active,
+  refreshVersion,
   t,
   localize,
 }: {
   api: AntigravityClientApi
   account: AccountView
   active: boolean
+  refreshVersion: number
   t: TranslateFn
   localize: HostMessageLocalizer
 }) {
@@ -51,12 +77,16 @@ function AccountQuotaBlock({
     }
   }, [api, account.id])
 
-  // 仅当账号标签可见且账号已登录时自动取数，避免隐藏标签或未登录账号触发无效报错请求。
+  // Если вход обновился на скрытой вкладке, перечитаем квоту при её открытии.
+  const loadedVersion = React.useRef(0)
   React.useEffect(() => {
     if (!active || !account.ready) return
-    void load(false)
+    const force = loadedVersion.current !== refreshVersion
+    loadedVersion.current = refreshVersion
+    if (force) setData(null)
+    void load(force)
     return () => { versionRef.current += 1 }
-  }, [active, account.ready, load])
+  }, [active, account.ready, load, refreshVersion])
 
   return (
     <div style={{ display: 'grid', gap: '6px', paddingTop: '6px', borderTop: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.16))' }}>
@@ -64,11 +94,11 @@ function AccountQuotaBlock({
         <span className="dpui-field-desc">
           {data?.plan ? `${t('accounts.planPrefix')}${data.plan}` : t('accounts.planQuota')}
         </span>
-        <Button disabled={refreshing} onClick={() => { void load(true) }}>
+        <Button disabled={refreshing || !account.ready} onClick={() => { void load(true) }}>
           {refreshing ? t('accounts.refreshing') : t('accounts.refreshQuota')}
         </Button>
       </div>
-      {!account.ready && !data ? (
+      {!account.ready ? (
         <span className="dpui-field-desc">{t('accounts.notReadyQuotaHint')}</span>
       ) : (
         <QuotaDetails data={data} showCredits={true} t={t} localize={localize} />
@@ -108,23 +138,69 @@ export function AccountsTab({
     }
   }, [])
 
+  const login = React.useRef<LoginTarget | undefined>(undefined)
+  const previousAuth = React.useRef<AccountsResult['auth'] | undefined>(undefined)
+  const actionVersion = React.useRef(0)
+  const [quotaVersions, setQuotaVersions] = React.useState<Record<string, number>>({})
+
+  // Один путь для ответа RPC, опроса и повторного открытия вкладки после callback.
+  const receiveAuth = React.useCallback((next: AccountsResult) => {
+    const { auth } = next
+    const account = next.accounts.find(row => !row.system && row.id === auth.accountId)
+    const previous = previousAuth.current
+    previousAuth.current = auth
+    if (!login.current || login.current.id !== auth.accountId) {
+      // На старом хосте тип операции известен во время ожидания, но не по одной завершённой карточке.
+      const mode = 'mode' in auth ? auth.mode : undefined
+      const pending = auth.phase === 'preparing' || auth.phase === 'waiting' || auth.phase === 'exchanging'
+      login.current = mode === 'add' || mode === 'relogin' ? { mode, id: auth.accountId }
+        : pending ? { mode: account ? 'relogin' : 'add', id: auth.accountId } : undefined
+    }
+    if (login.current && account) login.current.alias = targetLabel(account, next.accounts, t)
+    setState(next)
+    if (auth.phase === 'waiting' || auth.phase === 'preparing' || auth.phase === 'exchanging') {
+      setNotice(prev => prev?.text === t('accounts.statusUnavailable') ? null : prev)
+      return
+    }
+    if (previous?.phase === auth.phase && previous.accountId === auth.accountId && previous.message === auth.message) return
+    const label = account ? targetLabel(account, next.accounts, t) : login.current?.alias || auth.accountId
+    if (auth.phase === 'failed') {
+      const title = login.current?.mode === 'relogin' && label
+        ? t('accounts.reloginFailed', { account: label }) : t('accounts.loginFailed')
+      setNotice({ kind: 'error', text: auth.message ? `${title}: ${localize(auth.message)}` : title })
+    } else if (auth.phase === 'done') {
+      setCallbackUrl('')
+      const title = login.current?.mode === 'relogin' && label
+        ? t('accounts.reloginDone', { account: label })
+        : t('accounts.loginSuccess') + (label ? `: ${label}` : '')
+      const selection = account ? t(account.id === next.activeAccountId ? 'accounts.nowActive' : 'accounts.notActive') : ''
+      // Старый хост мог посоветовать переключиться на уже активную карточку. Сохраняем диагностику частичного успеха.
+      const legacySuccess = ['登录成功，已切换到该账号', '登录成功；点「使用此账号」切换', 'RT 导入成功，已切换到该账号', 'RT 导入成功；点「使用此账号」切换']
+      const detail = auth.message && !legacySuccess.includes(auth.message) ? localize(auth.message) : ''
+      const partial = auth.message?.includes('ACP 登录态写入失败')
+      setNotice({ kind: partial ? 'error' : 'ok', text: [title, selection, detail].filter(Boolean).join('. ') })
+      if (account) {
+        setQuotaVersions(prev => ({ ...prev, [account.id]: (prev[account.id] ?? 0) + 1 }))
+        if (account.id === next.activeAccountId) api.notifyAccountChanged()
+      }
+    } else if (auth.phase === 'cancelled') {
+      setCallbackUrl('')
+      setNotice({ kind: 'ok', text: t('accounts.cancelled') })
+    }
+  }, [api, localize, t])
+
   const refresh = React.useCallback(async () => {
+    const version = actionVersion.current
     try {
       const result = await api.listAccounts()
-      if (aliveRef.current) {
-        setState(result)
-        if (result.auth.phase === 'failed') {
-          setNotice({ kind: 'error', text: result.auth.message || t('accounts.loginFailed') })
-        } else if (result.auth.phase === 'done') {
-          setNotice({ kind: 'ok', text: result.auth.message || t('accounts.loginSuccess') })
-        } else {
-          setNotice((prev) => (prev?.kind === 'error' ? null : prev))
-        }
+      if (aliveRef.current && version === actionVersion.current) {
+        if (!previousAuth.current) setNotice(null)
+        receiveAuth(result)
       }
     } catch (error) {
-      if (aliveRef.current) setNotice({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+      if (aliveRef.current && version === actionVersion.current) setNotice({ kind: 'error', text: localize(error instanceof Error ? error.message : String(error)) })
     }
-  }, [api, t])
+  }, [api, localize, receiveAuth])
 
   React.useEffect(() => {
     if (!active) return
@@ -141,41 +217,46 @@ export function AccountsTab({
       if (pending) return
       pending = true
       try {
+        const version = actionVersion.current
         const next = await api.listAccounts()
-        if (!current) return
-        setState(next)
-        if (next.auth.phase === 'done') {
-          setNotice({ kind: 'ok', text: next.auth.message || t('accounts.loginSuccess') })
-          setCallbackUrl('')
-          api.notifyAccountChanged()
-        } else if (next.auth.phase === 'failed') {
-          setNotice({ kind: 'error', text: next.auth.message || t('accounts.loginFailed') })
-        } else {
-          setNotice(prev => prev?.text === t('accounts.statusUnavailable') ? null : prev)
-        }
+        if (current && version === actionVersion.current) receiveAuth(next)
       } catch {
         if (current) setNotice({ kind: 'error', text: t('accounts.statusUnavailable') })
       } finally { pending = false }
     }, 1_500)
     return () => { current = false; clearInterval(timer) }
-  }, [api, authPhase, t])
+  }, [api, authPhase, receiveAuth, t])
 
-  const runAction = async (fn: () => Promise<AccountsResult>, notifyPill = false) => {
+  // Обычное действие использует свой результат, а не сохранённую фазу предыдущего входа.
+  const runAction = async (fn: () => Promise<AccountsResult>, target?: LoginTarget | 'account') => {
+    actionVersion.current++
+    if (target && target !== 'account') {
+      login.current = target
+      previousAuth.current = undefined
+      setCallbackUrl('')
+      setRefreshTokenInput('')
+      setShowRtImport(false)
+    }
     setBusy(true)
+    setNotice(null)
     try {
       const next = await fn()
       if (!aliveRef.current) return
-      setState(next)
-      if (next.auth.phase === 'done') setCallbackUrl('')
-      if (next.auth.phase === 'preparing' || next.auth.phase === 'waiting' || next.auth.phase === 'exchanging') {
-        setNotice(null) // Статус ожидания уже отображается в карточке входа.
-      } else if (next.auth.phase === 'failed') {
-        setNotice({ kind: 'error', text: next.auth.message || t('accounts.loginFailed') })
-      } else if (next.message) setNotice({ kind: 'ok', text: next.message })
-      if (notifyPill || next.auth.phase === 'done') api.notifyAccountChanged()
+      if (target === 'account') {
+        setState(next)
+        previousAuth.current = next.auth
+        if (next.message) setNotice({ kind: 'ok', text: localize(next.message) })
+        api.notifyAccountChanged()
+      } else {
+        if (target?.mode === 'add') login.current = { ...target, id: next.auth.accountId }
+        receiveAuth(next)
+      }
     } catch (error) {
-      if (aliveRef.current) setNotice({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+      const detail = localize(error instanceof Error ? error.message : String(error))
+      const current = target === 'account' ? undefined : login.current
+      if (aliveRef.current) setNotice({ kind: 'error', text: current ? `${loginLabel(current, t)}: ${detail}` : detail })
     } finally {
+      actionVersion.current++
       if (aliveRef.current) setBusy(false)
     }
   }
@@ -186,10 +267,10 @@ export function AccountsTab({
     try {
       const outcome = await api.installCli()
       if (!aliveRef.current) return
-      setNotice({ kind: 'ok', text: outcome.message })
+      setNotice({ kind: 'ok', text: localize(outcome.message) })
       await refresh()
     } catch (error) {
-      if (aliveRef.current) setNotice({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+      if (aliveRef.current) setNotice({ kind: 'error', text: localize(error instanceof Error ? error.message : String(error)) })
     } finally {
       if (aliveRef.current) setInstallingCli(false)
     }
@@ -215,13 +296,15 @@ export function AccountsTab({
 
   const auth = state?.auth
   const authInFlight = auth?.phase === 'preparing' || auth?.phase === 'waiting' || auth?.phase === 'exchanging'
+  const accounts = state?.accounts.filter(account => !account.system) ?? []
+  const locked = !state || busy || authInFlight || installingCli
 
   return (
     <div style={{ display: 'grid', gap: '12px' }}>
       {notice ? (
         <Notice kind={notice.kind}>
           <div className="dpui-row-between">
-            <span>{localize(notice.text)}</span>
+            <span>{notice.text}</span>
             {!state && notice.kind === 'error' ? (
               <Button onClick={() => { void refresh() }}>
                 {t('accounts.retry')}
@@ -237,29 +320,29 @@ export function AccountsTab({
           style={{ flex: '1 1 160px', width: 'auto' }}
           placeholder={t('accounts.newAliasPlaceholder')}
           value={newAlias}
-          disabled={busy || authInFlight}
+          disabled={locked}
           onChange={(e) => setNewAlias(e.target.value)}
         />
         <Button
           variant="primary"
-          disabled={busy || authInFlight}
+          disabled={locked}
           onClick={() => {
             const alias = newAlias.trim()
             setNewAlias('')
             setShowRtImport(false)
-            void runAction(() => api.startAccountLogin({ mode: 'add', ...(alias ? { alias } : {}) }))
+            void runAction(() => api.startAccountLogin({ mode: 'add', ...(alias ? { alias } : {}) }), { mode: 'add', alias })
           }}
         >
           {t('accounts.addLogin')}
         </Button>
         <Button
-          disabled={busy || authInFlight}
+          disabled={locked}
           onClick={() => setShowRtImport((open) => !open)}
         >
           {t('accounts.importRt')}
         </Button>
         {state && !state.cliInstalled ? (
-          <Button disabled={installingCli} onClick={() => { void handleInstallCli() }}>
+          <Button disabled={locked} onClick={() => { void handleInstallCli() }}>
             {installingCli ? t('accounts.installingCli') : t('accounts.installCli')}
           </Button>
         ) : null}
@@ -298,7 +381,7 @@ export function AccountsTab({
                       setShowRtImport(false)
                     }
                     return next
-                  }, true)
+                  }, { mode: 'add', alias })
                 }}
               >
                 {t('accounts.importRtSubmit')}
@@ -320,8 +403,11 @@ export function AccountsTab({
       {authInFlight ? (
         <Card aria-label={t('accounts.authInProgress')}>
           <div className="dpui-row-between">
-            <strong>{auth?.message ? localize(auth.message) : t('accounts.waitingAuth')}</strong>
-            <Button onClick={() => { void runAction(() => api.cancelAccountLogin()) }}>
+            <div>
+              {login.current ? <strong>{loginLabel(login.current, t)}</strong> : null}
+              <div>{auth?.message ? localize(auth.message) : t('accounts.waitingAuth')}</div>
+            </div>
+            <Button disabled={busy} onClick={() => { void runAction(() => api.cancelAccountLogin()) }}>
               {t('accounts.cancelLogin')}
             </Button>
           </div>
@@ -362,11 +448,12 @@ export function AccountsTab({
       ) : null}
 
       <div style={{ display: 'grid', gap: '10px' }}>
-        {(state?.accounts ?? []).map((account) => (
+        {state && !accounts.length ? <span className="dpui-field-desc">{t('accounts.empty')}</span> : null}
+        {accounts.map((account) => (
           <Card key={account.id} as="article" active={account.active}>
             <div className="dpui-row-between">
               <div className="dpui-row">
-                <strong>{account.system ? localize(account.alias) : account.alias}</strong>
+                <strong>{accountLabel(account, t)}</strong>
                 {account.email ? <span className="dpui-muted">{account.email}</span> : null}
                 {account.active ? <Tag tone="ok">{t('accounts.activeTag')}</Tag> : null}
                 <Tag>{account.ready ? t('accounts.readyTag') : t('accounts.notReadyTag')}</Tag>
@@ -375,31 +462,31 @@ export function AccountsTab({
                 {!account.active ? (
                   <Button
                     variant="primary"
-                    disabled={busy}
-                    onClick={() => { void runAction(() => api.activateAccount(account.id), true) }}
+                    disabled={locked || !account.ready}
+                    onClick={() => { void runAction(() => api.activateAccount(account.id), 'account') }}
                   >
                     {t('accounts.useAccount')}
                   </Button>
                 ) : null}
-                {!account.system ? (
-                  <>
-                    <Button
-                      disabled={busy || authInFlight}
-                      onClick={() => { void runAction(() => api.startAccountLogin({ mode: 'relogin', id: account.id })) }}
-                    >
-                      {t('accounts.relogin')}
-                    </Button>
-                    <ConfirmButton
-                      label={t('accounts.delete')}
-                      confirmLabel={t('accounts.confirmDelete')}
-                      disabled={busy}
-                      onConfirm={() => { void runAction(() => api.removeAccount(account.id), true) }}
-                    />
-                  </>
-                ) : null}
+                <Button
+                  disabled={locked}
+                  aria-label={`${t('accounts.relogin')}: ${targetLabel(account, accounts, t)}`}
+                  onClick={() => {
+                    const target = { mode: 'relogin' as const, id: account.id }
+                    void runAction(() => api.startAccountLogin(target), { ...target, alias: targetLabel(account, accounts, t) })
+                  }}
+                >
+                  {t('accounts.relogin')}
+                </Button>
+                <ConfirmButton
+                  label={t('accounts.delete')}
+                  confirmLabel={t('accounts.confirmDelete')}
+                  disabled={locked}
+                  onConfirm={() => { void runAction(() => api.removeAccount(account.id), 'account') }}
+                />
               </div>
             </div>
-            <AccountQuotaBlock api={api} account={account} active={active} t={t} localize={localize} />
+            <AccountQuotaBlock api={api} account={account} active={active} refreshVersion={quotaVersions[account.id] ?? 0} t={t} localize={localize} />
           </Card>
         ))}
       </div>

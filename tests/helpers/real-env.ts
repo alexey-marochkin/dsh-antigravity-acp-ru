@@ -2,7 +2,7 @@
  * 真实本机凭据与官方 `agy` 二进制测试辅助（绝不硬编码任何 token 或账号 ID）。
  *
  * 原则：
- * - 动态发现本机已安装的 `agy` CLI 与已有登录态（系统账号 `~/.gemini` 与 `~/.antigravity-acp-accounts`）；
+ * - 动态发现本机已安装的 `agy` CLI 与已有登录态（仅限插件管理的隔离账号目录）；
  * - 严格只读用户真实凭据与真实账号目录，绝不修改或删除用户的真实文件；
  * - 本机有真实二进制与凭据时默认启用实机测试；无凭据环境（如 GitHub Actions CI）自动 skip，
  *   除非显式设置 `AGY_REAL_ACP=1`（强制运行）。
@@ -24,8 +24,8 @@ export interface RealAccountProbe {
   id: string
   alias: string
   home: string
-  dir?: string
-  system: boolean
+  dir: string
+  system: false
   hasCliToken: boolean
   hasAcpToken: boolean
 }
@@ -40,17 +40,8 @@ export function findRealAgyBin(): string | undefined {
 }
 
 export function discoverRealAccounts(): RealAccountProbe[] {
-  const sysHome = homedir()
-  const accounts: RealAccountProbe[] = [
-    {
-      id: 'primary',
-      alias: '主账号（系统登录）',
-      home: sysHome,
-      system: true,
-      hasCliToken: existsSync(join(sysHome, ...CLI_TOKEN_SUBPATH)),
-      hasAcpToken: existsSync(join(sysHome, ...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME)),
-    },
-  ]
+  const accounts: RealAccountProbe[] = []
+  if (process.env.AGY_REAL_ACP === '0') return accounts
   try {
     const file = loadAccountsFile(resolveAccountsDir())
     for (const row of file.accounts) {
@@ -66,7 +57,7 @@ export function discoverRealAccounts(): RealAccountProbe[] {
       })
     }
   } catch {
-    // 无多账号文件时仅返回系统账号。
+    // Нет записей плагина — нет аккаунта для живых тестов.
   }
   return accounts
 }

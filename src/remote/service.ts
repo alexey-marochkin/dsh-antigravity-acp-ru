@@ -30,7 +30,7 @@ import type {
   StartLoginRequest,
   SubmitCallbackRequest,
 } from '../shared/rpc-contract.js'
-import { fetchQuotaSnapshot, QUOTA_CACHE_MS, QuotaError } from '../auth/code-assist.js'
+import { fetchManagedQuotaSnapshot, QUOTA_CACHE_MS, QuotaError } from '../auth/code-assist.js'
 import type { CodeAssistDeps } from '../auth/code-assist.js'
 import { fetchAgyCredits, fetchAgyUsage } from '../runtime/agy-cli.js'
 import type { CliRun } from '../runtime/agy-cli.js'
@@ -127,7 +127,6 @@ export class AntigravityRemoteService extends TypertRemoteService {
   /* ── 账号管理 RPC ────────────────────────────────────────────────── */
 
   async listAccounts(): Promise<AccountsResult> {
-    await this._options.accounts.refreshSystemReady()
     return this.buildAccountsResult()
   }
 
@@ -183,7 +182,11 @@ export class AntigravityRemoteService extends TypertRemoteService {
   async readQuota(request?: ReadQuotaRequest): Promise<QuotaSnapshot> {
     const parsed = parseReadQuotaRequest(request)
     const requestedId = parsed?.accountId
-    const account = this.resolveAccount(requestedId)
+    const account = requestedId ? this._options.accounts.resolve(requestedId) : this._options.accounts.active()
+    if (!account) return {
+      status: 'error', updatedAt: new Date().toISOString(), groups: [],
+      error: { code: 'token-missing', message: requestedId ? 'Аккаунт не найден.' : 'Добавьте аккаунт на вкладке «Аккаунты».' },
+    }
     const cliOn = this._options.cliQuotaEnabled?.() === true
     const force = parsed?.force === true
     const key = `${account.id}:${cliOn ? 'cli' : 'http'}`
@@ -193,7 +196,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
       const existing = entry.inflight
       if (!force || entry.inflightForced) {
         const result = await existing
-        return this.finalizeQuota(result, parsed, requestedId, account.id)
+        return this.finalizeQuota(result, parsed, requestedId, account)
       }
       await existing.catch(() => undefined)
     }
@@ -208,7 +211,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
     entry.inflightForced = force
     try {
       const result = await run
-      return await this.finalizeQuota(result, parsed, requestedId, account.id)
+      return await this.finalizeQuota(result, parsed, requestedId, account)
     } finally {
       if (entry.inflight === run) {
         entry.inflight = undefined
@@ -228,12 +231,6 @@ export class AntigravityRemoteService extends TypertRemoteService {
     return this._options.resolveCli?.() !== undefined
   }
 
-  private resolveAccount(id?: string): { id: string; home: string; system: boolean; revision: number } {
-    const found = id ? this._options.accounts.resolve(id) : this._options.accounts.active()
-    if (!found) throw new Error('账号不存在或已删除')
-    return { id: found.id, home: found.home, system: found.system, revision: found.revision }
-  }
-
   private entryFor(key: string): QuotaCacheEntry {
     let entry = this._entries.get(key)
     if (!entry) {
@@ -247,16 +244,18 @@ export class AntigravityRemoteService extends TypertRemoteService {
     result: QuotaSnapshot,
     request: ReadQuotaRequest | undefined,
     requestedId: string | undefined,
-    accountId: string,
+    account: { id: string; revision: number },
   ): Promise<QuotaSnapshot> {
-    if (requestedId === undefined && this._options.accounts.active().id !== accountId) {
-      return this.readQuota(request)
+    const latest = requestedId ? this._options.accounts.resolve(requestedId) : this._options.accounts.active()
+    if (latest?.id !== account.id || latest.revision !== account.revision) {
+      return { status: 'error', groups: [], updatedAt: new Date().toISOString(),
+        error: { code: 'request-failed', message: 'Аккаунт изменился. Обновите квоту.' } }
     }
     return request?.model ? { ...result, requestedModel: request.model } : result
   }
 
   private async fetchQuotaForAccount(
-    account: { id: string; home: string; system: boolean; revision: number },
+    account: { id: string; home: string; revision: number },
     cliOn: boolean,
     entry: QuotaCacheEntry,
     force: boolean,
@@ -280,18 +279,12 @@ export class AntigravityRemoteService extends TypertRemoteService {
         return { ...entry.quota!, credits: entry.credits }
       }
 
-      const httpDeps = {
-        ...(this._options.deps ?? {}),
-        homedir: () => account.home,
-        readKeyring: account.system ? this._options.deps?.readKeyring : undefined,
-      }
-
       const [freshQuota, freshCredits] = await Promise.all([
         quotaCached
           ? Promise.resolve(entry.quota!)
           : cli
             ? fetchAgyUsage(cli.run, cli.cliPath, account.home)
-            : fetchQuotaSnapshot(httpDeps),
+            : fetchManagedQuotaSnapshot(account.home, this._options.deps),
         creditsCached
           ? Promise.resolve(entry.credits!)
           : cli

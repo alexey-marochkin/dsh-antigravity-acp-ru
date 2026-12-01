@@ -151,7 +151,7 @@ function toResolvedAccount(probe: (typeof REAL_READY_ACCOUNTS)[number], revision
     alias: probe.alias,
     system: probe.system,
     home: probe.home,
-    ...(probe.dir ? { dir: probe.dir } : {}),
+    dir: probe.dir,
     revision,
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "dsh-bundle-antigravity-acp",
-  "version": "1.2.4-ru.5",
+  "version": "1.2.4-ru.6",
   "description": "Официальный агент Google Antigravity через ACP для DeepSeek Harness: сессии, модели и инструменты DSH. Русский интерфейс.",
   "displayName": "Antigravity ACP",
   "keywords": [

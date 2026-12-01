@@ -1,8 +1,8 @@
 /**
  * 账号列表的持久化：统一经 `atomic-json.ts` 原子写，严格校验目录包含性。
  */
-import { readFileSync } from 'node:fs'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { lstatSync, readFileSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { writeAtomicJsonSync } from '../storage/atomic-json.js'
 import { accountsFilePath } from './paths.js'
 import { SYSTEM_ACCOUNT_ID, type AccountRecord } from './types.js'
@@ -26,7 +26,15 @@ export function isContainedDir(baseDir: string, dir: unknown): dir is string {
   const root = resolve(baseDir)
   const target = resolve(dir)
   const rel = relative(root, target)
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+  if (!isAbsolute(dir) || !rel || rel.startsWith('..') || isAbsolute(rel)) return false
+  // Не принимаем junction/симлинки внутри реестра за собственный каталог аккаунта.
+  let path = root
+  for (const part of rel.split(sep)) {
+    path = join(path, part)
+    try { if (lstatSync(path).isSymbolicLink()) return false }
+    catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' }
+  }
+  return true
 }
 
 export function normalizeAccounts(baseDir: string, raw: unknown): AccountRecord[] {
@@ -38,12 +46,12 @@ export function normalizeAccounts(baseDir: string, raw: unknown): AccountRecord[
     if (!row || typeof row !== 'object' || Array.isArray(row)) continue
     const value = row as Record<string, unknown>
     const id = value.id
-    if (!isValidAccountId(id) || seen.has(id)) continue
+    if (value.system === true || !isValidAccountId(id) || seen.has(id)) continue
     const dir = value.dir
     if (!isContainedDir(baseDir, dir)) continue
     const alias = typeof value.alias === 'string' && value.alias.trim()
       ? value.alias.trim().slice(0, 80)
-      : `账号 ${accounts.length + 2}`
+      : `账号 ${accounts.length + 1}`
     const email = typeof value.email === 'string' && value.email.trim()
       ? value.email.trim().slice(0, 254)
       : undefined

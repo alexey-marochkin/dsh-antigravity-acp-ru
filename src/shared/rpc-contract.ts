@@ -101,6 +101,7 @@ export type AccountAuthPhase = 'idle' | 'preparing' | 'waiting' | 'exchanging' |
 
 export interface AccountAuthView {
   phase: AccountAuthPhase
+  mode?: 'add' | 'relogin'
   message?: string
   authUrl?: string
   accountId?: string

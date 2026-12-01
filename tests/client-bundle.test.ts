@@ -1,10 +1,9 @@
 /**
- * 端到端验证构建产物 `dist/client.js`（零 mock remoteFace / 零假数据）：
+ * 端到端验证构建产物 `dist/client.js`：
  * - 静态断言零 Node 原生模块依赖、正确声明 `inject`、`remote.antigravity` 绝不进 `inject`；
  * - 按 DSH `@deepseek-ai/dsh-api-gateway` 的真实规则严格校验全部 9 个 RPC 方法的参数个数（arity）
  *   与输入/输出 strict codec；
- * - 实机环境下直接把 `dist/client.js` 接到真实的 `AntigravityRemoteService` + 真实本机凭据 +
- *   真实 Cloud Code Assist HTTP 额度 + 真实 `agy models`，完整渲染额度药丸与设置页（账号/模型两页）。
+ * - Вход проверяется на временном реестре. Сценарии карточек и квоты не зависят от рабочего профиля.
  */
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -17,19 +16,9 @@ import { Context } from '@deepseek-ai/cordis'
 import type { InvocationDescriptor } from '@deepseek-ai/dsh-typert-protocol'
 import { AccountsManager } from '../src/accounts/manager.js'
 import { AntigravityRemoteService } from '../src/remote/service.js'
-import { createSubprocessCliRun, fetchAgyModels } from '../src/runtime/agy-cli.js'
-import { resolveHttpsProxy } from '../src/runtime/proxy.js'
-import { CatalogStore } from '../src/session/catalog-store.js'
+import type { AccountsResult, ReadQuotaRequest, StartLoginRequest } from '../src/shared/rpc-contract.js'
 import { ANTIGRAVITY_REMOTE_INVOCATIONS, PACKAGE_NAME } from '../src/shared/rpc-contract.js'
 import { createAntigravityClientApi } from '../src/client/remote.js'
-import type { ClientContextLike } from '../src/client/remote.js'
-import {
-  createRealProxiedFetch,
-  createRealSubprocessRuntime,
-  REAL_AGY_BIN,
-  REAL_CLI_TOKEN_ACCOUNTS,
-  REAL_TESTS_ENABLED,
-} from './helpers/real-env.js'
 
 const clientBundleSource = readFileSync(new URL('../dist/client.js', import.meta.url), 'utf8')
 
@@ -52,7 +41,7 @@ interface RegisteredSlot {
  */
 function bindRealServiceWithGatewayValidation(
   descriptors: readonly InvocationDescriptor[],
-  service: AntigravityRemoteService,
+  service: object,
 ): Record<string, (...args: unknown[]) => Promise<unknown>> {
   const face: Record<string, (...args: unknown[]) => Promise<unknown>> = {}
   for (const descriptor of descriptors) {
@@ -84,7 +73,7 @@ function bindRealServiceWithGatewayValidation(
   return face
 }
 
-function loadClientBundleWithService(service?: AntigravityRemoteService) {
+function loadClientBundleWithService(service?: object) {
   let loaded: { id: string; factory: (req: (id: string) => unknown) => { name: string; inject: string[]; apply: (ctx: unknown) => void } } | undefined
   runInNewContext(clientBundleSource, {
     window: { __ModuleLoader__: { load: (v: unknown) => { loaded = v as typeof loaded } } },
@@ -174,7 +163,7 @@ describe('dist/client.js bundled TSX client', () => {
     const root = mkdtempSync(join(tmpdir(), 'agy-oauth-ui-'))
     dirs.push(root)
     const opts = {
-      baseDir: join(root, 'accounts'), homeDir: join(root, 'home'), loginPort: 0,
+      baseDir: join(root, 'accounts'), loginPort: 0,
       resolveClient: () => ({ clientId: 'test-client', clientSecret: 'test-secret' }),
       fetchImpl: async (url: string | URL | Request) => {
         if (String(url).endsWith('/token')) return success
@@ -219,97 +208,81 @@ describe('dist/client.js bundled TSX client', () => {
     }
   })
 
-  it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(
-    'passes strict DSH gateway arity/codecs and renders pill + settings card using real host service & credentials',
-    async () => {
-      const baseDir = mkdtempSync(join(tmpdir(), 'agy-cli-ui-acc-'))
-      const cacheDir = mkdtempSync(join(tmpdir(), 'agy-cli-ui-cache-'))
-      dirs.push(baseDir, cacheDir)
+  it.each([true, false])('повторный вход обновляет именно выбранную карточку (успех: %s)', async success => {
+    vi.useFakeTimers()
+    const testCard = { id: 'existing', alias: '账号 2', active: true, ready: true, system: false, createdAt: 1 }
+    let state: AccountsResult = { accounts: [testCard], activeAccountId: testCard.id, cliInstalled: true, auth: { phase: 'idle' } }
+    const start = vi.fn(async (_: StartLoginRequest) => {
+      state = { ...state, auth: { phase: 'waiting', accountId: testCard.id } }
+      return state
+    })
+    const quota = vi.fn(async (req: ReadQuotaRequest) => ({
+      status: 'ok', updatedAt: 'test', groups: [], plan: req.force ? 'After' : 'Before',
+    }))
+    const { slots } = loadClientBundleWithService({
+      listAccounts: async () => state, listModels: async () => ({ status: 'ok', models: [] }),
+      startAccountLogin: start, readQuota: quota,
+    })
+    const slot = slots.get('antigravity-acp')!
+    const props = { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }
+    let tree!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => { tree = TestRenderer.create(React.createElement(slot.component, props)) })
+      const button = tree.root.findAllByType('button').find(b => b.children.includes('Войти заново'))!
+      expect(button.props['aria-label']).toBe('Войти заново: Аккаунт 2')
+      await act(async () => { button.props.onClick() })
+      expect(start.mock.calls).toEqual([[{ mode: 'relogin', id: 'existing' }]])
+      expect(JSON.stringify(tree.toJSON())).toContain('Повторный вход: Аккаунт 2')
+      state = { ...state, auth: { accountId: testCard.id, phase: success ? 'done' : 'failed', message: success ? '登录成功；点「使用此账号」切换' : 'invalid_grant' } }
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_500) })
+      expect(tree.root.findAllByType('article')).toHaveLength(1)
+      const rendered = JSON.stringify(tree.toJSON())
+      expect(rendered).toContain(success ? 'Повторный вход выполнен: Аккаунт 2' : 'Не удалось повторно войти в аккаунт «Аккаунт 2»: invalid_grant')
+      expect(rendered).not.toContain('Чтобы переключиться')
+      expect(rendered).toContain(success ? 'Этот аккаунт активен' : 'invalid_grant')
+      expect(quota.mock.calls.filter(([req]) => req.force)).toEqual(success ? [[{ accountId: 'existing', force: true }]] : [])
+      expect(rendered).toContain(success ? 'After' : 'Before')
+    } finally {
+      await act(async () => tree?.unmount())
+      vi.useRealTimers()
+    }
+  })
 
-      const realAccount = REAL_CLI_TOKEN_ACCOUNTS[0]!
-      const accounts = new AccountsManager({
-        baseDir,
-        homeDir: realAccount.home,
-        loginPort: 0,
-        openBrowser: async () => false,
+  it('не советует выбирать карточку, если она активна, но вход не выполнен', async () => {
+    const readQuota = vi.fn()
+    const api = createAntigravityClientApi({ get: () => ({ readQuota, listAccounts: async () => ({
+      accounts: [{ id: 'B', ready: false, system: false }], activeAccountId: 'B',
+    }) }) })
+    expect((await api.readCurrentQuota())?.error?.message).toContain('Войти заново')
+    expect(readQuota).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])('пустой реестр или только старая системная запись: нет карточек и запросов квоты (%s)', async legacy => {
+    const listAccounts = async () => ({
+      accounts: legacy ? [{ id: 'primary', alias: 'Legacy system', system: true, ready: true, active: true, createdAt: 0 }] : [],
+      activeAccountId: legacy ? 'primary' : '', auth: { phase: 'idle' }, cliInstalled: true,
+    })
+    const removeAccount = vi.fn()
+    const readQuota = vi.fn()
+    const { slots } = loadClientBundleWithService({ listAccounts, readQuota, removeAccount, listModels: async () => ({ status: 'ok', models: [] }) })
+    const slot = slots.get('antigravity-acp')!
+    const pill = slots.get('antigravity-quota')!
+    const locale = { getSnapshot: () => ({ active: 'ru' }) }
+    let tree!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(React.createElement(React.Fragment, null,
+          React.createElement(slot.component, { ...slot.row.inject!(), locale }),
+          React.createElement(pill.component, { ...pill.row.inject!('test'), locale }),
+        ))
       })
-      const realFetch = createRealProxiedFetch()
-      const { runtime, killAll } = createRealSubprocessRuntime()
-      const cliRun = createSubprocessCliRun(runtime, () => resolveHttpsProxy(undefined))
-      const catalog = new CatalogStore({
-        cacheDir,
-        acpVersion: '1.4.0',
-        loadCliModels: () => fetchAgyModels(cliRun, REAL_AGY_BIN!, realAccount.dir),
-      })
-
-      const service = new AntigravityRemoteService(new Context(), {
-        accounts,
-        deps: { fetchImpl: realFetch },
-        cliQuotaEnabled: () => false,
-        resolveCli: () => (REAL_AGY_BIN ? { run: cliRun, cliPath: REAL_AGY_BIN } : undefined),
-        listModels: async (force) => {
-          await catalog.refreshCliModels(force)
-          const models = await catalog.listAllModels('antigravity-acp')
-          return { status: 'ok', models: models.map(({ id, name }) => ({ id, name })) }
-        },
-        installCli: async () => ({ installed: false, message: `官方 CLI 已存在：${REAL_AGY_BIN}` }),
-      })
-
-      try {
-        const { slots, getMountedFace } = loadClientBundleWithService(service)
-        const face = getMountedFace()!
-        const api = createAntigravityClientApi({
-          get: (name) => (name === 'remote.antigravity' ? face : undefined),
-        } satisfies ClientContextLike)
-
-        // 1. 经真实 Gateway arity + strict codec 校验调用全部 RPC 方法
-        await expect(api.readCurrentQuota()).resolves.toMatchObject({ status: 'ok' })
-        await expect(api.readCurrentQuota({ force: false, model: 'gemini-4-neon' })).resolves.toMatchObject({ status: 'ok' })
-        await expect(api.readAccountQuota('primary', false)).resolves.toMatchObject({ status: 'ok' })
-        await expect(api.listModels(false)).resolves.toMatchObject({ status: 'ok' })
-        await expect(api.listAccounts()).resolves.toMatchObject({ activeAccountId: 'primary', cliInstalled: true })
-        await expect(api.activateAccount('primary')).resolves.toMatchObject({ activeAccountId: 'primary' })
-        await expect(api.installCli()).resolves.toMatchObject({ installed: false })
-        // 真实 loopback OAuth 启动 → 立即取消
-        const started = await api.startAccountLogin({ mode: 'add', alias: 'UI-Check' })
-        expect(started.auth.phase).toBe('waiting')
-        await expect(api.cancelAccountLogin()).resolves.toMatchObject({ auth: { phase: 'cancelled' } })
-        // 校验非法回调被真实宿主拒绝（但通过了 Gateway arity/codec 校验）
-        await expect(api.submitAccountCallback('not-a-url')).rejects.toThrow()
-
-        // 2. 渲染真实额度药丸：显示真实的百分比，不报读取失败
-        const pillSlot = slots.get('antigravity-quota')!
-        const pillProps = pillSlot.row.inject!('sess-real-1')
-        let pillTree!: TestRenderer.ReactTestRenderer
-        await act(async () => {
-          pillTree = TestRenderer.create(React.createElement(pillSlot.component, pillProps))
-          await new Promise((r) => setTimeout(r, 150))
-        })
-        const pillText = JSON.stringify(pillTree.toJSON())
-        expect(pillText).toContain('Gemini')
-        expect(pillText).toMatch(/\d+%/)
-        expect(pillText).not.toContain('读取失败')
-        pillTree.unmount()
-
-        // 3. 渲染真实设置卡片（账号页 + 模型页）：零报错，真实展示账号与模型
-        const settingsSlot = slots.get('antigravity-acp')!
-        const settingsProps = settingsSlot.row.inject!()
-        let settingsTree!: TestRenderer.ReactTestRenderer
-        await act(async () => {
-          settingsTree = TestRenderer.create(React.createElement(settingsSlot.component, settingsProps))
-          await new Promise((r) => setTimeout(r, 250))
-        })
-        const settingsText = JSON.stringify(settingsTree.toJSON())
-        expect(settingsText).toContain('主账号（系统登录）')
-        expect(settingsText).toContain('Gemini 4 Neon')
-        expect(settingsText).not.toContain('expected 1 argument')
-        settingsTree.unmount()
-      } finally {
-        killAll()
-        await accounts.dispose()
-        await realFetch.close()
-      }
-    },
-    120_000,
-  )
+      expect(tree.root.findAllByType('article')).toHaveLength(0)
+      const rendered = JSON.stringify(tree.toJSON())
+      expect(rendered).toContain('Аккаунтов пока нет')
+      expect(rendered).toContain('Нет активного аккаунта')
+      expect(rendered).not.toContain('Legacy system')
+      expect(readQuota).not.toHaveBeenCalled()
+      expect(removeAccount).not.toHaveBeenCalled()
+    } finally { await act(async () => tree?.unmount()) }
+  })
 })

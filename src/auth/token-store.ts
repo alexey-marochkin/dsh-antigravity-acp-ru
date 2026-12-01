@@ -8,7 +8,7 @@
  */
 import { readFile } from 'node:fs/promises'
 import { homedir as osHomedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { writeAtomicJson } from '../storage/atomic-json.js'
 import { buildSubprocessEnv } from '../runtime/process-env.js'
@@ -38,6 +38,14 @@ export interface TokenState {
   accessToken?: string
   refreshToken?: string
   expiry?: string
+}
+
+export interface ManagedCredentials {
+  state: TokenState
+  source: 'acp' | 'cli'
+  client?: OAuthClientMeta
+  projectId?: string
+  trustedTokenUri?: boolean
 }
 
 export interface AcpCredentialDocument {
@@ -311,6 +319,41 @@ export async function readCliTokenState(
   return detail.state
 }
 
+// Читает только профиль: ACP имеет приоритет; старый файл CLI допустим лишь при отсутствии ACP.
+export async function readManagedCredentials(
+  home: string,
+  readText = (path: string) => readFile(path, 'utf8'),
+): Promise<ManagedCredentials | undefined> {
+  if (!home || !isAbsolute(home)) return undefined
+  let raw: unknown
+  try {
+    raw = JSON.parse(await readText(join(home, ...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME)))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') return undefined
+    const state = await readCliTokenState(home, readText)
+    return state && { source: 'cli', state }
+  }
+  if (!isRecord(raw)) return undefined
+  const state = parseTokenState(raw)
+  if (!hasAnyToken(state)) return undefined
+  const clientId = nonEmptyString(raw.client_id)
+  const clientSecret = nonEmptyString(raw.client_secret)
+  return {
+    state, source: 'acp', projectId: nonEmptyString(raw.project_id), trustedTokenUri: raw.token_uri === OAUTH_TOKEN_URL,
+    ...(clientId && clientSecret ? { client: { clientId, clientSecret } } : {}),
+  }
+}
+
+// Refresh-токен связан с приложением, выдавшим его; лишь старый формат CLI не хранит данные клиента.
+export function managedRefreshClient(
+  credentials: ManagedCredentials,
+  env?: Readonly<Record<string, string | undefined>>,
+): OAuthClientMeta {
+  if (credentials.source === 'cli') return resolveOAuthClient(env)
+  if (!credentials.client) throw new Error('В данных ACP нет полной пары OAuth-клиента. Войдите в профиль заново.')
+  return credentials.client
+}
+
 /** 仅用于隔离账号 HOME：把 OAuth 登录态写入官方 CLI 同格式文件。 */
 export async function writeCliTokenFile(homeDir: string, tokens: TokenSet): Promise<string> {
   const file = cliTokenPathFor(homeDir)
@@ -380,13 +423,11 @@ export interface AcpCredentialResult {
 }
 
 export interface EnsureAcpCredentialsDeps {
-  homeDir?: string
+  homeDir: string
   env?: Readonly<Record<string, string | undefined>>
   fetchImpl?: typeof fetch
   now?: () => number
   resolveProjectId?: (accessToken: string) => Promise<string | undefined>
-  /** 仅系统账号传入，用于在 `antigravity-oauth-token` 文件缺失时回退读取系统钥匙串。 */
-  readKeyring?: KeyringReader
 }
 
 async function readJsonSafe(path: string): Promise<unknown> {
@@ -398,12 +439,14 @@ async function readJsonSafe(path: string): Promise<unknown> {
 }
 
 /**
- * 为指定 HOME 准备 `acp_token.json` 与 `settings.json`。
- * 优先复用已有有效凭据；否则刷新或从官方 CLI 登录态只读导入。
- * 失败时不抛异常，返回 `{ ready: false, note }` 供调用方决定降级策略。
+ * Готовит ACP только в указанном профиле. Устаревший токен обновляется своим OAuth-клиентом,
+ * а прежний формат CLI импортируется только при отсутствии ACP.
  */
-export async function ensureAcpCredentials(deps: EnsureAcpCredentialsDeps = {}): Promise<AcpCredentialResult> {
-  const home = deps.homeDir ?? osHomedir()
+export async function ensureAcpCredentials(deps: EnsureAcpCredentialsDeps): Promise<AcpCredentialResult> {
+  const home = deps.homeDir
+  if (!home || !isAbsolute(home)) {
+    return { ready: false, status: 'unavailable', settingsWritten: false, tokenPath: '', settingsPath: '', note: 'Не задан каталог профиля.' }
+  }
   const now = deps.now ?? Date.now
   const acpDir = join(home, ...ACP_HOME_SUBPATH)
   const tokenPath = join(acpDir, ACP_TOKEN_FILENAME)
@@ -417,13 +460,12 @@ export async function ensureAcpCredentials(deps: EnsureAcpCredentialsDeps = {}):
     note: redactSensitiveText(note).slice(0, 240),
   })
 
-  const existingRaw = await readJsonSafe(tokenPath)
-  const existingRecord = isRecord(existingRaw) ? existingRaw : undefined
-  const existingState = parseTokenState(existingRaw)
-  const existingProjectId = nonEmptyString(existingRecord?.project_id)
+  const credentials = await readManagedCredentials(home)
+  if (!credentials?.state.refreshToken) return degrade('Не найдены данные входа ACP или прежнего CLI в этом профиле.', false)
+  const { state, source } = credentials
 
-  // 1. 已有可用 acp_token.json：补齐 settings.json 即可。
-  if (existingState.refreshToken && isTokenUsable(existingState, now())) {
+  // Не передаём агенту файл с посторонним token_uri даже при свежем access token.
+  if (source === 'acp' && credentials.trustedTokenUri && isTokenUsable(state, now())) {
     try {
       const existingSettings = await readJsonSafe(settingsPath)
       const hasAuthType = isRecord(existingSettings) && isRecord(existingSettings.auth) && existingSettings.auth.type === ACP_AUTH_TYPE
@@ -439,51 +481,16 @@ export async function ensureAcpCredentials(deps: EnsureAcpCredentialsDeps = {}):
     }
   }
 
-  // 2. 选择换发候选（已有 refresh_token 优先，回退官方 CLI 只读登录态 / 系统钥匙串）。
-  const cliDetail = await readCliTokenDetail(home, {
-    ...(deps.readKeyring ? { readKeyring: deps.readKeyring } : {}),
-  })
-  const cliState = cliDetail.state
-  let source: 'refreshed' | 'imported' = existingState.refreshToken ? 'refreshed' : 'imported'
-  const primaryCandidate = existingState.refreshToken ? existingState : cliState
-  if (!primaryCandidate?.refreshToken) {
-    if (cliDetail.keyringStatus === 'denied') {
-      return degrade('无法读取系统钥匙串中的官方 CLI 登录态（钥匙串已锁定或拒绝访问），请解锁钥匙串或在设置页「添加账号」登录', false)
-    }
-    return degrade('未找到可用的 Antigravity 登录态（acp_token.json 与 CLI 登录态均缺失）', false)
-  }
-
-  const client = resolveOAuthClient(deps.env)
-  let refreshed: TokenSet | undefined
-  let lastError: unknown
+  let client: OAuthClientMeta
+  let refreshed: TokenSet
   try {
-    refreshed = await refreshAccessToken({
-      refreshToken: primaryCandidate.refreshToken,
-      client,
-      fetchImpl: deps.fetchImpl,
-      now,
-    })
+    client = managedRefreshClient(credentials, deps.env)
+    refreshed = await refreshAccessToken({ refreshToken: credentials.state.refreshToken, client, fetchImpl: deps.fetchImpl, now })
   } catch (error) {
-    lastError = error
-    if (cliState?.refreshToken && cliState.refreshToken !== primaryCandidate.refreshToken) {
-      try {
-        refreshed = await refreshAccessToken({
-          refreshToken: cliState.refreshToken,
-          client,
-          fetchImpl: deps.fetchImpl,
-          now,
-        })
-        source = 'imported'
-      } catch (fallbackError) {
-        lastError = fallbackError
-      }
-    }
-  }
-  if (!refreshed) {
-    return degrade(`换发 access token 失败：${lastError instanceof Error ? lastError.message : String(lastError)}`, false)
+    return degrade(`换发 access token 失败：${error instanceof Error ? error.message : String(error)}`, false)
   }
 
-  let projectId = existingProjectId
+  let projectId = credentials.projectId
   if (!projectId && deps.resolveProjectId) {
     try {
       projectId = await deps.resolveProjectId(refreshed.accessToken)
@@ -498,12 +505,12 @@ export async function ensureAcpCredentials(deps: EnsureAcpCredentialsDeps = {}):
       client,
       {
         accessToken: refreshed.accessToken,
-        refreshToken: refreshed.refreshToken ?? primaryCandidate.refreshToken,
+        refreshToken: refreshed.refreshToken ?? credentials.state.refreshToken,
         ...(refreshed.expiresAt === undefined ? {} : { expiry: new Date(refreshed.expiresAt).toISOString() }),
       },
       projectId,
     )
-    return { ...base, ready: true, status: source, settingsWritten: true }
+    return { ...base, ready: true, status: source === 'acp' ? 'refreshed' : 'imported', settingsWritten: true }
   } catch (error) {
     return degrade(`无法写 acp_token.json：${error instanceof Error ? error.message : String(error)}`, false)
   }

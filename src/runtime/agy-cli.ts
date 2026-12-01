@@ -2,8 +2,10 @@
  * 官方 `agy` CLI 的只读取数通道：模型清单（`models`）、套餐额度（`-p /usage`）与
  * AI Credits（`-p /credits`）。绝不发对话、绝不写凭据，子进程一律经 ctx.subprocess。
  */
+import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, posix, win32 } from 'node:path'
+import { dirname, isAbsolute, posix, win32 } from 'node:path'
+import { cliTokenPathFor } from '../auth/token-store.js'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import type { CreditsSnapshot, QuotaBucket, QuotaGroup, QuotaSnapshot } from '../shared/rpc-contract.js'
 import { buildSubprocessEnv } from './process-env.js'
@@ -19,7 +21,7 @@ export interface CliRunResult {
 export interface CliRunRequest {
   argv: readonly string[]
   timeoutMs?: number
-  homeDir?: string
+  homeDir: string
 }
 
 export type CliRun = (request: CliRunRequest) => Promise<CliRunResult>
@@ -122,11 +124,11 @@ export function foldCliModelFamilies(rows: readonly CliModelEntry[]): CliModelEn
   }))
 }
 
-export async function fetchAgyModels(run: CliRun, cliPath: string, homeDir?: string): Promise<CliModelEntry[]> {
+export async function fetchAgyModels(run: CliRun, cliPath: string, homeDir: string): Promise<CliModelEntry[]> {
   const result = await run({
     argv: [cliPath, 'models'],
     timeoutMs: AGY_CLI_TIMEOUT_MS,
-    ...(homeDir ? { homeDir } : {}),
+    homeDir,
   })
   if (result.exitCode !== 0) {
     throw new AgyCliError('cli-failed', `agy models 退出码 ${result.exitCode}：${result.stderr.slice(-300)}`)
@@ -222,13 +224,13 @@ export function parseAgyUsage(value: unknown, updatedAt = new Date().toISOString
   }
 }
 
-export async function fetchAgyUsage(run: CliRun, cliPath: string, homeDir?: string): Promise<QuotaSnapshot> {
+export async function fetchAgyUsage(run: CliRun, cliPath: string, homeDir: string): Promise<QuotaSnapshot> {
   const updatedAt = new Date().toISOString()
   try {
     const result = await run({
       argv: [cliPath, '-p', '/usage', '--output-format', 'json'],
       timeoutMs: AGY_CLI_TIMEOUT_MS,
-      ...(homeDir ? { homeDir } : {}),
+      homeDir,
     })
     if (result.exitCode !== 0) {
       const message = redactSensitiveText(result.stderr.slice(-500))
@@ -276,13 +278,13 @@ export function parseAgyCredits(value: unknown): Pick<CreditsSnapshot, 'remainin
   }
 }
 
-export async function fetchAgyCredits(run: CliRun, cliPath: string, homeDir?: string): Promise<CreditsSnapshot> {
+export async function fetchAgyCredits(run: CliRun, cliPath: string, homeDir: string): Promise<CreditsSnapshot> {
   const updatedAt = new Date().toISOString()
   try {
     const result = await run({
       argv: [cliPath, '-p', '/credits', '--output-format', 'json'],
       timeoutMs: AGY_CLI_TIMEOUT_MS,
-      ...(homeDir ? { homeDir } : {}),
+      homeDir,
     })
     if (result.exitCode !== 0) {
       const message = redactSensitiveText(result.stderr.slice(-500))
@@ -322,6 +324,10 @@ export function createSubprocessCliRun(
   readProxy?: () => ProxySettings | undefined,
 ): CliRun {
   return async ({ argv, timeoutMs, homeDir }) => {
+    // Не запускаем вспомогательный CLI без собственной сессии именно в этом профиле.
+    if (!homeDir || !isAbsolute(homeDir) || !existsSync(cliTokenPathFor(homeDir))) {
+      throw new AgyCliError('cli-failed', 'У этой карточки нет отдельной сессии CLI. Для квоты выключите «Брать квоту через CLI».')
+    }
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs ?? AGY_CLI_TIMEOUT_MS)
     let handle: ReturnType<SubprocessRuntime['spawn']> | undefined
@@ -329,7 +335,7 @@ export function createSubprocessCliRun(
       handle = subprocess.spawn({
         argv,
         cwd: dirname(String(argv[0])),
-        env: buildSubprocessEnv({ proxy: readProxy?.(), ...(homeDir ? { homeDir } : {}) }),
+        env: buildSubprocessEnv({ proxy: readProxy?.(), homeDir }),
         stdio: {
           stdin: 'ignore',
           stdout: { maxBytes: 512 * 1024 },

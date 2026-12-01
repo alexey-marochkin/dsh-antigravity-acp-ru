@@ -12,8 +12,7 @@
 import type { ClientCapabilities } from '@agentclientprotocol/sdk'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { createSubprocessKeyringReader, ensureAcpCredentials } from '../auth/token-store.js'
-import type { KeyringReader } from '../auth/token-store.js'
+import { ensureAcpCredentials } from '../auth/token-store.js'
 import { AgentLink, agentStreamFromSubprocess, AGY_CLIENT_INFO, AGY_LINK_ERROR, launchAcpAgent } from '../protocol/agent-link.js'
 import type { AgentLinkHandlers } from '../protocol/agent-link.js'
 import { withAbort } from './abort.js'
@@ -28,7 +27,7 @@ import {
 import type { RuntimeDirectory } from './binary.js'
 import { describeLowIntegrity, isLowIntegrityTarget } from './integrity.js'
 import { ProxyConfigError, resolveProxy } from './proxy.js'
-import { describeAuthWait, redactSensitiveText } from './redact.js'
+import { redactSensitiveText } from './redact.js'
 import type { AntigravityHostConfig } from '../settings.js'
 import type { ResolvedAccount } from '../accounts/types.js'
 
@@ -46,13 +45,11 @@ export interface AcpRuntimeLog {
 export interface AcpRuntimeManagerOptions {
   subprocess: SubprocessRuntime
   readConfig: () => AntigravityHostConfig
-  resolveAccount: () => ResolvedAccount
+  resolveAccount: () => ResolvedAccount | undefined
   /** 判断指定链路是否仍有在途对话；切换账号时用于保护旧链路优雅排空。 */
   isLinkBusy?: (link: AgentLink) => boolean
   fetchImpl?: typeof fetch
   log?: AcpRuntimeLog
-  /** 仅系统账号使用：在 CLI token 文件缺失时只读回退系统钥匙串。 */
-  readKeyring?: KeyringReader
   /** 仅测试覆写：检查 Windows Low 完整性。 */
   checkLowIntegrity?: (executable: string) => Promise<boolean>
   /** 仅测试覆写：自定义凭据准备。 */
@@ -102,6 +99,7 @@ export class AcpRuntimeManager {
     signal?.throwIfAborted()
 
     const account = this.#options.resolveAccount()
+    if (!account?.dir || account.system) throw new LlmError('Добавьте аккаунт в настройках Antigravity ACP.', 'AGY_ACCOUNT_REQUIRED')
     const proxyKey = this.#currentProxyKey()
 
     // 1. 当前链路与账号、代理均一致且存活：直接复用并补齐调用方回调。
@@ -147,11 +145,15 @@ export class AcpRuntimeManager {
         }
         const latest = this.#options.resolveAccount()
         const latestProxyKey = this.#currentProxyKey()
-        if (latest.id === managed.accountId && latest.revision === managed.accountRevision && latestProxyKey === managed.proxyKey) {
+        if (!latest || latest.id !== managed.accountId || latest.revision !== managed.accountRevision) {
+          void this.#recycleManaged(managed).catch(() => undefined)
+          throw new LlmError('Аккаунт изменился во время запуска ACP. Повторите запрос.', 'AGY_ACCOUNT_CHANGED')
+        }
+        if (latestProxyKey === managed.proxyKey) {
           if (this.#current && this.#current !== managed) this.#retireCurrent()
           this.#current = managed
         } else {
-          // 启动期间账号或代理又切换了：先登记为 retired，让本次调用方用完后自然排空回收。
+          // При смене прокси текущий запрос можно завершить от того же аккаунта.
           this.#retired.set(managed.link, managed)
         }
         return managed
@@ -172,7 +174,7 @@ export class AcpRuntimeManager {
   async retireIfAccountChanged(): Promise<void> {
     if (!this.#current) return
     const account = this.#options.resolveAccount()
-    if (this.#current.accountId !== account.id || this.#current.accountRevision !== account.revision) {
+    if (!account || this.#current.accountId !== account.id || this.#current.accountRevision !== account.revision) {
       this.#retireCurrent()
       await this.drainRetired()
     }
@@ -314,16 +316,10 @@ export class AcpRuntimeManager {
       }
 
       const prepareCreds = this.#options.prepareCredentials ?? ensureAcpCredentials
-      const readKeyring = account.system
-        ? (this.#options.readKeyring ?? createSubprocessKeyringReader(this.#options.subprocess))
-        : undefined
-      const cred = await prepareCreds({
-        homeDir: account.home,
-        fetchImpl: this.#options.fetchImpl,
-        ...(readKeyring ? { readKeyring } : {}),
-      })
+      const cred = await prepareCreds({ homeDir: account.dir, fetchImpl: this.#options.fetchImpl })
       if (!cred.ready) {
-        this.#options.log?.warn(`antigravity-acp: 凭据导入未就绪（账号 ${account.id}）：${cred.note ?? '未知原因'}`)
+        throw new LlmError('Данные входа профиля недоступны. Нажмите «Войти заново» на его карточке. '
+          + redactSensitiveText(cred.note ?? ''), 'AGY_ACCOUNT_AUTH_REQUIRED')
       }
 
       launchSignal.throwIfAborted()
@@ -334,7 +330,7 @@ export class AcpRuntimeManager {
         extraArgs,
         tmpDir: directory.tmpDir,
         proxy,
-        ...(account.dir ? { homeDir: account.dir } : {}),
+        homeDir: account.dir,
         signal: launchSignal,
       })
 
@@ -349,16 +345,6 @@ export class AcpRuntimeManager {
       link.start()
 
       await link.initialize({ clientCapabilities: AGY_CLIENT_CAPABILITIES })
-      if (!cred.ready) {
-        try {
-          await link.authenticate()
-        } catch (authError) {
-          const stderr = handle.collected.stderr?.readFrom(0).text ?? ''
-          const authWaitHint = describeAuthWait(stderr)
-          if (authWaitHint) throw new LlmError(authWaitHint, AGY_LINK_ERROR.AUTH_TIMEOUT)
-          throw authError
-        }
-      }
 
       if (this.#disposed) throw new LlmError('Antigravity ACP 插件已卸载', AGY_LINK_ERROR.LINK_CLOSED)
 

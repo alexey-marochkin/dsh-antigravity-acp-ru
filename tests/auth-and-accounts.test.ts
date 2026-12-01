@@ -55,6 +55,7 @@ describe('auth & accounts domain (pure invariants)', () => {
 
     const url = buildAuthorizeUrl({ clientId: 'cid', challenge: pkce.challenge, state: 'st123' })
     expect(url).toContain('code_challenge_method=S256')
+    expect(new URL(url).searchParams.get('prompt')?.split(' ')).toEqual(expect.arrayContaining(['select_account', 'consent']))
     expect(url).not.toContain('openid')
 
     expect(parseManualCallback('http://localhost:51121/oauth-callback?code=abc&state=st123', 'st123')).toEqual({ ok: true, code: 'abc' })
@@ -81,7 +82,6 @@ describe('auth & accounts domain (pure invariants)', () => {
 
   it('accounts store enforces directory containment and real loopback OAuth listener starts & cancels cleanly', async () => {
     const baseDir = makeTemp('agy-accounts-')
-    const sysHome = makeTemp('agy-syshome-')
 
     expect(isContainedDir(baseDir, join(baseDir, 'acc_1'))).toBe(true)
     expect(isContainedDir(baseDir, join(baseDir, '..', 'escape'))).toBe(false)
@@ -96,7 +96,6 @@ describe('auth & accounts domain (pure invariants)', () => {
 
     const manager = new AccountsManager({
       baseDir,
-      homeDir: sysHome,
       loginPort: 0,
       openBrowser: async () => false,
     })
@@ -115,12 +114,12 @@ describe('auth & accounts domain (pure invariants)', () => {
       const cancelled = await manager.cancelLogin()
       expect(cancelled.snapshot.auth.phase).toBe('cancelled')
 
-      // 切换与删除临时账号，系统账号受保护
       manager.activate('acc_disposable')
-      expect(manager.active().id).toBe('acc_disposable')
+      expect(manager.active()?.id).toBe('acc_disposable')
       await manager.remove('acc_disposable')
-      expect(manager.active().id).toBe(SYSTEM_ACCOUNT_ID)
-      await expect(manager.remove(SYSTEM_ACCOUNT_ID)).rejects.toThrow('系统账号不可删除')
+      expect(manager.active()).toBeUndefined()
+      expect(manager.snapshot().accounts).toEqual([])
+      expect(manager.resolve(SYSTEM_ACCOUNT_ID)).toBeUndefined()
     } finally {
       await manager.dispose()
     }
@@ -136,7 +135,6 @@ describe('auth & accounts domain (pure invariants)', () => {
     expect(() => extractRefreshTokenInput('{bad json')).toThrow('JSON')
 
     const baseDir = makeTemp('agy-rt-accounts-')
-    const sysHome = makeTemp('agy-rt-syshome-')
     const fakeFetch: typeof fetch = async (input) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       if (url.includes('/token')) {
@@ -156,7 +154,6 @@ describe('auth & accounts domain (pure invariants)', () => {
 
     const manager = new AccountsManager({
       baseDir,
-      homeDir: sysHome,
       fetchImpl: fakeFetch,
       randomId: () => 'acc_rt_1',
     })
@@ -180,7 +177,7 @@ describe('auth & accounts domain (pure invariants)', () => {
         mode: 'relogin',
         id: SYSTEM_ACCOUNT_ID,
         refreshToken: '1//0e-valid-rt-value',
-      })).rejects.toThrow('系统账号')
+      })).rejects.toThrow()
     } finally {
       await manager.dispose()
     }
@@ -225,20 +222,6 @@ describe('auth & accounts domain (pure invariants)', () => {
     expect(deniedQuota.error?.code).toBe('token-missing')
     expect(deniedQuota.error?.message).toContain('系统钥匙串')
 
-    // AccountsManager.refreshSystemReady 探测钥匙串并更新系统账号 ready（不污染隔离账号）
-    const baseDir = makeTemp('agy-acc-kr-')
-    const manager = new AccountsManager({
-      baseDir,
-      homeDir: emptyHome,
-      readKeyring: async () => ({ status: 'ok', payload: b64Wrapped }),
-    })
-    try {
-      expect(manager.snapshot().accounts[0]?.ready).toBe(false)
-      expect(await manager.refreshSystemReady()).toBe(true)
-      expect(manager.snapshot().accounts[0]?.ready).toBe(true)
-    } finally {
-      await manager.dispose()
-    }
   })
 })
 

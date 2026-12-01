@@ -79,7 +79,7 @@ interface RawRemoteFace {
 
 export interface AntigravityClientApi {
   /** 读取当前账号额度并广播给额度药丸。 */
-  readCurrentQuota(req?: Omit<ReadQuotaRequest, 'accountId'>): Promise<QuotaSnapshot>
+  readCurrentQuota(req?: Omit<ReadQuotaRequest, 'accountId'>): Promise<QuotaSnapshot | null>
   /** 读取指定账号额度（不广播给药丸，用于设置页逐账号卡片）。 */
   readAccountQuota(accountId: string, force?: boolean): Promise<QuotaSnapshot>
   /** 订阅当前账号最新额度（药丸用）。 */
@@ -127,6 +127,7 @@ export function mountAntigravityRemote(ctx: ClientContextLike): () => void {
 export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityClientApi {
   const quotaListeners = new Set<(snapshot: QuotaSnapshot) => void>()
   const accountListeners = new Set<() => void>()
+  let accountVersion = 0
 
   const call = async <T>(
     invoke: (face: RawRemoteFace) => Promise<unknown> | undefined,
@@ -140,7 +141,15 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
 
   return {
     async readCurrentQuota(req) {
-      const snapshot = await call<QuotaSnapshot>((face) => face.readQuota?.(req))
+      // Не запрашиваем квоту без ID: старые хосты в этом случае используют системный CLI.
+      const version = accountVersion
+      const { accounts, activeAccountId } = await call<AccountsResult>((face) => face.listAccounts?.())
+      const account = accounts.find(row => row.id === activeAccountId && !row.system)
+      if (!account || version !== accountVersion) return null
+      if (!account.ready) return { status: 'error', groups: [], updatedAt: new Date().toISOString(),
+        error: { code: 'token-missing', message: 'Нажмите «Войти заново» на активной карточке в настройках Antigravity ACP.' } }
+      const snapshot = await call<QuotaSnapshot>((face) => face.readQuota?.({ ...req, accountId: account.id }))
+      if (version !== accountVersion) return null
       if (snapshot.status === 'ok') {
         for (const listener of quotaListeners) listener(snapshot)
       }
@@ -154,6 +163,7 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       return () => { quotaListeners.delete(listener) }
     },
     notifyAccountChanged() {
+      accountVersion++
       for (const listener of accountListeners) listener()
     },
     subscribeAccountChanged(listener) {
