@@ -1,5 +1,5 @@
 /**
- * Web Client 国际化支持：接入宿主 `ctx.get('locale')` 服务并内置完整中英文词典。
+ * Web Client 国际化支持：接入宿主 `ctx.get('locale')` 服务并内置完整中英俄词典。
  * 宿主未提供 locale 服务（如独立单元测试）时默认回退中文词典。
  */
 import React from 'react'
@@ -65,6 +65,7 @@ export const CLIENT_LOCALE_ZH: Record<string, string> = {
   'accounts.notReadyQuotaHint': '未登录，完成登录后将自动读取额度',
 
   'models.hint': '点击模型切换是否在 DSH 模型选择器中显示',
+  'models.search': '搜索模型…',
   'models.refresh': '刷新模型目录',
   'models.refreshing': '刷新目录中…',
   'models.empty': '模型目录为空；请点击「刷新模型目录」或先发起一次对话。',
@@ -172,6 +173,7 @@ export const CLIENT_LOCALE_EN: Record<string, string> = {
   'accounts.notReadyQuotaHint': 'Not signed in yet; quota will load after sign-in.',
 
   'models.hint': 'Click a model to toggle visibility in the DSH model selector',
+  'models.search': 'Search models…',
   'models.refresh': 'Refresh catalog',
   'models.refreshing': 'Refreshing…',
   'models.empty': 'Model catalog is empty; click "Refresh catalog" or start a conversation first.',
@@ -228,6 +230,114 @@ export const CLIENT_LOCALE_EN: Record<string, string> = {
   'quota.fallbackHint': 'Shared quota group',
 }
 
+export const CLIENT_LOCALE_RU: Record<string, string> = {
+  'settings.label': 'Antigravity ACP',
+  'settings.tablist': 'Вкладки настроек Antigravity',
+  'settings.tab.account': 'Аккаунты',
+  'settings.tab.models': 'Модели',
+  'settings.tab.advanced': 'Подключение и доп. настройки',
+  'settings.noDescribe': 'Хост не предоставил settings.describe — невозможно изменить настройки плагина.',
+  'settings.saving': 'Сохранение…',
+  'settings.saved': 'Сохранено; текущие диалоги не затрагиваются.',
+  'settings.saveModels': 'Сохранить список моделей',
+  'settings.saveAdvanced': 'Сохранить доп. настройки',
+  'settings.discard': 'Отменить изменения',
+  'settings.readonly': 'Настройки доступны только для чтения или запись конфигурации плагина не найдена — сохранение недоступно.',
+
+  'accounts.newAliasPlaceholder': 'Метка аккаунта (необязательно)',
+  'accounts.addLogin': 'Добавить аккаунт',
+  'accounts.importRt': 'Импорт по токену',
+  'accounts.importRtTitle': 'Импорт аккаунта по токену обновления',
+  'accounts.importRtHint': 'Вставьте refresh_token или JSON с полем refresh_token (например antigravity-oauth-token / acp_token.json) — логин и адрес почты будут получены автоматически.',
+  'accounts.importRtPlaceholder': 'Вставьте refresh_token или JSON целиком…',
+  'accounts.importRtSubmit': 'Импортировать',
+  'accounts.importRtCancel': 'Отмена',
+  'accounts.installCli': 'Установить официальный CLI',
+  'accounts.installingCli': 'Установка…',
+  'accounts.installingCliNotice': 'Загрузка и проверка официального agy CLI…',
+  'accounts.retry': 'Повторить',
+  'accounts.authInProgress': 'Идёт авторизация',
+  'accounts.waitingAuth': 'Ожидание авторизации Google…',
+  'accounts.cancelLogin': 'Отменить вход',
+  'accounts.copyAuthUrl': 'Скопировать ссылку авторизации',
+  'accounts.copied': 'Скопировано',
+  'accounts.copyFailed': 'Не удалось скопировать — выделите вручную',
+  'accounts.openAuthPage': 'Открыть страницу авторизации Google',
+  'accounts.callbackPlaceholder': 'Если на компьютере с DSH нет браузера, вставьте адрес, на который Google перенаправил вас после входа (http://localhost:51121/oauth-callback?...)',
+  'accounts.submitCallback': 'Отправить обратный вызов',
+  'accounts.activeTag': 'Активен',
+  'accounts.readyTag': 'Вход выполнен',
+  'accounts.notReadyTag': 'Вход не выполнен',
+  'accounts.useAccount': 'Использовать аккаунт',
+  'accounts.relogin': 'Войти заново',
+  'accounts.delete': 'Удалить',
+  'accounts.confirmDelete': 'Подтвердить удаление',
+  'accounts.loginSuccess': 'Вход выполнен',
+  'accounts.loginFailed': 'Не удалось войти',
+  'accounts.planPrefix': 'Тариф: ',
+  'accounts.planQuota': 'Квота тарифа',
+  'accounts.refreshQuota': 'Обновить квоту',
+  'accounts.refreshing': 'Обновление…',
+  'accounts.notReadyQuotaHint': 'Вход ещё не выполнен; квота загрузится после входа.',
+
+  'models.hint': 'Нажмите на модель, чтобы показать или скрыть её в селекторе моделей DSH',
+  'models.search': 'Поиск моделей…',
+  'models.refresh': 'Обновить каталог',
+  'models.refreshing': 'Обновление каталога…',
+  'models.empty': 'Каталог моделей пуст; нажмите «Обновить каталог» или начните диалог.',
+  'models.otherFamily': 'Прочее',
+  'models.notInCatalog': 'Нет в текущем каталоге',
+  'models.allHiddenWarn': 'Если скрыть все модели, Antigravity исчезнет из селектора моделей.',
+  'models.familyAriaSuffix': ' модели',
+
+  'advanced.hint': 'Эти настройки применяются сразу после сохранения, без перезапуска DSH.',
+  'advanced.proxyUrl.label': 'Адрес исходящего прокси',
+  'advanced.proxyUrl.placeholder': 'http://127.0.0.1:7890 (пусто — наследовать прокси хоста)',
+  'advanced.proxyUrl.desc': 'Поддерживаются HTTP/HTTPS/SOCKS5; localhost / 127.0.0.1 / ::1 всегда обходятся.',
+  'advanced.agentMode.label': 'Режим сессии (agentMode)',
+  'advanced.agentMode.placeholder': 'Пусто — использовать значение по умолчанию, например auto / plan / accept-edits',
+  'advanced.agentMode.desc': 'Применяется только к новым или восстановленным сессиям ACP.',
+  'advanced.agyCliPath.label': 'Путь к официальному agy CLI',
+  'advanced.agyCliPath.placeholder': 'Пусто — искать в AGY_CLI_BIN, PATH и каталогах установки по умолчанию',
+  'advanced.cliQuotaEnabled.label': 'Брать квоту через CLI (cliQuotaEnabled)',
+  'advanced.cliQuotaEnabled.desc': 'При включении используются agy -p /usage и /credits (включая AI Credits); если CLI не найден, возвращается ошибка без отката на HTTP.',
+  'advanced.resumeSessions.label': 'Восстанавливать сессии между запусками (resumeSessions)',
+  'advanced.resumeSessions.desc': 'Подключает прежние сессии ACP через session/resume после перезапуска или освобождения по простою.',
+  'advanced.idleRecycleMs.label': 'Таймаут освобождения по простою (мс)',
+  'advanced.idleRecycleMs.desc': 'По умолчанию 900000 (15 минут), диапазон 0–3600000; 0 отключает автоматическое освобождение.',
+  'advanced.cancelGraceMs.label': 'Период ожидания после отмены (мс)',
+  'advanced.cancelGraceMs.desc': 'По умолчанию 30000, диапазон 0–60000; 0 — освобождать сразу после отмены.',
+  'advanced.invalidRange': 'Введите целое число в допустимом диапазоне.',
+
+  'quota.window5h': '5 ч',
+  'quota.windowWeekly': 'Еженедельно',
+  'quota.windowDefault': 'Квота',
+  'quota.resetSoon': 'Скоро сбросится',
+  'quota.resetMin': 'Сброс через {m} мин',
+  'quota.resetHourMin': 'Сброс через {h} ч {m} мин',
+  'quota.resetHour': 'Сброс через {h} ч',
+  'quota.resetDayHour': 'Сброс через {d} дн. {h} ч',
+  'quota.creditsAria': 'Баланс AI Credits',
+  'quota.creditsLabel': 'AI Credits',
+  'quota.loading': 'Загрузка…',
+  'quota.loadingQuota': 'Загрузка квоты…',
+  'quota.queryFailed': 'Ошибка запроса',
+  'quota.notProvided': 'Недоступно',
+  'quota.noData': 'Данные о квоте не предоставлены',
+  'quota.disabled': 'Отключено',
+  'quota.disabledWindow': 'Окно недоступно',
+  'quota.unknown': 'Неизвестно',
+  'quota.readFailed': 'Сбой',
+  'quota.reading': 'Загрузка',
+  'quota.otherGroup': 'Прочая квота',
+  'quota.popoverTitle': 'Квота Antigravity',
+  'quota.refresh': 'Обновить',
+  'quota.close': 'Закрыть',
+  'quota.remainingSuffix': ' осталось',
+  'quota.noBuckets': 'Нет окон квоты',
+  'quota.fallbackHint': 'Общая группа квоты',
+}
+
 export type TranslateFn = (key: string, params?: Record<string, string | number>) => string
 
 function formatTemplate(template: string, params?: Record<string, string | number>): string {
@@ -237,9 +347,10 @@ function formatTemplate(template: string, params?: Record<string, string | numbe
   )
 }
 
-export function createStaticTranslator(lang: 'zh' | 'en' = 'zh'): TranslateFn {
-  const dict = lang === 'en' ? CLIENT_LOCALE_EN : CLIENT_LOCALE_ZH
-  return (key, params) => formatTemplate(dict[key] ?? CLIENT_LOCALE_ZH[key] ?? key, params)
+export function createStaticTranslator(lang: 'zh' | 'en' | 'ru' = 'zh'): TranslateFn {
+  const dict = lang === 'en' ? CLIENT_LOCALE_EN : lang === 'ru' ? CLIENT_LOCALE_RU : CLIENT_LOCALE_ZH
+  const fallback = lang === 'ru' ? CLIENT_LOCALE_EN : CLIENT_LOCALE_ZH
+  return (key, params) => formatTemplate(dict[key] ?? fallback[key] ?? key, params)
 }
 
 export function registerClientLocales(locale: ClientLocaleServiceLike | undefined): () => void {
@@ -251,6 +362,9 @@ export function registerClientLocales(locale: ClientLocaleServiceLike | undefine
   try {
     disposers.push(locale.register(CLIENT_LOCALE_NS, 'en', CLIENT_LOCALE_EN))
   } catch { /* 忽略重复或不支持的注册 */ }
+  try {
+    disposers.push(locale.register(CLIENT_LOCALE_NS, 'ru', CLIENT_LOCALE_RU))
+  } catch { /* 忽略重复或不支持的注册 */ }
   return () => {
     for (const dispose of disposers) {
       try { dispose() } catch { /* ignore */ }
@@ -258,10 +372,12 @@ export function registerClientLocales(locale: ClientLocaleServiceLike | undefine
   }
 }
 
-function resolveLangFromService(locale: ClientLocaleServiceLike | undefined): 'zh' | 'en' {
+function resolveLangFromService(locale: ClientLocaleServiceLike | undefined): 'zh' | 'en' | 'ru' {
   const active = locale?.getSnapshot?.()?.active ?? locale?.getLocale?.()?.active
   if (!active) return 'zh'
-  return active.toLowerCase().startsWith('en') ? 'en' : 'zh'
+  const tag = active.toLowerCase()
+  if (tag.startsWith('ru')) return 'ru'
+  return tag.startsWith('en') ? 'en' : 'zh'
 }
 
 export function useClientTranslator(locale?: ClientLocaleServiceLike): TranslateFn {

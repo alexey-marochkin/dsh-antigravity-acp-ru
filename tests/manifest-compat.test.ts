@@ -164,7 +164,7 @@ describe('宿主兼容性声明', () => {
     expect(manifest.files).toContain('locale/*.json')
     expect(existsSync(join(root, 'icon.svg'))).toBe(true)
 
-    for (const lang of ['en', 'zh']) {
+    for (const lang of ['en', 'zh', 'ru']) {
       const parsed = JSON.parse(readFileSync(join(root, 'locale', `${lang}.json`), 'utf8')) as {
         meta?: { title?: string; description?: string }
       }

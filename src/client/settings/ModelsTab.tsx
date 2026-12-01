@@ -71,6 +71,7 @@ export function ModelsTab({
       items={items}
       disabled={disabled}
       hint={t('models.hint')}
+      searchPlaceholder={t('models.search')}
       emptyText={t('models.empty')}
       onRefresh={onRefresh}
       refreshing={refreshing}

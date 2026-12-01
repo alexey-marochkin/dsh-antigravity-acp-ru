@@ -157,6 +157,22 @@ function toResolvedAccount(probe: (typeof REAL_READY_ACCOUNTS)[number], revision
 }
 
 describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)('v1.0 real-ACP state-machine end-to-end regressions', () => {
+  it('remembers a random marker on the same live ACP session', async () => {
+    const stack = await createRealStack(toResolvedAccount(REAL_READY_ACCOUNTS[0]!))
+    const marker = `DSH-${crypto.randomUUID().slice(0, 8)}`
+    const sessionId = `smoke-${crypto.randomUUID()}` as GenerateOptions['sessionId']
+    const base = { provider: 'antigravity-acp', model: MODEL, sessionId }
+    const first = createUserMessage({ content: [{ type: 'text', text: `Запомни код ${marker}. Ответь только: ОК.` }], source: { kind: 'user' } })
+    const r1 = await runStream(stack.adapter, { ...base, messages: [first] })
+    expect(r1.finishKind, r1.failureCode).toBe('stop')
+    const answer = createAssistantMessage({ content: r1.blocks, source: { provider: base.provider, model: MODEL } })
+    const ask = createUserMessage({ content: [{ type: 'text', text: 'Какой код я просил запомнить? Ответь только кодом.' }], source: { kind: 'user' } })
+    const r2 = await runStream(stack.adapter, { ...base, messages: [first, answer, ask] })
+    expect(r2.finishKind, r2.failureCode).toBe('stop')
+    expect(r2.text).toContain(marker)
+    expect(stack.logs.some(line => line.includes('reused=true'))).toBe(true)
+  }, 180_000)
+
   it('isolates per-model thought_level, prevents defaultEffort pollution, and hot-switches effort in-place on reuse & resume without replay', async () => {
     const stack = await createRealStack(toResolvedAccount(REAL_READY_ACCOUNTS[0]!))
     await stack.catalog.refreshCliModels(true)

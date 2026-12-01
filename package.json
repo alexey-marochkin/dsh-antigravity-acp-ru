@@ -1,7 +1,7 @@
 {
   "name": "dsh-bundle-antigravity-acp",
-  "version": "1.2.4",
-  "description": "DeepSeek Harness host bundle that talks to the official Antigravity ACP server over stdio (Agent Client Protocol v1).",
+  "version": "1.2.4-ru.2",
+  "description": "Официальный агент Google Antigravity через ACP для DeepSeek Harness: сессии, модели и инструменты DSH. Русский интерфейс.",
   "displayName": "Antigravity ACP",
   "keywords": [
     "dsh",
@@ -15,11 +15,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/AlaIchhe/dsh-antigravity-acp.git"
+    "url": "git+https://github.com/alexey-marochkin/dsh-antigravity-acp-ru.git"
   },
-  "homepage": "https://github.com/AlaIchhe/dsh-antigravity-acp#readme",
+  "homepage": "https://github.com/alexey-marochkin/dsh-antigravity-acp-ru#readme",
   "bugs": {
-    "url": "https://github.com/AlaIchhe/dsh-antigravity-acp/issues"
+    "url": "https://github.com/alexey-marochkin/dsh-antigravity-acp-ru/issues"
   },
   "type": "module",
   "icon": "./icon.svg",

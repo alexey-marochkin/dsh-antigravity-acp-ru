@@ -12,6 +12,7 @@ import { SETTINGS_ENTRY_ID, matchSettingsNamespace } from '../../shared/rpc-cont
 import type { ModelRowView, SettingsNamespaceLike } from '../../shared/rpc-contract.js'
 import { useClientTranslator } from '../i18n.js'
 import type { ClientLocaleServiceLike } from '../i18n.js'
+import { useHostMessageLocalizer } from '../host-message.js'
 import { unwrapEnvelope } from '../remote.js'
 import type { AntigravityClientApi, ClientContextLike } from '../remote.js'
 import { AccountsTab } from './AccountsTab.js'
@@ -50,6 +51,7 @@ export function AntigravitySettingsCard({
   locale?: ClientLocaleServiceLike
 }) {
   const t = useClientTranslator(locale)
+  const localize = useHostMessageLocalizer(locale)
   const [tab, setTab] = React.useState<'account' | 'models' | 'advanced'>('account')
   const [models, setModels] = React.useState<ModelRowView[]>([])
   const [refreshingModels, setRefreshingModels] = React.useState(false)
@@ -236,7 +238,7 @@ export function AntigravitySettingsCard({
           id: 'account',
           label: t('settings.tab.account'),
           keepMounted: true,
-          content: <AccountsTab api={api} active={tab === 'account'} t={t} />,
+          content: <AccountsTab api={api} active={tab === 'account'} t={t} localize={localize} />,
         },
         {
           id: 'models',
@@ -244,7 +246,7 @@ export function AntigravitySettingsCard({
           keepMounted: true,
           content: (
             <>
-              {status ? <Notice kind={status.kind}>{status.text}</Notice> : null}
+              {status ? <Notice kind={status.kind}>{localize(status.text)}</Notice> : null}
               <ModelsTab
                 models={models}
                 hiddenModels={draft}
@@ -272,7 +274,7 @@ export function AntigravitySettingsCard({
           keepMounted: true,
           content: (
             <>
-              {status ? <Notice kind={status.kind}>{status.text}</Notice> : null}
+              {status ? <Notice kind={status.kind}>{localize(status.text)}</Notice> : null}
               {!writable ? <Notice kind="busy">{t('settings.readonly')}</Notice> : null}
               <AdvancedTab
                 draft={advDraft}

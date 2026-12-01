@@ -7,6 +7,8 @@ import { Button, Card, CodeBlock, ConfirmButton, Notice, Tag, TextInput } from '
 import type { AccountView, AccountsResult, QuotaSnapshot } from '../../shared/rpc-contract.js'
 import { createStaticTranslator } from '../i18n.js'
 import type { TranslateFn } from '../i18n.js'
+import { DEFAULT_HOST_LOCALIZE } from '../host-message.js'
+import type { HostMessageLocalizer } from '../host-message.js'
 import type { AntigravityClientApi } from '../remote.js'
 import { QuotaDetails } from '../quota-view.js'
 
@@ -17,11 +19,13 @@ function AccountQuotaBlock({
   account,
   active,
   t,
+  localize,
 }: {
   api: AntigravityClientApi
   account: AccountView
   active: boolean
   t: TranslateFn
+  localize: HostMessageLocalizer
 }) {
   const [data, setData] = React.useState<QuotaSnapshot | null>(null)
   const [refreshing, setRefreshing] = React.useState(false)
@@ -67,7 +71,7 @@ function AccountQuotaBlock({
       {!account.ready && !data ? (
         <span className="dpui-field-desc">{t('accounts.notReadyQuotaHint')}</span>
       ) : (
-        <QuotaDetails data={data} showCredits={true} t={t} />
+        <QuotaDetails data={data} showCredits={true} t={t} localize={localize} />
       )}
     </div>
   )
@@ -77,10 +81,12 @@ export function AccountsTab({
   api,
   active = true,
   t = DEFAULT_T,
+  localize = DEFAULT_HOST_LOCALIZE,
 }: {
   api: AntigravityClientApi
   active?: boolean
   t?: TranslateFn
+  localize?: HostMessageLocalizer
 }) {
   const [state, setState] = React.useState<AccountsResult | null>(null)
   const [busy, setBusy] = React.useState(false)
@@ -196,7 +202,7 @@ export function AccountsTab({
       {notice ? (
         <Notice kind={notice.kind}>
           <div className="dpui-row-between">
-            <span>{notice.text}</span>
+            <span>{localize(notice.text)}</span>
             {!state && notice.kind === 'error' ? (
               <Button onClick={() => { void refresh() }}>
                 {t('accounts.retry')}
@@ -295,7 +301,7 @@ export function AccountsTab({
       {authInFlight ? (
         <Card aria-label={t('accounts.authInProgress')}>
           <div className="dpui-row-between">
-            <strong>{auth?.message ?? t('accounts.waitingAuth')}</strong>
+            <strong>{auth?.message ? localize(auth.message) : t('accounts.waitingAuth')}</strong>
             <Button onClick={() => { void runAction(() => api.cancelAccountLogin()) }}>
               {t('accounts.cancelLogin')}
             </Button>
@@ -341,7 +347,7 @@ export function AccountsTab({
           <Card key={account.id} as="article" active={account.active}>
             <div className="dpui-row-between">
               <div className="dpui-row">
-                <strong>{account.alias}</strong>
+                <strong>{account.system ? localize(account.alias) : account.alias}</strong>
                 {account.email ? <span className="dpui-muted">{account.email}</span> : null}
                 {account.active ? <Tag tone="ok">{t('accounts.activeTag')}</Tag> : null}
                 <Tag>{account.ready ? t('accounts.readyTag') : t('accounts.notReadyTag')}</Tag>
@@ -374,7 +380,7 @@ export function AccountsTab({
                 ) : null}
               </div>
             </div>
-            <AccountQuotaBlock api={api} account={account} active={active} t={t} />
+            <AccountQuotaBlock api={api} account={account} active={active} t={t} localize={localize} />
           </Card>
         ))}
       </div>

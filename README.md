@@ -1,4 +1,24 @@
-# dsh-antigravity-acp
+# Antigravity ACP для DeepSeek Harness
+
+Русская версия [AlaIchhe/dsh-antigravity-acp](https://github.com/AlaIchhe/dsh-antigravity-acp) на базе [v1.2.4](https://github.com/AlaIchhe/dsh-antigravity-acp/releases/tag/v1.2.4). Это отдельный форк с русским интерфейсом, а не переупаковка прежнего многопровайдерного плагина. Логика ACP и его ограничения остаются такими же, как у AlaIchhe. Исходная лицензия MIT и сведения об авторах сохранены.
+
+**Начало работы:** выберите русский язык в DSH и откройте **Настройки → Antigravity ACP**. Если официальный `agy` уже авторизован, начните с системного аккаунта. Иначе войдите через браузер. Во вкладке моделей обновите каталог, затем в **новом чате** выберите модель провайдера **Antigravity (ACP)**. При замене другого плагина прежние ACP-сессии не обязательно можно продолжить: история чата в DSH и карта сессий агента — разные вещи. При повторной отправке истории в новую ACP-сессию действует бюджет 150 000 байт; он не ограничивает весь чат при нормальном продолжении той же сессии.
+
+**Установка этой версии из исходников** (Node.js 22.19+):
+
+```sh
+git clone https://github.com/alexey-marochkin/dsh-antigravity-acp-ru.git
+cd dsh-antigravity-acp-ru
+npm ci --ignore-scripts
+npm run build
+npm pack
+```
+
+В менеджере плагинов DSH установите полученный `.tgz`. Если в профиле уже работает другой плагин с идентификатором `llm-antigravity-acp`, сохраните его настройки и установочный пакет для отката и удалите прежний пакет перед заменой. Установка по имени из публичного npm установит **оригинальную**, а не русскую сборку.
+
+---
+
+## Документация AlaIchhe (中文)
 
 [![Publish package](https://github.com/AlaIchhe/dsh-antigravity-acp/actions/workflows/publish.yml/badge.svg)](https://github.com/AlaIchhe/dsh-antigravity-acp/actions/workflows/publish.yml)
 

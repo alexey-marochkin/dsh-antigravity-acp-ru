@@ -17,6 +17,8 @@ import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import type { CreditsSnapshot, QuotaBucket, QuotaSnapshot } from '../shared/rpc-contract.js'
 import { createStaticTranslator, useClientTranslator } from './i18n.js'
 import type { ClientLocaleServiceLike, TranslateFn } from './i18n.js'
+import { DEFAULT_HOST_LOCALIZE, useHostMessageLocalizer } from './host-message.js'
+import type { HostMessageLocalizer } from './host-message.js'
 import type { AntigravityClientApi } from './remote.js'
 
 const POLL_INTERVAL_MS = 180_000
@@ -71,10 +73,12 @@ export function CreditsDetails({
   credits,
   pending,
   t = DEFAULT_T,
+  localize = DEFAULT_HOST_LOCALIZE,
 }: {
   credits?: CreditsSnapshot
   pending: boolean
   t?: TranslateFn
+  localize?: HostMessageLocalizer
 }) {
   if (credits?.error?.code === 'cli-disabled') return null
   const valid = credits?.status === 'ok' && typeof credits.remainingCredits === 'number' && Number.isSafeInteger(credits.remainingCredits) && credits.remainingCredits >= 0
@@ -92,7 +96,7 @@ export function CreditsDetails({
     >
       <KeyValueRow label={<strong>{t('quota.creditsLabel')}</strong>} value={label} />
       {!valid && credits?.error?.message ? (
-        <div className="dpui-field-desc" style={{ marginTop: '2px' }}>{credits.error.message}</div>
+        <div className="dpui-field-desc" style={{ marginTop: '2px' }}>{localize(credits.error.message)}</div>
       ) : null}
     </section>
   )
@@ -102,21 +106,23 @@ export function QuotaDetails({
   data,
   showCredits = true,
   t = DEFAULT_T,
+  localize = DEFAULT_HOST_LOCALIZE,
 }: {
   data: QuotaSnapshot | null
   showCredits?: boolean
   t?: TranslateFn
+  localize?: HostMessageLocalizer
 }) {
   const groups = groupedQuotas(data, t)
   return (
     <div style={{ display: 'grid', gap: '10px' }}>
       {data?.status === 'error' && data.error?.message ? (
-        <Notice kind="error">{data.error.message}</Notice>
+        <Notice kind="error">{localize(data.error.message)}</Notice>
       ) : null}
       {groups.length > 0 ? (
         groups.map((group) => (
-          <section key={group.key} aria-label={group.name} style={{ display: 'grid', gap: '6px' }}>
-            <strong style={{ fontSize: '12px' }}>{group.name}</strong>
+          <section key={group.key} aria-label={localize(group.name)} style={{ display: 'grid', gap: '6px' }}>
+            <strong style={{ fontSize: '12px' }}>{localize(group.name)}</strong>
             {group.buckets.length > 0 ? (
               <div style={{ display: 'grid', gap: '6px' }}>
                 {group.buckets.map((bucket, idx) => {
@@ -124,11 +130,11 @@ export function QuotaDetails({
                   const value = bucket.disabled ? t('quota.disabled') : pct === undefined ? t('quota.unknown') : `${Math.round(pct)}%`
                   return (
                     <div key={`${group.key}-${idx}`} style={{ display: 'grid', gap: '3px' }}>
-                      <KeyValueRow label={windowLabel(bucket, t)} value={value} />
+                      <KeyValueRow label={localize(windowLabel(bucket, t))} value={value} />
                       <QuotaProgressBar
                         pct={pct}
                         disabled={bucket.disabled}
-                        label={`${group.name} ${windowLabel(bucket, t)}${t('quota.remainingSuffix')}`}
+                        label={`${localize(group.name)} ${localize(windowLabel(bucket, t))}${t('quota.remainingSuffix')}`}
                       />
                       {bucket.resetTime || bucket.disabled ? (
                         <div className="dpui-field-desc">
@@ -147,7 +153,7 @@ export function QuotaDetails({
       ) : data?.status !== 'error' ? (
         <span className="dpui-field-desc">{data ? t('quota.noData') : t('quota.loadingQuota')}</span>
       ) : null}
-      {showCredits ? <CreditsDetails credits={data?.credits} pending={!data} t={t} /> : null}
+      {showCredits ? <CreditsDetails credits={data?.credits} pending={!data} t={t} localize={localize} /> : null}
     </div>
   )
 }
@@ -167,6 +173,7 @@ export function AgYQuotaPill({
   locale?: ClientLocaleServiceLike
 }) {
   const t = useClientTranslator(locale)
+  const localize = useHostMessageLocalizer(locale)
   const snapshot = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
   const isAcp = snapshot?.current?.provider === PROVIDER_ID
   const model = snapshot?.current?.model
@@ -220,8 +227,8 @@ export function AgYQuotaPill({
   const usable = buckets.filter((b) => !b.disabled && bucketPercentage(b) !== undefined)
   const worst = usable.length > 0 ? Math.min(...usable.map((b) => bucketPercentage(b)!)) : undefined
   const failed = data?.status === 'error'
-  const familyName = group?.name
-    ?? (activeModel ? modelDisplayGroup(activeModel, t('quota.windowDefault')).name : t('quota.windowDefault'))
+  const familyName = localize(group?.name
+    ?? (activeModel ? modelDisplayGroup(activeModel, t('quota.windowDefault')).name : t('quota.windowDefault')))
   const value = failed
     ? t('quota.readFailed')
     : !data
@@ -233,9 +240,10 @@ export function AgYQuotaPill({
           : `${Math.round(worst)}%`
   const tone = failed ? 'error' : resolveQuotaTone(worst)
   const fallbackSuffix = matched?.matchKind === 'family-fallback' ? ` (${t('quota.fallbackHint')})` : ''
+  const errorText = data?.error?.message ? localize(data.error.message) : ''
   const label = failed
-    ? `${familyName} ${t('quota.readFailed')}${data?.error?.message ? `：${data.error.message}` : ''}`
-    : `${familyName}${fallbackSuffix} ${value}${buckets.length ? ` · ${buckets.map((b) => `${windowLabel(b, t)} ${b.disabled ? t('quota.disabled') : bucketPercentage(b) === undefined ? t('quota.unknown') : `${Math.round(bucketPercentage(b)!)}%`}`).join(' · ')}` : ''}`
+    ? `${familyName} ${t('quota.readFailed')}${errorText ? `：${errorText}` : ''}`
+    : `${familyName}${fallbackSuffix} ${value}${buckets.length ? ` · ${buckets.map((b) => `${localize(windowLabel(b, t))} ${b.disabled ? t('quota.disabled') : bucketPercentage(b) === undefined ? t('quota.unknown') : `${Math.round(bucketPercentage(b)!)}%`}`).join(' · ')}` : ''}`
 
   return (
     <ComposerQuotaPill
@@ -248,7 +256,7 @@ export function AgYQuotaPill({
       miniBars={buckets.map((bucket) => ({
         pct: bucketPercentage(bucket),
         disabled: bucket.disabled,
-        label: `${familyName} ${windowLabel(bucket, t)}${t('quota.remainingSuffix')}`,
+        label: `${familyName} ${localize(windowLabel(bucket, t))}${t('quota.remainingSuffix')}`,
       }))}
       popoverTitle={data?.plan ? `${t('accounts.planPrefix')}${data.plan}` : t('quota.popoverTitle')}
       popoverAriaLabel={t('quota.popoverTitle')}
@@ -258,7 +266,7 @@ export function AgYQuotaPill({
       refreshingLabel={t('accounts.refreshing')}
       closeLabel={t('quota.close')}
     >
-      <QuotaDetails data={data} showCredits={true} t={t} />
+      <QuotaDetails data={data} showCredits={true} t={t} localize={localize} />
     </ComposerQuotaPill>
   )
 }

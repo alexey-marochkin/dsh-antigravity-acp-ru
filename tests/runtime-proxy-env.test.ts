@@ -7,7 +7,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   ProxyConfigError,
@@ -114,18 +114,21 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(winHome.HOMEPATH).toBe('\\Users\\alice')
     expect(winHome.DBUS_SESSION_BUS_ADDRESS).toBeUndefined()
 
+    const binaryDir = join(tmpdir(), 'agy')
+    const tmpDir = join(tmpdir(), 'run1')
+    const homeDir = join(tmpdir(), 'accounts', 'acc1')
+    const parentPath = join(tmpdir(), 'bin')
     const env = buildSubprocessEnv({
-      binaryDir: '/opt/agy',
-      tmpDir: '/tmp/run1',
-      homeDir: '/accounts/acc1',
+      binaryDir,
+      tmpDir,
+      homeDir,
       proxy: { url: 'http://127.0.0.1:7890' },
-      parent: { PATH: '/usr/bin', DSH_SECRET: 'must-not-leak', HTTPS_PROXY: 'http://old:8080' },
-      platform: 'linux',
+      parent: { PATH: parentPath, DSH_SECRET: 'must-not-leak', HTTPS_PROXY: 'http://old:8080' },
     })
     expect(env.DSH_SECRET).toBeUndefined()
-    expect(env.HOME).toBe('/accounts/acc1')
-    expect(env.TMPDIR).toBe('/tmp/run1')
-    expect(env.PATH?.startsWith('/opt/agy:')).toBe(true)
+    expect(env.HOME).toBe(homeDir)
+    expect(env.TMPDIR).toBe(tmpDir)
+    expect(env.PATH).toBe([binaryDir, parentPath].join(delimiter))
     expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:7890')
   })
 
@@ -167,12 +170,12 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     // PATH 中的 agy 优先于默认安装目录
     const pathBinDir = join(dir, 'path-bin')
     mkdirSync(pathBinDir, { recursive: true })
-    const pathAgy = join(pathBinDir, 'agy')
+    const pathAgy = join(pathBinDir, process.platform === 'win32' ? 'agy.exe' : 'agy')
     writeFileSync(pathAgy, '#!/bin/sh\n')
     const fromPathCli = await ensureAgentBinary({
       cacheDir: dir,
       version: '9.9.9',
-      platform: 'linux',
+      platform: process.platform,
       arch: 'x64',
       env: { PATH: pathBinDir },
       home: dir,
