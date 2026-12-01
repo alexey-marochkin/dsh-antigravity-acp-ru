@@ -232,10 +232,9 @@ export interface CallbackListener {
   cancel(reason?: string): void
 }
 
-const SUCCESS_HTML = '<!doctype html><meta charset="utf-8"><title>Antigravity 授权成功</title><body style="font-family:system-ui;padding:24px"><h2>授权成功</h2><p>可以关闭此页面并返回 DeepSeek Harness。</p></body>'
-
-function escapeHtml(text: string): string {
-  return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
+// Страницы содержат только сообщения приложения, без значений из URL обратного вызова.
+function callbackPage(title: string, message: string): string {
+  return `<!doctype html><html lang="ru"><meta charset="utf-8"><title>${title} — Antigravity</title><body style="font-family:system-ui;padding:24px"><h1>${title}</h1><p>${message}</p></body></html>`
 }
 
 export function startCallbackListener(options: {
@@ -280,33 +279,36 @@ export function startCallbackListener(options: {
     }
 
     const handle = (request: IncomingMessage, response: ServerResponse): void => {
+      response.setHeader('Cache-Control', 'no-store')
+      response.setHeader('Referrer-Policy', 'no-referrer')
       const url = new URL(request.url ?? '/', 'http://localhost')
       if (url.pathname !== path) {
         response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
-        response.end('Not found')
+        response.end('Страница не найдена.')
+        return
+      }
+      const state = url.searchParams.get('state')
+      if (!state || state !== options.expectedState) {
+        response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+        response.end('Ответ не соответствует текущей попытке входа. Используйте последнюю ссылку со вкладки «Аккаунты».')
         return
       }
       const error = url.searchParams.get('error')
       if (error) {
+        const message = error === 'access_denied' ? 'Приложению не предоставлен доступ.' : 'Google вернул ошибку авторизации.'
         response.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', connection: 'close' })
-        response.end(`<h2>授权失败：${escapeHtml(error)}</h2>`)
-        fail(new Error(`google oauth error: ${error}`))
+        response.end(callbackPage(message, 'Вернитесь на вкладку «Аккаунты» в DeepSeek Harness, чтобы повторить вход.'))
+        fail(new Error(message))
         return
       }
       const code = url.searchParams.get('code')
-      const state = url.searchParams.get('state')
-      if (!code || !state) {
+      if (!code) {
         response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
-        response.end('Missing code or state')
-        return
-      }
-      if (state !== options.expectedState) {
-        response.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
-        response.end('State mismatch')
+        response.end('В ответе нет кода авторизации. Вернитесь на вкладку «Аккаунты» в DeepSeek Harness.')
         return
       }
       response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', connection: 'close' })
-      response.end(SUCCESS_HTML)
+      response.end(callbackPage('Ответ Google получен', 'Результат сохранения аккаунта и возможные ошибки появятся на вкладке «Аккаунты» в DeepSeek Harness. Эту страницу можно закрыть.'))
       succeed({ code, state })
     }
 

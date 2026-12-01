@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import { runInNewContext } from 'node:vm'
 import React from 'react'
 import TestRenderer, { act } from 'react-test-renderer'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { InvocationDescriptor } from '@deepseek-ai/dsh-typert-protocol'
 import { AccountsManager } from '../src/accounts/manager.js'
@@ -168,6 +168,55 @@ describe('dist/client.js bundled TSX client', () => {
     expect(injectDecls.some((deps) => deps.includes('remote.antigravity'))).toBe(false)
     expect(slots.has('antigravity-acp')).toBe(true)
     expect(slots.has('antigravity-quota')).toBe(true)
+  })
+
+  it.each([true, false])('после callback показывает сохранённый аккаунт либо ошибку обмена (успех: %s)', async (success) => {
+    const root = mkdtempSync(join(tmpdir(), 'agy-oauth-ui-'))
+    dirs.push(root)
+    const opts = {
+      baseDir: join(root, 'accounts'), homeDir: join(root, 'home'), loginPort: 0,
+      resolveClient: () => ({ clientId: 'test-client', clientSecret: 'test-secret' }),
+      fetchImpl: async (url: string | URL | Request) => {
+        if (String(url).endsWith('/token')) return success
+          ? Response.json({ access_token: 'test-access', refresh_token: 'test-refresh', expires_in: 3600 })
+          : Response.json({ error: 'invalid_grant' }, { status: 400 })
+        if (String(url).endsWith('/userinfo')) return Response.json({ email: 'test@example.invalid' })
+        throw new Error('Неожиданный адрес тестового запроса')
+      },
+    }
+    const accounts = new AccountsManager(opts)
+    const service = new AntigravityRemoteService(new Context(), {
+      accounts, listModels: async () => ({ status: 'ok', models: [] }),
+      cliQuotaEnabled: () => true,
+      installCli: async () => ({ installed: false, message: '' }),
+    })
+    let tree: TestRenderer.ReactTestRenderer | undefined
+    try {
+      const { slots, getMountedFace } = loadClientBundleWithService(service)
+      const api = createAntigravityClientApi({ get: () => getMountedFace() })
+      const start = await api.startAccountLogin({ mode: 'add', alias: 'Loopback-Test' })
+      const auth = new URL(start.auth.authUrl!)
+      const callback = new URL(auth.searchParams.get('redirect_uri')!)
+      callback.searchParams.set('state', auth.searchParams.get('state')!)
+      callback.searchParams.set('code', 'one-time-test-code')
+      expect((await fetch(callback)).status).toBe(200)
+      await vi.waitFor(() => expect(accounts.snapshot().auth.phase).toBe(success ? 'done' : 'failed'))
+      const saved = await api.listAccounts()
+      expect(saved.accounts.some(a => a.alias === 'Loopback-Test' && a.ready)).toBe(success)
+      const reopened = new AccountsManager(opts)
+      try { expect(reopened.snapshot().accounts.some(a => a.alias === 'Loopback-Test')).toBe(success) }
+      finally { await reopened.dispose() }
+      // Открываем вкладку уже после завершения обмена: её результат не должен зависеть от таймера опроса.
+      const settings = slots.get('antigravity-acp')!
+      const props = { ...settings.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }
+      await act(async () => { tree = TestRenderer.create(React.createElement(settings.component, props)) })
+      const rendered = JSON.stringify(tree!.toJSON())
+      expect(rendered).toContain(success ? 'Loopback-Test' : 'invalid_grant')
+      expect(rendered).toContain(success ? 'Вход выполнен' : 'HTTP 400')
+    } finally {
+      await act(async () => tree?.unmount())
+      await accounts.dispose()
+    }
   })
 
   it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(

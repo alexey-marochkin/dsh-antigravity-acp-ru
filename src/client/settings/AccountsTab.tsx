@@ -113,12 +113,18 @@ export function AccountsTab({
       const result = await api.listAccounts()
       if (aliveRef.current) {
         setState(result)
-        setNotice((prev) => (prev?.kind === 'error' ? null : prev))
+        if (result.auth.phase === 'failed') {
+          setNotice({ kind: 'error', text: result.auth.message || t('accounts.loginFailed') })
+        } else if (result.auth.phase === 'done') {
+          setNotice({ kind: 'ok', text: result.auth.message || t('accounts.loginSuccess') })
+        } else {
+          setNotice((prev) => (prev?.kind === 'error' ? null : prev))
+        }
       }
     } catch (error) {
       if (aliveRef.current) setNotice({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
     }
-  }, [api])
+  }, [api, t])
 
   React.useEffect(() => {
     if (!active) return
@@ -129,20 +135,29 @@ export function AccountsTab({
   const authPhase = state?.auth.phase
   React.useEffect(() => {
     if (authPhase !== 'preparing' && authPhase !== 'waiting' && authPhase !== 'exchanging') return
-    const timer = setInterval(() => {
-      void api.listAccounts().then((next) => {
-        if (!aliveRef.current) return
+    let current = true
+    let pending = false
+    const timer = setInterval(async () => {
+      if (pending) return
+      pending = true
+      try {
+        const next = await api.listAccounts()
+        if (!current) return
         setState(next)
         if (next.auth.phase === 'done') {
-          setNotice({ kind: 'ok', text: next.auth.message ?? t('accounts.loginSuccess') })
+          setNotice({ kind: 'ok', text: next.auth.message || t('accounts.loginSuccess') })
           setCallbackUrl('')
           api.notifyAccountChanged()
         } else if (next.auth.phase === 'failed') {
-          setNotice({ kind: 'error', text: next.auth.message ?? t('accounts.loginFailed') })
+          setNotice({ kind: 'error', text: next.auth.message || t('accounts.loginFailed') })
+        } else {
+          setNotice(prev => prev?.text === t('accounts.statusUnavailable') ? null : prev)
         }
-      }).catch(() => undefined)
+      } catch {
+        if (current) setNotice({ kind: 'error', text: t('accounts.statusUnavailable') })
+      } finally { pending = false }
     }, 1_500)
-    return () => clearInterval(timer)
+    return () => { current = false; clearInterval(timer) }
   }, [api, authPhase, t])
 
   const runAction = async (fn: () => Promise<AccountsResult>, notifyPill = false) => {
@@ -152,7 +167,11 @@ export function AccountsTab({
       if (!aliveRef.current) return
       setState(next)
       if (next.auth.phase === 'done') setCallbackUrl('')
-      if (next.message) setNotice({ kind: 'ok', text: next.message })
+      if (next.auth.phase === 'preparing' || next.auth.phase === 'waiting' || next.auth.phase === 'exchanging') {
+        setNotice(null) // Статус ожидания уже отображается в карточке входа.
+      } else if (next.auth.phase === 'failed') {
+        setNotice({ kind: 'error', text: next.auth.message || t('accounts.loginFailed') })
+      } else if (next.message) setNotice({ kind: 'ok', text: next.message })
       if (notifyPill || next.auth.phase === 'done') api.notifyAccountChanged()
     } catch (error) {
       if (aliveRef.current) setNotice({ kind: 'error', text: error instanceof Error ? error.message : String(error) })

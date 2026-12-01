@@ -9,7 +9,7 @@
  */
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, win32 } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-llm'
@@ -17,6 +17,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { AccountsManager } from './accounts/manager.js'
 import { resolveAccountsDir } from './accounts/paths.js'
+import { OAUTH_AUTHORIZE_URL } from './auth/oauth-client.js'
 import { createSubprocessKeyringReader } from './auth/token-store.js'
 import { AntigravityRemoteService, registerAntigravityRemote } from './remote/service.js'
 import { AcpRuntimeManager } from './runtime/acp-runtime.js'
@@ -44,26 +45,28 @@ declare module '@deepseek-ai/cordis' {
 export const name = 'llm-antigravity-acp'
 export const inject = ['llm', 'subprocess']
 
-function openExternalUrl(subprocess: Context['subprocess'], url: string): Promise<boolean> {
-  const argv = process.platform === 'darwin'
-    ? ['open', url]
-    : process.platform === 'win32'
-      ? ['cmd', '/c', 'start', '', url]
-      : ['xdg-open', url]
-  return new Promise((resolve) => {
-    try {
-      const handle = subprocess.spawn({
-        argv,
-        cwd: homedir(),
-        stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 }, stderr: { maxBytes: 1024 } },
-        graceMs: 2_000,
-        signal: AbortSignal.timeout(5_000),
-      })
-      void handle.done.then((outcome) => resolve(outcome.exitCode === 0), () => resolve(false))
-    } catch {
-      resolve(false)
-    }
-  })
+// Передаёт готовую ссылку Google OAuth системному обработчику без командной оболочки.
+export async function openOAuthBrowser(
+  subprocess: Pick<Context['subprocess'], 'spawn'>,
+  url: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+  if (!url.startsWith(`${OAUTH_AUTHORIZE_URL}?`)) return false
+  try {
+    const argv = platform === 'win32'
+      ? [win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'rundll32.exe'), 'url.dll,FileProtocolHandler', url]
+      : [platform === 'darwin' ? 'open' : 'xdg-open', url]
+    const handle = subprocess.spawn({
+      argv,
+      cwd: homedir(),
+      stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 }, stderr: { maxBytes: 1024 } },
+      graceMs: 2_000,
+      signal: AbortSignal.timeout(5_000),
+    })
+    return (await handle.done).exitCode === 0
+  } catch {
+    return false
+  }
 }
 
 export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): void {
@@ -109,7 +112,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     baseDir: resolveAccountsDir(),
     fetchImpl: pluginFetch,
     readKeyring: systemKeyringReader,
-    openBrowser: (url) => openExternalUrl(ctx.subprocess, url),
+    openBrowser: (url) => openOAuthBrowser(ctx.subprocess, url),
     onChange: () => {
       catalogRef?.clearCliModels()
       notifyCatalogChanged()
