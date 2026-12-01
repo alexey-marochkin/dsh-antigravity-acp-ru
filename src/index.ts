@@ -233,8 +233,9 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     },
     listModels: async (force) => {
       try {
+        // При ручном обновлении запрашиваем сам ACP: каталог CLI может быть уже.
+        if (force) await adapter.discoverModels()
         if (findCli()) await catalog.refreshCliModels(force)
-        else if (force) await adapter.discoverModels()
         const models = await catalog.listAllModels(AGY_PROVIDER_ID)
         return {
           status: 'ok',

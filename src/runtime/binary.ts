@@ -9,7 +9,7 @@ import { homedir as osHomedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { agyCliCandidates } from './agy-cli.js'
 
-export const DEFAULT_ACP_SERVER_VERSION = '1.4.0'
+export const DEFAULT_ACP_SERVER_VERSION = '1.5.2'
 export const CACHE_SUBPATH = ['cache', 'antigravity-acp'] as const
 export const INSTALL_DIR_NAME = 'dsh-antigravity-host'
 export const INSTALL_ROOT_ENV = 'AGY_ACP_HOME'
