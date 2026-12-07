@@ -220,7 +220,7 @@ export class SessionCoordinator {
         this.drop(key, true)
         return { kind: check.kind, reason: check.reason }
       }
-      // 第 1 轮未挂 MCP 桥，本轮首次带上工具：旧 ACP 会话上没有 dsh-tools server，必须重建挂载。
+      // Если сессия открыта без MCP-моста, его первое подключение требует новой ACP-сессии.
       const needsTools = (options.tools?.length ?? 0) > 0
       if (!live.usesTools && needsTools) {
         this.drop(key, true)

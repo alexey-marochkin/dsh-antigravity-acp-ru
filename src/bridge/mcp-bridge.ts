@@ -30,7 +30,8 @@ export const AGY_BRIDGE_ERROR = {
   INVALID_ARGUMENTS: 'AGY_BRIDGE_INVALID_ARGUMENTS',
 } as const
 
-export const BRIDGE_MCP_SERVER_NAME = 'dsh-tools'
+// Короткий префикс оставляет место для имени инструмента в лимите ACP Server 1.5.2.
+export const BRIDGE_MCP_SERVER_NAME = 'dsh'
 export const BRIDGE_AUTH_HEADER = 'authorization'
 export const BRIDGE_SESSION_HEADER = 'mcp-session-id'
 

@@ -53,7 +53,7 @@ import {
   lastAssistantFromOtherProvider,
 } from './transcript.js'
 import type { ImageReader } from './transcript.js'
-import { AGY_TURN_ERROR, PromptTurn } from './turn-runner.js'
+import { ACP_EXECUTOR_JSON_NOTICE, AGY_TURN_ERROR, PromptTurn } from './turn-runner.js'
 import type { PromptContent } from './turn-runner.js'
 
 export const AGY_PROVIDER_ID = PROVIDER_ID
@@ -312,11 +312,21 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       this.#cleanupActive(lockKey, existing)
     }
 
-    // 2. 走新回合（可能复用内存会话 / 跨进程 resume / 新开会话）
-    yield* this.#runNewRound(lockKey, options)
+    // Повтор остаётся под той же блокировкой чата и получает исходную историю DSH.
+    if (yield* this.#runNewRound(lockKey, options, true)) {
+      if (options.signal?.aborted) {
+        yield {
+          type: 'finish',
+          reason: { kind: 'aborted', failure: { code: AGY_TURN_ERROR.ABORTED, message: 'Повтор запроса Antigravity ACP отменён' } },
+        }
+        return
+      }
+      yield* this.#runNewRound(lockKey, options, false)
+    }
   }
 
-  async *#runNewRound(lockKey: string, options: GenerateOptions): AsyncGenerator<StreamChunk> {
+  // Возвращает true только если попытка завершилась до публикации чанков и требует новой ACP-сессии.
+  async *#runNewRound(lockKey: string, options: GenerateOptions, allowExecutorRetry: boolean): AsyncGenerator<StreamChunk, boolean> {
     const settings = this.#options.readSettings()
     const account = this.#options.resolveAccount?.()
     if (this.#options.resolveAccount && !account) {
@@ -543,10 +553,35 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
       turn.startPrompt(promptContent, options.signal)
       const emitted: ContentBlock[] = []
+      // Задерживаем только возможное уведомление Antigravity, не буферизуя обычный ответ.
+      let pending: StreamChunk[] | undefined = allowExecutorRetry && reused ? [] : undefined
+      let noticePrefix = ''
       for await (const chunk of drainTurn(turn)) {
         if (chunk.type === 'block-end') {
           continuation.emitted(chunk.block)
           emitted.push(structuredClone(chunk.block))
+        }
+        if (pending) {
+          if (chunk.type === 'finish' && turn.executorRetrySafe && live && !options.signal?.aborted) {
+            this.#coordinator.drop(live.key, true, { allowFreshRetry: true })
+            this.#bridge.invalidateScope(bridgeOwner, 'Сбой подготовки инструментов ACP')
+            if (!link.closed) await link.closeSession(sessionId, { timeoutMs: 2_000 }).catch(() => undefined)
+            this.#options.log?.info('antigravity-acp: сбой исполнителя до генерации, повторяем запрос в новой ACP-сессии')
+            return true
+          }
+          if (chunk.type === 'text-delta') noticePrefix += chunk.text
+          const mayBeNotice = (chunk.type === 'text-delta' ||
+            (chunk.type === 'block-start' && chunk.blockType === 'text') ||
+            (chunk.type === 'block-end' && chunk.block.type === 'text'))
+            && ACP_EXECUTOR_JSON_NOTICE.startsWith(noticePrefix.trim())
+            && noticePrefix.length <= ACP_EXECUTOR_JSON_NOTICE.length + 64
+            && pending.length < 64
+          if (mayBeNotice) {
+            pending.push(chunk)
+            continue
+          }
+          yield* pending
+          pending = undefined
         }
         if (chunk.type === 'finish' && live) {
           const outcome = classifyTurnOutcome(chunk.reason.kind, turn.promptSettled, {
@@ -576,6 +611,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
       this.#releaseLinkStream(link)
     }
+    return false
   }
 
   async *#runContinuation(

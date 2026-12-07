@@ -247,6 +247,10 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect(evaluateRecordContinuity({ ...record, inFlight: true }, { ...base, reasoningEffort: effort('high'), messages: [u1, a1, u2] }, '/work', 'primary'))
       .toMatchObject({ ok: false, kind: 'reset-fresh' })
 
+    // Записи версии 3 могли сохранить каталог под прежним именем моста.
+    expect(evaluateRecordContinuity({ ...record, routeVersion: 3 }, { ...base, messages: [u1, a1, u2] }, '/work', 'primary'))
+      .toMatchObject({ ok: false, kind: 'reset-fresh' })
+
     const executorFailure = { ...record, outputHash: outputHash([{ type: 'text', text: 'Agent execution error: unexpected end of JSON input' }]) }
     expect(evaluateRecordContinuity(executorFailure, { ...base, messages: [u1, a1, u2] }, '/work', 'primary'))
       .toMatchObject({ ok: false, kind: 'reset-fresh' })

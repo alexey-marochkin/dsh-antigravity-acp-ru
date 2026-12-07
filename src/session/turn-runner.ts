@@ -95,6 +95,8 @@ export class PromptTurn {
   #nativeRefusals = 0
   readonly #textParts: string[] = []
   #toolCallSeen = false
+  #executorRetrySafe = false
+  #reportedUsage = false
   readonly #permissionIds = new Set<string>()
   #deferred: Array<{ kind: 'call'; call: BridgeParkedCall } | { kind: 'update'; update: SessionUpdate }> = []
   readonly #callbacks: Pick<
@@ -116,6 +118,7 @@ export class PromptTurn {
   get promptSettled(): boolean { return this.#promptSettled }
   get promptStarted(): boolean { return this.#promptStarted }
   get terminated(): boolean { return this.#terminated }
+  get executorRetrySafe(): boolean { return this.#executorRetrySafe }
   get parkedCalls(): readonly BridgeParkedCall[] { return this.#parked }
   get awaitingToolResults(): boolean {
     return !this.#terminated && this.#roundEnded && this.#parked.some((call) => this.#bridge.hasPending(call.callId))
@@ -127,6 +130,7 @@ export class PromptTurn {
     if (notification.update.sessionUpdate === 'usage_update') {
       const update = notification.update as { size?: number; used?: number }
       if (typeof update.used === 'number' && Number.isFinite(update.used) && update.used > 0) {
+        this.#reportedUsage = true
         this.#usage.noteObservedUsed(update.used)
       }
       this.#callbacks.onUsageUpdate?.(update.size, update.used)
@@ -370,8 +374,13 @@ export class PromptTurn {
       return
     }
     if (response.stopReason === 'end_turn') {
-      const notice = describeUpstreamErrorNotice(this.#textParts.join(''), this.#toolCallSeen)
+      const text = this.#textParts.join('')
+      const notice = describeUpstreamErrorNotice(text, this.#toolCallSeen)
       if (notice !== undefined) {
+        // Повтор безопасен только для точного уведомления без признаков генерации или запроса инструментов.
+        this.#executorRetrySafe = text.trim() === ACP_EXECUTOR_JSON_NOTICE
+          && !this.#reportedUsage && response.usage == null
+          && this.#permissionIds.size === 0 && this.#nativeRefusals === 0
         this.#fail({ code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE, message: notice }, true)
         return
       }

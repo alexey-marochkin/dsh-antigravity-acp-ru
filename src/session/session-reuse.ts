@@ -12,7 +12,8 @@
 import { createHash } from 'node:crypto'
 import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 
-export const ROUTE_FINGERPRINT_VERSION = 3
+// Старые записи не хранят имя MCP-моста: однократно пересобираем их без старого каталога ACP.
+export const ROUTE_FINGERPRINT_VERSION = 4
 
 export function messageId(message: RequestMessage): string {
   const id = (message as { readonly id?: unknown }).id

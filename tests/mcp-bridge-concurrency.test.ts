@@ -35,6 +35,22 @@ async function connectClient(url: string, token: string): Promise<Client> {
 }
 
 describe('Plan A concurrent multi-scope McpToolBridge', () => {
+  it('публикует длинное имя инструмента с полной схемой в пределах лимита ACP 1.5.2', async () => {
+    const bridge = new McpToolBridge()
+    bridges.push(bridge)
+    await bridge.start()
+    const owner = 'long-tool::chat'
+    const tool = { ...READ_TOOL, name: 'mcp__wincu__windows_computer_use_accessibility_tree' }
+    bridge.beginRound([tool], owner)
+
+    const [registration] = bridge.acpRegistration(owner)
+    expect(registration?.name).toBe('dsh')
+    const client = await connectClient(bridge.url!, bridge.tokenFor(owner))
+    const listed = (await client.listTools()).tools
+    expect(listed).toEqual([{ name: tool.name, description: tool.description, inputSchema: tool.parameters }])
+    expect(`mcp_${registration!.name}_${tool.name}`).toHaveLength(59)
+  })
+
   it('supports two conversations running concurrent tool calls and deliveries without interference', async () => {
     const bridge = new McpToolBridge()
     bridges.push(bridge)
