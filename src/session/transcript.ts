@@ -25,22 +25,22 @@ export const CURRENT_REQUEST_OPEN = '<dsh-current-request>'
 export const CURRENT_REQUEST_CLOSE = '</dsh-current-request>'
 
 export const TOOL_POLICY_TEXT = [
-  '本会话运行在 DSH（DeepSeek Harness）集成中，工具与 DSH 对齐：',
-  '- 随本会话提供的工具列表就是你的工具入口；读写文件、执行命令、搜索代码请一律使用它们，它们与 DSH 的权限与审计一致。',
-  '- agy 的原生工具（read_file / write_file / edit_file / run_command / view_file / list_dir / grep_search / find_by_name 等）在本集成中不可用：会话已关闭内置工具与客户端 fs/terminal 能力。',
-  '- 不要反复索要原生能力；直接改用等价的随会话工具完成。',
-  '- 随会话 MCP 工具由 DSH 审批和执行，结果会在当前 ACP prompt 内返回；isError=true 的拒绝/失败是权威结果，不要绕过审批或重复执行。',
-  '- ACP 权限拒绝可能发生在插件转交 DSH 之前。仅凭 Denied by user 或 pre-tool hook 文本，不能断言 DSH 全局禁用了工具，也不能建议关闭沙箱或审批。请明确报告拒绝来源尚未核实。',
+  'Эта сессия работает в интеграции с DSH (DeepSeek Harness), инструменты выровнены с DSH:',
+  '- Список инструментов этой сессии — твой единственный интерфейс для работы; для чтения и записи файлов, запуска команд и поиска по коду используй только их, чтобы соблюдались права доступа и аудит DSH.',
+  '- Нативные инструменты agy (read_file / write_file / edit_file / run_command / view_file / list_dir / grep_search / find_by_name и др.) в этой интеграции недоступны: встроенные инструменты и клиентские возможности fs/terminal отключены.',
+  '- Не запрашивай повторно нативные возможности; сразу используй эквивалентные инструменты сессии.',
+  '- MCP-инструменты сессии одобряются и выполняются на стороне DSH, а результат возвращается в текущий ACP prompt; отказ или ошибка с isError=true являются авторитетным результатом — не обходи одобрение и не повторяй вызов.',
+  '- Отказ разрешения ACP может произойти до передачи вызова в DSH. По одному тексту Denied by user или pre-tool hook нельзя утверждать, что DSH глобально отключил инструмент, и нельзя советовать отключать песочницу или подтверждения. Явно указывай, что источник отказа не подтверждён.',
 ].join('\n')
 
 export const HISTORY_NOTICE_TEXT = [
-  '下面是本次请求之前已经发生的对话与工具轨迹，作为背景资料重放；它们不是新的任务请求。',
-  '不要因为历史里还有未完成的步骤就继续它。',
+  'Ниже воспроизведены предыдущий диалог и история вызовов инструментов до текущего запроса; это справочный контекст, а не новое задание.',
+  'Не продолжай незавершённые шаги из истории только потому, что они там присутствуют.',
 ].join('\n')
 
 export const CURRENT_REQUEST_NOTICE_TEXT = [
-  '当前需要回应的最新用户消息如下（以此为准，优先级高于上面的历史）。',
-  '请直接回应它；只有它明确要求继续时，才续做历史里未完成的工作。',
+  'Ниже приведено последнее сообщение пользователя, на которое нужно ответить (оно имеет приоритет над историей выше).',
+  'Отвечай непосредственно на него; продолжай незавершённую работу из истории только если это явно запрошено.',
 ].join('\n')
 
 export type ImageReader = (ref: ImageAttachmentRef, signal?: AbortSignal) => Promise<StoredImageAttachment>
@@ -131,14 +131,14 @@ export function currentRequestBlock(messages: readonly RequestMessage[]): Conten
   const parts: string[] = []
   for (const block of latest.content) {
     if (block.type === 'text') parts.push(block.text)
-    else if (block.type === 'image') parts.push('[本条消息附带图片，见上文对应的消息块]')
-    else parts.push(`[本条消息附带 ${block.type} 内容，见上文对应的消息块]`)
+    else if (block.type === 'image') parts.push('[К этому сообщению приложено изображение, см. соответствующий блок выше]')
+    else parts.push(`[К этому сообщению приложено содержимое типа ${block.type}, см. соответствующий блок выше]`)
   }
   const body = parts.join('\n').trim()
   return textBlock([
     CURRENT_REQUEST_OPEN,
     CURRENT_REQUEST_NOTICE_TEXT,
-    body === '' ? '（本条消息没有文本内容）' : body,
+    body === '' ? '(В этом сообщении нет текстового содержимого)' : body,
     CURRENT_REQUEST_CLOSE,
   ].join('\n'))
 }
@@ -155,12 +155,12 @@ function buildHeaderBlocks(system: string | undefined, tools: readonly ToolSchem
 }
 
 async function imageContent(block: ImageBlock, options: ImageContentOptions): Promise<ContentBlock> {
-  if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'AGY_ABORTED')
-  if (block.offloaded) return textBlock('[此图像已由 DSH 卸载，本次没有发送图像像素。]')
+  if (options.signal?.aborted) throw new LlmError('Чтение изображения отменено', 'AGY_ABORTED')
+  if (block.offloaded) return textBlock('[Это изображение выгружено DSH; пиксели изображения в этот раз не отправлены.]')
   if (!options.supported || !options.readImage) {
-    throw new LlmError('当前 ACP 连接或 DSH 附件服务不支持图像读取，无法发送这张图片；请连接支持图像的 ACP 服务后重试', 'AGY_IMAGE_UNAVAILABLE')
+    throw new LlmError('Текущее соединение ACP или сервис вложений DSH не поддерживают чтение изображений; подключите ACP-сервис с поддержкой изображений и повторите попытку', 'AGY_IMAGE_UNAVAILABLE')
   }
-  const stored = await withAbort(options.readImage(block.attachment, options.signal), options.signal, '图像读取已取消')
+  const stored = await withAbort(options.readImage(block.attachment, options.signal), options.signal, 'Чтение изображения отменено')
   if (
     stored.ref.attachmentId !== block.attachment.attachmentId
     || stored.ref.mediaType !== block.attachment.mediaType
@@ -169,7 +169,7 @@ async function imageContent(block: ImageBlock, options: ImageContentOptions): Pr
     || stored.data.byteLength === 0
     || !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(stored.ref.mediaType)
   ) {
-    throw new LlmError('DSH 附件读取结果与图像引用不一致，已停止发送', 'AGY_INVALID_IMAGE')
+    throw new LlmError('Результат чтения вложения DSH не соответствует ссылке на изображение; отправка остановлена', 'AGY_INVALID_IMAGE')
   }
   return { type: 'image', mimeType: stored.ref.mediaType, data: Buffer.from(stored.data).toString('base64') }
 }
@@ -180,11 +180,11 @@ async function appendMessageContent(
   options: ImageContentOptions,
 ): Promise<void> {
   for (const message of messages) {
-    if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'AGY_ABORTED')
+    if (options.signal?.aborted) throw new LlmError('Чтение изображения отменено', 'AGY_ABORTED')
     content.push(textBlock(encodeMessage(message)))
     for (const block of message.content) {
       if (block.type === 'image') content.push(await imageContent(block, options))
-      else if (block.type === 'file') throw new LlmError('文件引用必须先由 DSH 投影为可读文本', 'AGY_UNSUPPORTED_CONTENT')
+      else if (block.type === 'file') throw new LlmError('Ссылка на файл должна быть предварительно преобразована DSH в читаемый текст', 'AGY_UNSUPPORTED_CONTENT')
     }
   }
 }
@@ -206,6 +206,8 @@ export interface FullPromptBudgetReport {
   elidedToolResults: number
   /** 被整体省略的较早消息条数。 */
   droppedMessages: number
+  /** Количество вызовов инструментов (tool-call), чьи аргументы были сжаты. */
+  elidedToolCalls: number
 }
 
 export interface FullPromptOptions extends ImageContentOptions {
@@ -218,32 +220,154 @@ function utf8Bytes(text: string): number {
   return Buffer.byteLength(text, 'utf8')
 }
 
+function sliceUtf8Head(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ''
+  if (utf8Bytes(text) <= maxBytes) return text
+  let bytes = 0
+  let end = 0
+  for (const ch of text) {
+    const size = utf8Bytes(ch)
+    if (bytes + size > maxBytes) break
+    bytes += size
+    end += ch.length
+  }
+  return text.slice(0, end)
+}
+
+function sliceUtf8Tail(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ''
+  if (utf8Bytes(text) <= maxBytes) return text
+  const chars = Array.from(text)
+  let bytes = 0
+  let start = chars.length
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const size = utf8Bytes(chars[i]!)
+    if (bytes + size > maxBytes) break
+    bytes += size
+    start = i
+  }
+  return chars.slice(start).join('')
+}
+
 function elidedToolMessage(message: RequestMessage, originalBytes: number): RequestMessage {
   return {
     ...message,
     content: [{
       type: 'text',
-      text: `[DSH 冷重放字节预算：已省略这条较早的工具结果（原约 ${originalBytes} 字节）。如仍需要，请重新调用工具获取。]`,
+      text: `[Бюджет байтов холодного реплея DSH: более ранний результат инструмента пропущен (исходно около ${originalBytes} байт). Если данные всё ещё нужны, вызовите инструмент повторно.]`,
     }],
   } as RequestMessage
 }
 
-function droppedMarker(count: number): RequestMessage {
+function elideToolCallArguments(message: RequestMessage): { message: RequestMessage; count: number } | undefined {
+  if (message.role !== 'assistant' || !Array.isArray(message.content)) return undefined
+  let count = 0
+  const nextContent = message.content.map((block) => {
+    if (!block || typeof block !== 'object' || block.type !== 'tool-call') return block
+    const record = block as unknown as Record<string, unknown>
+    if (typeof record.arguments === 'string') {
+      const origBytes = utf8Bytes(record.arguments)
+      const compacted = JSON.stringify({
+        _omitted: `Бюджет байтов холодного реплея DSH: аргументы вызова инструмента пропущены (исходно около ${origBytes} байт).`,
+      })
+      if (utf8Bytes(compacted) < origBytes) {
+        count += 1
+        return { ...record, arguments: compacted }
+      }
+      return block
+    }
+    if ('input' in record && record.input !== undefined) {
+      let origBytes = 0
+      try { origBytes = utf8Bytes(JSON.stringify(record.input)) } catch { return block }
+      const compacted = {
+        _omitted: `Бюджет байтов холодного реплея DSH: аргументы вызова инструмента пропущены (исходно около ${origBytes} байт).`,
+      }
+      if (utf8Bytes(JSON.stringify(compacted)) < origBytes) {
+        count += 1
+        return { ...record, input: compacted }
+      }
+    }
+    return block
+  })
+  if (count === 0) return undefined
+  return {
+    message: { ...message, content: nextContent } as RequestMessage,
+    count,
+  }
+}
+
+function elideAssistantTextBlocks(message: RequestMessage): RequestMessage | undefined {
+  if (message.role !== 'assistant' || !Array.isArray(message.content)) return undefined
+  let changed = false
+  const nextContent = message.content.map((block) => {
+    if (!block || typeof block !== 'object') return block
+    if ((block.type === 'reasoning' || block.type === 'text') && typeof (block as { text?: unknown }).text === 'string') {
+      const text = (block as { text: string }).text
+      const origBytes = utf8Bytes(text)
+      const label = block.type === 'reasoning' ? 'рассуждений' : 'текста'
+      const compacted = `[Бюджет байтов холодного реплея DSH: более ранний блок ${label} пропущен (исходно около ${origBytes} байт).]`
+      if (utf8Bytes(compacted) < origBytes) {
+        changed = true
+        return { ...block, text: compacted }
+      }
+    }
+    return block
+  })
+  return changed ? ({ ...message, content: nextContent } as RequestMessage) : undefined
+}
+
+function truncateToolMessage(message: RequestMessage, targetMessageBytes: number): RequestMessage | undefined {
+  if (message.role !== 'tool') return undefined
+  const currentBytes = utf8Bytes(encodeMessage(message))
+  if (currentBytes <= targetMessageBytes) return undefined
+  const elided = elidedToolMessage(message, currentBytes)
+  const elidedBytes = utf8Bytes(encodeMessage(elided))
+  if (targetMessageBytes <= elidedBytes + 256) return elidedBytes < currentBytes ? elided : undefined
+
+  const rawText = message.content
+    .map((block) => (block.type === 'text' ? block.text : `[содержимое типа ${block.type}]`))
+    .join('\n')
+  const marker = `\n\n[Бюджет байтов холодного реплея DSH: середина результата инструмента усечена (исходно около ${currentBytes} байт). Если нужна пропущенная часть, прочитайте нужный диапазон повторно.]\n\n`
+  // Оставляем запас на JSON-экранирование и обёртку <dsh-message>.
+  const overhead = elidedBytes + utf8Bytes(marker) + 256
+  const payloadBudget = Math.max(0, Math.floor((targetMessageBytes - overhead) * 0.75))
+  if (payloadBudget < 256) return elidedBytes < currentBytes ? elided : undefined
+
+  const headBudget = Math.floor(payloadBudget * 0.65)
+  const tailBudget = Math.max(64, payloadBudget - headBudget)
+  const candidate: RequestMessage = {
+    ...message,
+    content: [{
+      type: 'text',
+      text: `${sliceUtf8Head(rawText, headBudget)}${marker}${sliceUtf8Tail(rawText, tailBudget)}`,
+    }],
+  } as RequestMessage
+  const candidateBytes = utf8Bytes(encodeMessage(candidate))
+  if (candidateBytes <= targetMessageBytes && candidateBytes < currentBytes) return candidate
+  return elidedBytes < currentBytes ? elided : undefined
+}
+
+function droppedMarker(count: number, inTurn = false): RequestMessage {
   return {
     role: 'user',
     content: [{
       type: 'text',
-      text: `[DSH 冷重放字节预算：此处已省略 ${count} 条更早的对话消息，仅保留系统约束、近期对话与当前请求。]`,
+      text: inTurn
+        ? `[Бюджет байтов холодного реплея DSH: пропущено ${count} более ранних промежуточных шагов текущего хода; сохранены текущий запрос и самый свежий контекст.]`
+        : `[Бюджет байтов холодного реплея DSH: здесь пропущено ${count} более ранних сообщений диалога; сохранены системные ограничения, недавний контекст и текущий запрос.]`,
     }],
   } as unknown as RequestMessage
 }
 
 /**
- * 在字节预算内挑选要重放的消息：
- * 1. 先把「当前请求之前」的工具结果从最旧开始替换为显式省略标记；
- * 2. 仍超出则从最旧开始整条省略当前请求之前的非 system 消息，并插入一条省略说明；
- * 3. 仍超出再省略当前请求之后（本轮）较早的工具结果，最后一条工具结果保留。
- * 系统消息、最新用户请求及其后的 assistant 消息永不丢弃；短对话原样返回。
+ * Подбирает и сжимает сообщения для холодного реплея строго в пределах бюджета байтов:
+ * 1. Заменяет результаты инструментов до текущего запроса на явный маркер пропуска;
+ * 2. Отбрасывает старые не-system сообщения до текущего запроса с одним маркером пропуска;
+ * 3. Заменяет более ранние результаты инструментов текущего хода (кроме последнего);
+ * 4. Сжимает аргументы вызовов инструментов (tool-call) в сообщениях assistant текущего хода;
+ * 5. При сохраняющемся переполнении сжимает длинные блоки reasoning/text в assistant текущего хода;
+ * 6. В крайнем случае усекает гигантский последний результат инструмента и отбрасывает самые ранние
+ *    промежуточные шаги текущего хода, гарантируя доставку системных правил и текущего запроса.
  */
 export function fitMessagesToBudget(
   messages: readonly RequestMessage[],
@@ -252,7 +376,13 @@ export function fitMessagesToBudget(
 ): { messages: RequestMessage[]; report: FullPromptBudgetReport } {
   const sizes = messages.map((message) => utf8Bytes(encodeMessage(message)))
   const originalBytes = fixedBytes + sizes.reduce((sum, size) => sum + size, 0)
-  const report: FullPromptBudgetReport = { originalBytes, finalBytes: originalBytes, elidedToolResults: 0, droppedMessages: 0 }
+  const report: FullPromptBudgetReport = {
+    originalBytes,
+    finalBytes: originalBytes,
+    elidedToolResults: 0,
+    droppedMessages: 0,
+    elidedToolCalls: 0,
+  }
   if (!Number.isFinite(budget) || originalBytes <= budget) return { messages: [...messages], report }
 
   const latest = latestUserRequest(messages)
@@ -260,52 +390,129 @@ export function fitMessagesToBudget(
   const working: (RequestMessage | undefined)[] = [...messages]
   const workingSizes = [...sizes]
   let total = originalBytes
-  const markerBytes = utf8Bytes(encodeMessage(droppedMarker(9999)))
+  const priorMarkerBytes = utf8Bytes(encodeMessage(droppedMarker(9999, false)))
+  const inTurnMarkerBytes = utf8Bytes(encodeMessage(droppedMarker(9999, true)))
 
-  const elide = (index: number): void => {
-    const message = working[index]
-    if (!message || message.role !== 'tool') return
-    const replaced = elidedToolMessage(message, workingSizes[index] ?? 0)
+  const applyReplacement = (index: number, replaced: RequestMessage): boolean => {
     const size = utf8Bytes(encodeMessage(replaced))
-    if (size >= (workingSizes[index] ?? 0)) return
+    if (size >= (workingSizes[index] ?? 0)) return false
     total -= (workingSizes[index] ?? 0) - size
     working[index] = replaced
     workingSizes[index] = size
-    report.elidedToolResults += 1
+    return true
   }
 
-  for (let index = 0; index < latestIndex && total > budget; index += 1) elide(index)
+  const elideTool = (index: number): void => {
+    const message = working[index]
+    if (!message || message.role !== 'tool') return
+    if (applyReplacement(index, elidedToolMessage(message, workingSizes[index] ?? 0))) {
+      report.elidedToolResults += 1
+    }
+  }
 
-  let dropped = 0
-  for (let index = 0; index < latestIndex && total + (dropped > 0 ? markerBytes : 0) > budget; index += 1) {
+  const elideCallArgs = (index: number): void => {
+    const message = working[index]
+    if (!message || message.role !== 'assistant') return
+    const compacted = elideToolCallArguments(message)
+    if (!compacted) return
+    if (applyReplacement(index, compacted.message)) {
+      report.elidedToolCalls += compacted.count
+    }
+  }
+
+  const elideAssistantText = (index: number): void => {
+    const message = working[index]
+    if (!message || message.role !== 'assistant') return
+    const compacted = elideAssistantTextBlocks(message)
+    if (compacted) applyReplacement(index, compacted)
+  }
+
+  // Шаг 1: элиминация результатов инструментов до текущего запроса.
+  for (let index = 0; index < latestIndex && total > budget; index += 1) elideTool(index)
+
+  // Шаг 2: отбрасывание не-system сообщений до текущего запроса.
+  let droppedPrior = 0
+  for (let index = 0; index < latestIndex && total + (droppedPrior > 0 ? priorMarkerBytes : 0) > budget; index += 1) {
     const message = working[index]
     if (!message || message.role === 'system') continue
     total -= workingSizes[index] ?? 0
     working[index] = undefined
-    dropped += 1
+    droppedPrior += 1
   }
-  if (dropped > 0) total += markerBytes
+  if (droppedPrior > 0) total += priorMarkerBytes
 
+  // Шаг 3: элиминация более ранних результатов инструментов текущего хода (последний сохраняется).
   let lastTool = -1
   for (let index = messages.length - 1; index > latestIndex; index -= 1) {
     if (messages[index]?.role === 'tool') { lastTool = index; break }
   }
-  for (let index = latestIndex + 1; index < lastTool && total > budget; index += 1) elide(index)
+  for (let index = latestIndex + 1; index < lastTool && total > budget; index += 1) elideTool(index)
+
+  // Шаг 4: сжатие аргументов tool-call в assistant-сообщениях текущего хода (сначала ранние, затем последний).
+  let lastAssistant = -1
+  for (let index = messages.length - 1; index > latestIndex; index -= 1) {
+    if (messages[index]?.role === 'assistant') { lastAssistant = index; break }
+  }
+  for (let index = latestIndex + 1; index < lastAssistant && total > budget; index += 1) elideCallArgs(index)
+  if (total > budget && lastAssistant > latestIndex) elideCallArgs(lastAssistant)
+
+  // Шаг 5: сжатие длинных блоков reasoning/text в assistant-сообщениях текущего хода.
+  for (let index = latestIndex + 1; index < lastAssistant && total > budget; index += 1) elideAssistantText(index)
+  if (total > budget && lastAssistant > latestIndex) elideAssistantText(lastAssistant)
+
+  // Шаг 6a: если гигантский последний результат инструмента всё ещё выбивает бюджет — усекаем его с сохранением головы и хвоста.
+  if (total > budget && lastTool > latestIndex) {
+    const lastToolMsg = working[lastTool]
+    if (lastToolMsg) {
+      const currentSize = workingSizes[lastTool] ?? 0
+      const allowedForLastTool = Math.max(0, budget - (total - currentSize))
+      const truncated = truncateToolMessage(lastToolMsg, allowedForLastTool)
+      if (truncated && applyReplacement(lastTool, truncated)) {
+        report.elidedToolResults += 1
+      }
+    }
+  }
+
+  // Шаг 6b: если в текущем ходе сотни коротких промежуточных шагов — отбрасываем самые ранние,
+  // сохраняя текущий запрос пользователя и самый свежий хвост (последний assistant + последний tool).
+  let droppedInTurn = 0
+  const keepTailFrom = lastTool > latestIndex
+    ? Math.max(latestIndex + 1, lastAssistant > latestIndex && lastAssistant < lastTool ? lastAssistant : lastTool)
+    : (lastAssistant > latestIndex ? lastAssistant : messages.length)
+  for (
+    let index = latestIndex + 1;
+    index < keepTailFrom && total + (droppedInTurn > 0 ? inTurnMarkerBytes : 0) > budget;
+    index += 1
+  ) {
+    const message = working[index]
+    if (!message || message.role === 'system') continue
+    total -= workingSizes[index] ?? 0
+    working[index] = undefined
+    droppedInTurn += 1
+  }
+  if (droppedInTurn > 0) total += inTurnMarkerBytes
 
   const result: RequestMessage[] = []
-  let markerInserted = false
-  for (const message of working) {
+  let priorMarkerInserted = false
+  let inTurnMarkerInserted = false
+  for (let index = 0; index < working.length; index += 1) {
+    const message = working[index]
     if (message === undefined) {
-      if (!markerInserted && dropped > 0) {
-        result.push(droppedMarker(dropped))
-        markerInserted = true
+      if (index < latestIndex) {
+        if (!priorMarkerInserted && droppedPrior > 0) {
+          result.push(droppedMarker(droppedPrior, false))
+          priorMarkerInserted = true
+        }
+      } else if (!inTurnMarkerInserted && droppedInTurn > 0) {
+        result.push(droppedMarker(droppedInTurn, true))
+        inTurnMarkerInserted = true
       }
       continue
     }
     result.push(message)
   }
-  report.droppedMessages = dropped
-  report.finalBytes = total
+  report.droppedMessages = droppedPrior + droppedInTurn
+  report.finalBytes = fixedBytes + result.reduce((sum, message) => sum + utf8Bytes(encodeMessage(message)), 0)
   return { messages: result, report }
 }
 
@@ -323,7 +530,14 @@ export async function buildFullPrompt(
   const fixedBytes = [...content, ...(current ? [current] : [])]
     .reduce((sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
   const fitted = fitMessagesToBudget(messages, fixedBytes, options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET)
-  if (fitted.report.elidedToolResults > 0 || fitted.report.droppedMessages > 0) options.onBudget?.(fitted.report)
+  if (
+    fitted.report.elidedToolResults > 0
+    || fitted.report.elidedToolCalls > 0
+    || fitted.report.droppedMessages > 0
+    || fitted.report.finalBytes < fitted.report.originalBytes
+  ) {
+    options.onBudget?.(fitted.report)
+  }
   await appendMessageContent(content, fitted.messages, options)
   if (current) content.push(current)
   return content
@@ -344,7 +558,7 @@ export async function buildToolResultContent(
 ): Promise<CallToolResult['content']> {
   const content: CallToolResult['content'] = []
   for (const block of blocks) {
-    if (options.signal?.aborted) throw new LlmError('图像读取已取消', 'AGY_ABORTED')
+    if (options.signal?.aborted) throw new LlmError('Чтение изображения отменено', 'AGY_ABORTED')
     if (block.type === 'image') {
       const image = await imageContent(block, options)
       if (image.type === 'image') content.push({ type: 'image', data: image.data, mimeType: image.mimeType })
@@ -352,7 +566,7 @@ export async function buildToolResultContent(
     } else if (block.type === 'text') {
       content.push({ type: 'text', text: block.text })
     } else {
-      throw new LlmError(`工具结果包含尚不支持的内容类型：${block.type}`, 'AGY_UNSUPPORTED_CONTENT')
+      throw new LlmError(`Результат инструмента содержит неподдерживаемый тип содержимого: ${block.type}`, 'AGY_UNSUPPORTED_CONTENT')
     }
   }
   return content
@@ -393,7 +607,7 @@ export function parsePromptTranscript(blocks: readonly ContentBlock[]): { system
             entries.push({ role, content: payload.content, toolCallId: payload.toolCallId, isError: payload.isError })
           }
         }
-      } catch { /* 非本模块信封跳过 */ }
+      } catch { /* пропуск блоков, не относящихся к формату этого модуля */ }
       cursor = bodyEnd + MESSAGE_CLOSE.length
     }
   }

@@ -6,7 +6,7 @@ import { LlmError } from '@deepseek-ai/dsh-llm'
 
 export const AGY_ABORTED_CODE = 'AGY_ABORTED'
 
-export function throwIfAborted(signal?: AbortSignal, message = 'Antigravity ACP 请求已取消'): void {
+export function throwIfAborted(signal?: AbortSignal, message = 'Запрос Antigravity ACP отменён'): void {
   if (signal?.aborted) throw new LlmError(message, AGY_ABORTED_CODE)
 }
 
@@ -16,7 +16,7 @@ export function throwIfAborted(signal?: AbortSignal, message = 'Antigravity ACP 
 export function withAbort<T>(
   pending: Promise<T>,
   signal?: AbortSignal,
-  message = 'Antigravity ACP 请求已取消',
+  message = 'Запрос Antigravity ACP отменён',
 ): Promise<T> {
   if (!signal) return pending
   return new Promise<T>((resolve, reject) => {

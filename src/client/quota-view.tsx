@@ -22,7 +22,7 @@ import type { HostMessageLocalizer } from './host-message.js'
 import type { AntigravityClientApi } from './remote.js'
 
 const POLL_INTERVAL_MS = 180_000
-const DEFAULT_T = createStaticTranslator('zh')
+const DEFAULT_T = createStaticTranslator('ru')
 
 export { matchQuotaGroupForModel, resolveQuotaGroupForModel }
 export type { GroupedQuotaEntry, QuotaGroupMatch }

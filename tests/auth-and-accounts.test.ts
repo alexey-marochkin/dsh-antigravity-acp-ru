@@ -220,7 +220,7 @@ describe('auth & accounts domain (pure invariants)', () => {
     })
     expect(deniedQuota.status).toBe('error')
     expect(deniedQuota.error?.code).toBe('token-missing')
-    expect(deniedQuota.error?.message).toContain('系统钥匙串')
+    expect(deniedQuota.error?.message).toContain('системной связки ключей')
 
   })
 })

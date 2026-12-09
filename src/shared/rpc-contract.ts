@@ -6,7 +6,7 @@
  */
 import type { InvocationDescriptor, TypertCodec, TypertSchema } from '@deepseek-ai/dsh-typert-protocol'
 
-export const PACKAGE_NAME = 'dsh-bundle-antigravity-acp'
+export const PACKAGE_NAME = '@devos-dsh/dsh-antigravity-acp-ru'
 export const REMOTE_SERVICE_NAME = 'antigravity'
 export const PROVIDER_ID = 'antigravity-acp'
 export const SETTINGS_ENTRY_ID = 'llm-antigravity-acp'

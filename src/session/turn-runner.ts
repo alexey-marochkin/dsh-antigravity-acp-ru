@@ -182,7 +182,7 @@ export class PromptTurn {
     if (this.#oneShot) {
       this.#fail({
         code: AGY_TURN_ERROR.NATIVE_ACTIVITY_REFUSED,
-        message: '一次性辅助请求（标题/压缩）不允许发起工具调用，已拒绝',
+        message: 'Одноразовый служебный запрос (заголовок/сжатие) не может вызывать инструменты — вызов отклонён',
       })
       return
     }
@@ -231,7 +231,7 @@ export class PromptTurn {
   async deliverToolResults(results: readonly BridgeToolResult[]): Promise<void> {
     for (const result of results) {
       if (!this.#bridge.hasPending(result.callId)) {
-        throw new Error(`${AGY_TURN_ERROR.NO_PENDING_TOOL_CALL}: 本回合没有等待回喂的工具调用 ${result.callId}`)
+        throw new Error(`${AGY_TURN_ERROR.NO_PENDING_TOOL_CALL}: в текущем ходе нет ожидающего вызова инструмента ${result.callId}`)
       }
     }
     await this.#bridge.deliverResults(results)
@@ -363,13 +363,13 @@ export class PromptTurn {
       if (this.#nativeRefusals > 0) {
         this.#fail({
           code: AGY_TURN_ERROR.NATIVE_ACTIVITY_REFUSED,
-          message: `Antigravity ACP 本轮因拒绝了 ${this.#nativeRefusals} 次非预期原生能力或未识别工具权限请求而空结束回合`,
+          message: `Ход Antigravity ACP завершился пустым ответом после отклонения ${this.#nativeRefusals} запросов нативных возможностей или неопознанных разрешений инструментов`,
         }, true)
         return
       }
       this.#fail({
         code: AGY_TURN_ERROR.EMPTY_RESPONSE,
-        message: 'Antigravity ACP 已结束回合，但没有返回可见文本或工具调用；本次不是成功回复',
+        message: 'Antigravity ACP завершил ход без видимого текста и вызовов инструментов; это не является успешным ответом',
       }, true)
       return
     }
@@ -394,15 +394,15 @@ export class PromptTurn {
       case 'end_turn':
         return undefined
       case 'refusal':
-        return { code: AGY_TURN_ERROR.REFUSED, message: 'Antigravity ACP agent 拒绝了本轮请求（stopReason=refusal）' }
+        return { code: AGY_TURN_ERROR.REFUSED, message: 'Агент Antigravity ACP отклонил запрос в этом ходе (stopReason=refusal)' }
       case 'cancelled':
-        return { code: AGY_TURN_UNEXPECTED, message: 'Antigravity ACP agent 在未收到调用方 abort 的情况下取消了本轮（stopReason=cancelled）' }
+        return { code: AGY_TURN_UNEXPECTED, message: 'Агент Antigravity ACP отменил ход без запроса отмены со стороны клиента (stopReason=cancelled)' }
       case 'max_tokens':
       case 'max_turn_requests':
         this.#truncated = true
         return undefined
       default:
-        return { code: AGY_TURN_UNEXPECTED, message: `Antigravity ACP 返回未知的 stopReason: ${String(stopReason)}` }
+        return { code: AGY_TURN_UNEXPECTED, message: `Antigravity ACP вернул неизвестный stopReason: ${String(stopReason)}` }
     }
   }
 
@@ -455,7 +455,7 @@ export class PromptTurn {
 
   #appendText(blockType: 'text' | 'reasoning', messageId: string | undefined, content: unknown): void {
     if (content && typeof content === 'object' && 'type' in content && content.type !== 'text') {
-      this.#fail({ code: 'AGY_UNSUPPORTED_CONTENT', message: 'ACP 返回了当前 DSH 输出通道尚不能保存的非文本内容' })
+      this.#fail({ code: 'AGY_UNSUPPORTED_CONTENT', message: 'ACP вернул нетекстовое содержимое, которое текущий канал вывода DSH пока не умеет сохранять' })
       return
     }
     const text = renderContentText(content)
@@ -514,14 +514,18 @@ export class PromptTurn {
 export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean): string | undefined {
   if (toolCallSeen) return undefined
   if (text.trim() === ACP_EXECUTOR_JSON_NOTICE) return `Antigravity ACP не выполнил запрос. ${ACP_EXECUTOR_JSON_NOTICE}`
+  if (/^\s*⚠\s+Verification Required\s*$/i.test(text)) {
+    return 'Вышестоящий сервис Google Antigravity требует подтверждения аккаунта (Verification Required). '
+      + 'Войдите в этот аккаунт Google в браузере или выполните повторный вход на вкладке «Аккаунты».'
+  }
   const match = /^\s*⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\n]*?)\s*$/.exec(text)
   if (match === null) return undefined
   const status = match[1] ?? ''
   const code = match[2] ?? ''
   const rawDetail = match[3] ?? ''
   const detail = rawDetail.length > 200 ? `${rawDetail.slice(0, 200)}…` : rawDetail
-  return `上游以 ${status} (HTTP ${code}) 结束了本轮，正文只有这条通告：${detail}`
-    + ' 上游失败被 agent 当成正文返回，本轮没有任何产出；先检查本轮注入的指令或稍后重试'
+  return `Вышестоящий сервис завершил ход с ошибкой ${status} (HTTP ${code}), вернув только уведомление: ${detail}. `
+    + 'Сбой сервиса был возвращён агентом как обычный текст, полезного ответа нет; проверьте инструкции или повторите попытку позже.'
 }
 
 function readErrorCode(error: unknown): string {

@@ -175,7 +175,7 @@ function safeMessagePreview(message: unknown): string {
   try {
     return JSON.stringify(message).slice(0, 200)
   } catch {
-    return '<无法序列化的消息>'
+    return '<сообщение не поддаётся сериализации>'
   }
 }
 
@@ -288,11 +288,11 @@ export class AgentLink {
       // 「对端吐了 64 MiB 以上的单帧」显示成通用的「链接关闭」会丢掉诊断。
       this.#rejectAllPending(error instanceof AgentLinkError
         ? error
-        : new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'ACP 流读取失败，链接关闭', { cause: error }))
+        : new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'Ошибка чтения потока ACP, соединение закрыто', { cause: error }))
     } finally {
       reader.releaseLock()
       this.#closed = true
-      this.#rejectAllPending(new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'ACP 链路已关闭'))
+      this.#rejectAllPending(new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'Соединение ACP закрыто'))
     }
   }
 
@@ -324,7 +324,7 @@ export class AgentLink {
         clearTimeout(entry.timer)
         entry.reject(new AgentLinkError(
           AGY_LINK_ERROR.PROTOCOL_VIOLATION,
-          `ACP 响应缺少 result/error (${entry.method}): ${safeMessagePreview(message)}`,
+          `Ответ ACP не содержит result/error (${entry.method}): ${safeMessagePreview(message)}`,
         ))
         return
       }
@@ -335,7 +335,7 @@ export class AgentLink {
     // 回调属于上层（adapter）逻辑，与 #routeNotification 一样必须隔离：它抛错会
     // 沿 #pump 重新把整条链路判死，正好抵消这条修复。
     try {
-      this.#onProtocolViolation?.(`无法路由的 JSON-RPC 消息: ${safeMessagePreview(message)}`)
+      this.#onProtocolViolation?.(`Не удалось маршрутизировать JSON-RPC сообщение: ${safeMessagePreview(message)}`)
     } catch {
       // 留痕失败不影响丢弃该帧。
     }
@@ -348,7 +348,7 @@ export class AgentLink {
         await this.#write({
           jsonrpc: '2.0',
           id: request.id,
-          error: { code: -32601, message: `本客户端未注册 session/request_permission 处理器（${AGY_LINK_ERROR.NOT_INITIALIZED}）` },
+          error: { code: -32601, message: `В клиенте не зарегистрирован обработчик session/request_permission (${AGY_LINK_ERROR.NOT_INITIALIZED})` },
         }).catch(() => undefined)
         return
       }
@@ -375,7 +375,7 @@ export class AgentLink {
     await this.#write({
       jsonrpc: '2.0',
       id: request.id,
-      error: { code: -32601, message: `未实现的入站请求方法: ${request.method}` },
+      error: { code: -32601, message: `Не реализованный метод входящего запроса: ${request.method}` },
     }).catch(() => undefined)
   }
 
@@ -401,7 +401,7 @@ export class AgentLink {
     const failure = (response as { error?: { code: number; message: string; data?: unknown } }).error
     if (failure) {
       entry.reject(
-        new AgentLinkError(AGY_LINK_ERROR.AGENT_REFUSED, `ACP 请求被拒绝 (${entry.method}): ${failure.message}`, {
+        new AgentLinkError(AGY_LINK_ERROR.AGENT_REFUSED, `Запрос ACP отклонён (${entry.method}): ${failure.message}`, {
           jsonRpc: { code: failure.code, message: failure.message, data: failure.data },
         }),
       )
@@ -420,7 +420,7 @@ export class AgentLink {
 
   async #write(message: AnyMessage): Promise<void> {
     if (this.#closed) {
-      throw new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'ACP 链路已关闭，无法写出消息')
+      throw new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'Соединение ACP закрыто, невозможно отправить сообщение')
     }
     // 单例 writer：WritableStream 只允许一个 writer，并发写必须复用。
     this.#writer ??= this.#stream.writable.getWriter()
@@ -430,11 +430,11 @@ export class AgentLink {
   /** 发出一次请求并等待关联响应；超时同时发出协作式取消通知。 */
   async request<Response = unknown>(method: string, params: unknown, options: AgentLinkRequestOptions = {}): Promise<Response> {
     if (this.#closed) {
-      throw new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, `ACP 链路已关闭，无法发起请求 ${method}`)
+      throw new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, `Соединение ACP закрыто, невозможно отправить запрос ${method}`)
     }
     // signal 在发起前就已中止：不发请求（否则会留下一个无人关心的在途请求）。
     if (options.signal?.aborted) {
-      throw new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, `ACP 请求被中止: ${method}`, { cause: options.signal.reason })
+      throw new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, `Запрос ACP прерван: ${method}`, { cause: options.signal.reason })
     }
     const id: JsonRpcId = this.#nextId++
     const timeoutMs = options.timeoutMs ?? this.#requestTimeoutMs
@@ -447,7 +447,7 @@ export class AgentLink {
         this.#pending.delete(id)
         // 协作式取消：JSON-RPC 标准的 $/cancel_request 通知（尽力而为）。
         void this.#write({ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId: id } }).catch(() => undefined)
-        reject(new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, `ACP 请求超时（${timeoutMs}ms）: ${method}`))
+        reject(new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, `Таймаут запроса ACP (${timeoutMs} мс): ${method}`))
       }
       const entry: PendingEntry = {
         resolve: resolve as (value: unknown) => void,
@@ -493,7 +493,7 @@ export class AgentLink {
       this.#pending.delete(id)
       clearTimeout(entry.timer)
       void this.#write({ jsonrpc: '2.0', method: '$/cancel_request', params: { requestId: id } }).catch(() => undefined)
-      entry.reject(new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, `ACP 请求被中止: ${method}`, { cause: options.signal?.reason }))
+      entry.reject(new AgentLinkError(AGY_LINK_ERROR.REQUEST_TIMEOUT, `Запрос ACP прерван: ${method}`, { cause: options.signal?.reason }))
     }
     options.signal?.addEventListener('abort', abortHandler, { once: true })
     let writeCompleted = false
@@ -502,6 +502,9 @@ export class AgentLink {
         writeCompleted = true
         return pending
       })
+      // Изолируем отложенный сбой записи (например, при закрытии pipe после таймаута/отмены),
+      // чтобы не возникал необработанный rejection, роняющий процесс хоста.
+      void sent.catch(() => undefined)
       // 响应 deadline 同时覆盖管道 backpressure；不能先无限等待 write。
       return await Promise.race([sent, pending])
     } catch (error) {
@@ -535,7 +538,7 @@ export class AgentLink {
    * 握手：initialize。请求携带协议版本与客户端信息；握手专用超时触发
    * AGY_HANDSHAKE_TIMEOUT（区别于普通请求超时码）。
    */
-  async initialize(params: Partial<InitializeRequest> = {}): Promise<InitializeResponse> {
+  async initialize(params: Partial<InitializeRequest> = {}, options?: AgentLinkRequestOptions): Promise<InitializeResponse> {
     try {
       const response = await this.request<InitializeResponse>(
         'initialize',
@@ -544,19 +547,22 @@ export class AgentLink {
           clientInfo: params.clientInfo ?? this.#clientInfo,
           ...params,
         },
-        { timeoutMs: this.#handshakeTimeoutMs },
+        {
+          timeoutMs: options?.timeoutMs ?? this.#handshakeTimeoutMs,
+          ...(options?.signal ? { signal: options.signal } : {}),
+        },
       )
       if (!response || response.protocolVersion !== PROTOCOL_VERSION) {
         void this.close()
         throw new AgentLinkError(AGY_LINK_ERROR.INCOMPATIBLE_PROTOCOL,
-          `ACP 协议版本不兼容：客户端仅支持 ${PROTOCOL_VERSION}，服务端未返回相同版本`)
+          `Несовместимая версия протокола ACP: клиент поддерживает только ${PROTOCOL_VERSION}, сервер вернул другую версию`)
       }
       this.#initialized = true
       this.#initializeResponse = response
       return response
     } catch (error) {
-      if (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.REQUEST_TIMEOUT) {
-        throw new AgentLinkError(AGY_LINK_ERROR.HANDSHAKE_TIMEOUT, `ACP initialize 握手超时（${this.#handshakeTimeoutMs}ms）`, { cause: error })
+      if (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.REQUEST_TIMEOUT && !options?.signal?.aborted) {
+        throw new AgentLinkError(AGY_LINK_ERROR.HANDSHAKE_TIMEOUT, `Таймаут рукопожатия ACP initialize (${options?.timeoutMs ?? this.#handshakeTimeoutMs} мс)`, { cause: error })
       }
       throw error
     }
@@ -580,7 +586,7 @@ export class AgentLink {
       if (error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.REQUEST_TIMEOUT) {
         throw new AgentLinkError(
           AGY_LINK_ERROR.AUTH_TIMEOUT,
-          `ACP authenticate 超时（${this.#authTimeoutMs}ms）：等待人工完成授权未果`,
+          `Таймаут ACP authenticate (${this.#authTimeoutMs} мс): не удалось дождаться завершения авторизации`,
           { cause: error },
         )
       }
@@ -603,10 +609,10 @@ export class AgentLink {
     const mcpCapabilities = this.#initializeResponse?.agentCapabilities?.mcpCapabilities
     for (const server of request.mcpServers) {
       if ('type' in server && server.type === 'http' && mcpCapabilities?.http === false) {
-        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端声明不支持 HTTP MCP，无法安全接入 DSH 工具')
+        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'Сервер ACP явно не поддерживает HTTP MCP; безопасное подключение инструментов DSH невозможно')
       }
       if ('type' in server && server.type === 'sse' && mcpCapabilities?.sse === false) {
-        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端声明不支持 SSE MCP')
+        throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'Сервер ACP явно не поддерживает SSE MCP')
       }
     }
     const response = await this.request<NewSessionResponse>('session/new', request, options)
@@ -646,7 +652,7 @@ export class AgentLink {
   async resumeSession(request: ResumeSessionRequest, options?: AgentLinkRequestOptions): Promise<ResumeSessionResponse> {
     this.#requireInitialized('session/resume')
     if (!this.supportsResumeSession()) {
-      throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'ACP 服务端未声明 session/resume，无法轻量恢复会话')
+      throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY, 'Сервер ACP не заявил поддержку session/resume; лёгкое восстановление сессии невозможно')
     }
     const response = await this.request<ResumeSessionResponse>('session/resume', request, options)
     this.#boundSessionId = request.sessionId
@@ -676,7 +682,7 @@ export class AgentLink {
         : content.type === 'audio' ? capabilities?.audio !== true
           : content.type === 'resource' ? capabilities?.embeddedContext !== true : false
       if (unsupported) throw new AgentLinkError(AGY_LINK_ERROR.UNSUPPORTED_CAPABILITY,
-        `ACP 服务端未声明 ${content.type} 输入支持`)
+        `Сервер ACP не заявил поддержку ввода типа ${content.type}`)
     }
     return this.request<PromptResponse>('session/prompt', params, options)
   }
@@ -695,7 +701,7 @@ export class AgentLink {
 
   #requireInitialized(operation: string): void {
     if (!this.#initialized) {
-      throw new AgentLinkError(AGY_LINK_ERROR.NOT_INITIALIZED, `调用 ${operation} 前必须先完成 initialize`)
+      throw new AgentLinkError(AGY_LINK_ERROR.NOT_INITIALIZED, `Перед вызовом ${operation} необходимо выполнить initialize`)
     }
   }
 
@@ -709,7 +715,7 @@ export class AgentLink {
 
   async #closeBounded(): Promise<void> {
     this.#closed = true
-    this.#rejectAllPending(new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'ACP 链路已关闭'))
+    this.#rejectAllPending(new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'Соединение ACP закрыто'))
     const closing = Promise.allSettled([
       this.#reader?.cancel(),
       this.#writer ? this.#writer.close() : this.#stream.writable.close(),
@@ -748,7 +754,7 @@ export function boundedFrameStream(source: ReadableStream<Uint8Array>, limitByte
         if (pending + (index - frameStart) > limitBytes) {
           controller.error(new AgentLinkError(
             AGY_LINK_ERROR.PROTOCOL_VIOLATION,
-            `ACP 单帧超过上限（>${String(limitBytes)} 字节），判定协议违规并关闭链路`,
+            `Размер кадра ACP превысил лимит (>${String(limitBytes)} байт); зафиксировано нарушение протокола, соединение закрыто`,
           ))
           return
         }
@@ -759,7 +765,7 @@ export function boundedFrameStream(source: ReadableStream<Uint8Array>, limitByte
       if (pending > limitBytes) {
         controller.error(new AgentLinkError(
           AGY_LINK_ERROR.PROTOCOL_VIOLATION,
-          `ACP 单帧超过上限（>${String(limitBytes)} 字节），判定协议违规并关闭链路`,
+          `Размер кадра ACP превысил лимит (>${String(limitBytes)} байт); зафиксировано нарушение протокола, соединение закрыто`,
         ))
         return
       }
@@ -771,7 +777,7 @@ export function boundedFrameStream(source: ReadableStream<Uint8Array>, limitByte
 /** 把由 ctx.subprocess 启动的子进程 stdio 包装成 ACP JSON-RPC 双向流。 */
 export function agentStreamFromSubprocess(handle: SubprocessHandle): Stream {
   if (!handle.stdin || !handle.stdout) {
-    throw new AgentLinkError(AGY_LINK_ERROR.LAUNCH_FAILED, '子进程 stdio 不完整（需要 stdin/stdout 均为 pipe），无法建立 ACP 链路')
+    throw new AgentLinkError(AGY_LINK_ERROR.LAUNCH_FAILED, 'Неполные потоки stdio дочернего процесса (требуются pipe для stdin и stdout); невозможно установить соединение ACP')
   }
   const stdinWeb = Writable.toWeb(handle.stdin) as WritableStream<Uint8Array>
   const stdoutWeb = boundedFrameStream(Readable.toWeb(handle.stdout) as ReadableStream<Uint8Array>)

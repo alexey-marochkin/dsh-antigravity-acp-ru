@@ -58,7 +58,7 @@ export function registerAntigravityRemote(ctx: Context): void {
     scope.effect(() => {
       const candidate: unknown = scope.get('typert')
       if (!isRegistrar(candidate)) {
-        ctx.logger?.warn?.('antigravity-acp: typert 服务不可用，remote.antigravity 未注册')
+        ctx.logger?.warn?.('antigravity-acp: сервис typert недоступен, remote.antigravity не зарегистрирован')
         return () => undefined
       }
       try {
@@ -69,10 +69,10 @@ export function registerAntigravityRemote(ctx: Context): void {
           model: { services: [], events: [], objects: [] },
           invocations: [...ANTIGRAVITY_REMOTE_INVOCATIONS],
         })
-        ctx.logger?.info?.(`antigravity-acp: 已注册 remote.${REMOTE_SERVICE_NAME}（${ANTIGRAVITY_REMOTE_INVOCATIONS.length} 个方法）`)
+        ctx.logger?.info?.(`antigravity-acp: зарегистрирован remote.${REMOTE_SERVICE_NAME} (${ANTIGRAVITY_REMOTE_INVOCATIONS.length} методов)`)
         return dispose
       } catch (error) {
-        ctx.logger?.warn?.('antigravity-acp: remote.antigravity 注册失败', error)
+        ctx.logger?.warn?.('antigravity-acp: не удалось зарегистрировать remote.antigravity', error)
         return () => undefined
       }
     }, 'antigravity-acp: remote registration')
@@ -262,11 +262,11 @@ export class AntigravityRemoteService extends TypertRemoteService {
   ): Promise<QuotaSnapshot> {
     const cli = cliOn ? this._options.resolveCli?.() : undefined
     this._options.log?.info(
-      `antigravity-acp: 额度取数（账号=${account.id}，force=${force}，方式=${cliOn ? (cli ? 'cli' : 'cli-missing') : 'http'}）`,
+      `antigravity-acp: запрос квоты (аккаунт=${account.id}, force=${force}, способ=${cliOn ? (cli ? 'cli' : 'cli-missing') : 'http'})`,
     )
     try {
       if (cliOn && !cli) {
-        throw new Error('已开启 cliQuotaEnabled 但找不到 agy CLI：请配置 agyCliPath 或关闭该开关（不回落 HTTP）')
+        throw new Error('Параметр cliQuotaEnabled включён, но agy CLI не найден: укажите agyCliPath или выключите этот параметр (перехода на HTTP нет)')
       }
       const now = Date.now()
       const sameRevision = entry.revision === account.revision
@@ -292,7 +292,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
             : Promise.resolve<CreditsSnapshot>({
                 status: 'unavailable',
                 updatedAt: new Date(now).toISOString(),
-                error: { code: 'cli-disabled', message: '未开启 cliQuotaEnabled，不查询 AI Credits' },
+                error: { code: 'cli-disabled', message: 'Параметр cliQuotaEnabled выключен, AI Credits не запрашиваются' },
               }),
       ])
 
@@ -308,7 +308,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
       return { ...freshQuota, credits: freshCredits }
     } catch (error) {
       const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
-      this._options.log?.warn(`antigravity-acp: 额度取数失败（账号=${account.id}）：${message}`)
+      this._options.log?.warn(`antigravity-acp: ошибка получения квоты (аккаунт=${account.id}): ${message}`)
       return {
         status: 'error',
         updatedAt: new Date().toISOString(),

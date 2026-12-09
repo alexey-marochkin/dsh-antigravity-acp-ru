@@ -37,13 +37,13 @@ describe('官方 CLI 一键安装', () => {
     expect(resolveAgyCliTarget({ platform: 'linux', arch: 'x64', isMusl: true }).platform).toBe('linux_amd64_musl')
     expect(resolveAgyCliTarget({ platform: 'linux', arch: 'arm64', isAndroid: true }).platform).toBe('android_arm64')
     expect(resolveAgyCliTarget({ platform: 'darwin', arch: 'arm64' }).platform).toBe('darwin_arm64')
-    expect(() => resolveAgyCliTarget({ platform: 'linux', arch: 'ia32' })).toThrow(/64 位/)
+    expect(() => resolveAgyCliTarget({ platform: 'linux', arch: 'ia32' })).toThrow(/64-битн/)
     expect(() => resolveAgyCliTarget({ platform: 'win32', arch: 'x64' })).toThrow(/Windows/)
   })
 
   it('只接受白名单内的 https 地址', () => {
     expect(assertAgyCliUrl('https://storage.googleapis.com/a').hostname).toBe('storage.googleapis.com')
-    expect(() => assertAgyCliUrl('https://evil.example.com/a')).toThrow(/白名单/)
+    expect(() => assertAgyCliUrl('https://evil.example.com/a')).toThrow(/разрешённых/)
     expect(() => assertAgyCliUrl('http://storage.googleapis.com/a')).toThrow(/https/)
     expect(() => assertAgyCliUrl('not-a-url')).toThrow()
   })
@@ -60,7 +60,7 @@ describe('官方 CLI 一键安装', () => {
     const body = Buffer.from('#!/bin/sh\necho hi\n')
     const archive = tarWith('antigravity', body)
     expect(extractExecutableFromTar(archive, ['agy', 'antigravity']).toString()).toBe(body.toString())
-    expect(() => extractExecutableFromTar(archive, ['agy'])).toThrow(/没有找到/)
+    expect(() => extractExecutableFromTar(archive, ['agy'])).toThrow(/не найден/)
   })
 
   it('目标文件已存在时直接跳过下载', async () => {
@@ -76,7 +76,7 @@ describe('官方 CLI 一键安装', () => {
     } finally { await rm(dir, { recursive: true, force: true }) }
   })
 
-  it.skipIf(!REAL_TESTS_ENABLED)('实机拉取官方 release manifest 并通过地址白名单与 sha512 校验', async () => {
+  it.skipIf(!REAL_TESTS_ENABLED || process.platform === 'win32')('实机拉取官方 release manifest 并通过地址白名单与 sha512 校验', async () => {
     const realFetch = createRealProxiedFetch()
     try {
       const target = resolveAgyCliTarget()

@@ -12,13 +12,13 @@ import type { HostMessageLocalizer } from '../host-message.js'
 import type { AntigravityClientApi } from '../remote.js'
 import { QuotaDetails } from '../quota-view.js'
 
-const DEFAULT_T = createStaticTranslator('zh')
+const DEFAULT_T = createStaticTranslator('ru')
 
 type LoginTarget = { mode: 'add' | 'relogin'; id?: string; alias?: string }
 
 /** Переводим только сгенерированную метку; пользовательские имена и сохранённые данные не меняем. */
 function accountLabel(account: AccountView, t: TranslateFn): string {
-  const number = /^账号 (\d+)$/.exec(account.alias)?.[1]
+  const number = /^(?:账号|Аккаунт) (\d+)$/.exec(account.alias)?.[1]
   return number ? t('accounts.numbered', { number }) : account.alias
 }
 
@@ -177,7 +177,7 @@ export function AccountsTab({
       // Старый хост мог посоветовать переключиться на уже активную карточку. Сохраняем диагностику частичного успеха.
       const legacySuccess = ['登录成功，已切换到该账号', '登录成功；点「使用此账号」切换', 'RT 导入成功，已切换到该账号', 'RT 导入成功；点「使用此账号」切换']
       const detail = auth.message && !legacySuccess.includes(auth.message) ? localize(auth.message) : ''
-      const partial = auth.message?.includes('ACP 登录态写入失败')
+      const partial = Boolean(auth.message?.includes('ACP 登录态写入失败') || auth.message?.includes('acp_token.json'))
       setNotice({ kind: partial ? 'error' : 'ok', text: [title, selection, detail].filter(Boolean).join('. ') })
       if (account) {
         setQuotaVersions(prev => ({ ...prev, [account.id]: (prev[account.id] ?? 0) + 1 }))

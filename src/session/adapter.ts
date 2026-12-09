@@ -53,6 +53,7 @@ import {
   lastAssistantFromOtherProvider,
 } from './transcript.js'
 import type { ImageReader } from './transcript.js'
+import { SESSION_DELETE_REASON as DROP } from './session-map-journal.js'
 import { ACP_EXECUTOR_JSON_NOTICE, AGY_TURN_ERROR, PromptTurn } from './turn-runner.js'
 import type { PromptContent } from './turn-runner.js'
 
@@ -194,7 +195,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   /** 显式拉取 ACP 模型目录（不发任何聊天 prompt）。 */
   async discoverModels(signal?: AbortSignal): Promise<readonly LlmModelInfo[]> {
-    if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+    if (this.#disposed) throw new LlmError('Адаптер Antigravity ACP выгружен', 'AGY_LINK_CLOSED')
     this.#clearIdleTimer()
     const link = await this.#options.getLink(this.#handlers, signal)
     this.#observeLink(link)
@@ -228,11 +229,26 @@ export class AntigravityAcpAdapter extends LlmAdapter {
    */
   releaseConversation(dshSessionId: string, options?: { deletePersisted?: boolean }): void {
     const key = `${dshSessionId}::chat`
-    const live = this.#coordinator.drop(key, options?.deletePersisted === true)
-    this.#bridge.releaseScope(key)
-    if (live && !live.link.closed) {
-      void live.link.closeSession(live.sessionId).catch(() => undefined)
+    const active = this.#turnsByKey.get(key)
+    const live = this.#coordinator.drop(key, options?.deletePersisted === true ? DROP.explicitRelease : false)
+    if (active) {
+      this.#cleanupActive(key, active)
+      if (!active.turn.terminated && !active.turn.promptSettled) {
+        active.turn.abort('Сессия диалога выгружена хостом')
+      }
+      const pendingCancel = this.#pendingCancels.get(active.turn.sessionId)
+      if (pendingCancel && pendingCancel.turn === active.turn) {
+        if (pendingCancel.timer) clearTimeout(pendingCancel.timer)
+        this.#pendingCancels.delete(active.turn.sessionId)
+      }
     }
+    this.#bridge.releaseScope(key)
+    const sessionId = live?.sessionId ?? active?.turn.sessionId
+    const link = live?.link ?? active?.link
+    if (sessionId && link && !link.closed) {
+      void link.closeSession(sessionId).catch(() => undefined)
+    }
+    if (link) this.#notifyIdleIfUnused(link)
   }
 
   override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -240,12 +256,19 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     if (options.temperature !== undefined) unsupported.push('temperature')
     if (options.stop !== undefined) unsupported.push('stop')
     if (unsupported.length > 0) {
-      this.#options.log?.warn(`antigravity-acp: 忽略不支持的请求项 ${unsupported.join('、')}（ACP v1 无对应通道）`)
+      this.#options.log?.warn(`antigravity-acp: игнорируются неподдерживаемые параметры запроса ${unsupported.join(', ')} (в ACP v1 нет соответствующего канала)`)
     }
     if (options.signal?.aborted) {
+      const chatKey = reusableSessionKey(options)
+      if (chatKey !== undefined && !this.#locks.has(chatKey)) {
+        const parked = this.#turnsByKey.get(chatKey)
+        if (parked && !parked.turn.terminated && !parked.turn.promptSettled) {
+          parked.turn.abort('Запрос Antigravity ACP отменён до продолжения цикла инструментов')
+        }
+      }
       yield {
         type: 'finish',
-        reason: { kind: 'aborted', failure: { code: AGY_TURN_ERROR.ABORTED, message: 'Antigravity ACP 请求在发起前已取消' } },
+        reason: { kind: 'aborted', failure: { code: AGY_TURN_ERROR.ABORTED, message: 'Запрос Antigravity ACP отменён до отправки' } },
       }
       return
     }
@@ -265,7 +288,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       if (!handedOff) {
         const active = this.#turnsByKey.get(lockKey)
         if (active && !active.turn.terminated && !active.turn.promptSettled) {
-          active.turn.abort('消费者提前关闭流，取消未完成回合')
+          active.turn.abort('Потребитель преждевременно закрыл поток, незавершённый ход отменён')
         }
       }
       this.#activeStreams -= 1
@@ -283,7 +306,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
     this.#pendingCancels.clear()
     for (const active of [...this.#turnsBySession.values()]) {
-      active.turn.abort('adapter 已卸载')
+      active.turn.abort('Адаптер выгружен')
       active.unsubBridge()
     }
     this.#turnsBySession.clear()
@@ -296,9 +319,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   /* ── 核心回合编排 ────────────────────────────────────────────────── */
 
   async *#streamSerialized(lockKey: string, options: GenerateOptions): AsyncGenerator<StreamChunk> {
-    if (this.#disposed) throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+    if (this.#disposed) throw new LlmError('Адаптер Antigravity ACP выгружен', 'AGY_LINK_CLOSED')
 
-    // 1. 检查是否是正在等待工具回喂的续轮
+    // 1. Проверяем, является ли запрос продолжением текущего хода с возвратом результатов инструментов
     const existing = this.#turnsByKey.get(lockKey)
     if (existing && !existing.turn.terminated && !existing.turn.promptSettled) {
       const tail = trailingToolResults(options.messages, existing.continuation)
@@ -307,8 +330,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         yield* this.#runContinuation(lockKey, existing, options, tail)
         return
       }
-      // 不能续接：终止旧回合再开新轮
-      existing.turn.abort('输入已偏离当前工具续轮，放弃旧回合')
+      // Продолжение невозможно: завершаем прежний ход и начинаем новый
+      existing.turn.abort('Входные данные отклонились от текущего цикла инструментов; предыдущий ход прерван')
       this.#cleanupActive(lockKey, existing)
     }
 
@@ -347,7 +370,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       const existingLive = this.#coordinator.getLive(chatKey)
       const pendingCancel = existingLive ? this.#pendingCancels.get(existingLive.sessionId) : undefined
       if (pendingCancel) {
-        await withAbort(pendingCancel.promise, options.signal, 'Antigravity ACP 请求在等待上轮取消确认时被取消')
+        await withAbort(pendingCancel.promise, options.signal, 'Запрос Antigravity ACP отменён во время ожидания завершения отмены предыдущего хода')
       }
     }
 
@@ -369,7 +392,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       })
       if (decision.kind === 'unrecoverable') {
         throw new LlmError(
-          `无法接上原 ACP 会话（${decision.reason}）。请新开一个会话后再试。`,
+          `Не удалось продолжить прежнюю сессию ACP (${decision.reason}). Откройте новый чат и повторите попытку.`,
           AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
         )
       }
@@ -392,22 +415,22 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           })
           if (updated) {
             liveRef.configOptions = updated
-            // 单次会话的模型/档位切换只同步该模型的选项表，不改写全局默认档位。
+            // Переключение модели/уровня в одной сессии обновляет только таблицу опций модели, не глобальный дефолт.
             this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
           }
           this.#coordinator.updateLiveRoute(liveRef, options, updated ?? liveRef.configOptions)
           this.#options.log?.info(
-            `antigravity-acp: 原位切换会话配置 session=${liveRef.sessionId} model=${options.model}`
-            + ` effort=${options.reasoningEffort?.toString() ?? 'default'}（免重放复用）`,
+            `antigravity-acp: параметры сессии переключены на месте session=${liveRef.sessionId} model=${options.model}`
+            + ` effort=${options.reasoningEffort?.toString() ?? 'default'} (повторное использование без реплея)`,
           )
         }
         if (tools.length > 0) this.#bridge.activateRound(tools, bridgeOwner)
-        else this.#bridge.resetPending('已切换 ACP 回合', bridgeOwner)
+        else this.#bridge.resetPending('Выполнен переход к новому ходу ACP', bridgeOwner)
       } else if (decision.kind === 'resume') {
         live = await this.#resumeSession(chatKey, bridgeOwner, decision.entry, options, settings, account, decision.needsConfigUpdate)
         reused = live !== undefined
       } else if (priorHistory) {
-        this.#options.log?.info(`antigravity-acp: ${decision.reason}（将新建会话并重放当前历史）`)
+        this.#options.log?.info(`antigravity-acp: ${decision.reason} (будет создана новая сессия с повтором текущей истории)`)
       }
     }
 
@@ -494,16 +517,16 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         }
       },
       onBridgePermission: (tool) => {
-        this.#options.log?.info(`antigravity-acp: 私有 MCP 桥放行 tool=${tool}（审批与执行由 DSH 负责）`)
+        this.#options.log?.info(`antigravity-acp: приватный MCP-мост пропустил tool=${tool} (подтверждение и выполнение на стороне DSH)`)
       },
       onArgumentIssues: (info) => {
-        this.#options.log?.warn(`antigravity-acp: 工具参数预检 tool=${info.tool} missing=[${info.missing.join(',')}] unknown=${info.unknownCount}`)
+        this.#options.log?.warn(`antigravity-acp: проверка аргументов инструмента tool=${info.tool} missing=[${info.missing.join(',')}] unknown=${info.unknownCount}`)
       },
       onPermissionDiagnostic: (diag) => {
-        this.#options.log?.warn(`antigravity-acp: 权限请求诊断 ${JSON.stringify(diag)}`)
+        this.#options.log?.warn(`antigravity-acp: диагностика запроса разрешения ${JSON.stringify(diag)}`)
       },
       onNativeRefusal: (info) => {
-        this.#options.log?.warn(`antigravity-acp: 拒绝原生能力请求 ${info.detail}（第 ${info.count} 次）`)
+        this.#options.log?.warn(`antigravity-acp: отклонён запрос нативной возможности ${info.detail} (попытка № ${info.count})`)
       },
     })
 
@@ -523,31 +546,32 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
           ...imageOpts,
           onBudget: (report) => {
+            const callsInfo = report.elidedToolCalls > 0 ? `, сжато вызовов инструментов: ${report.elidedToolCalls}` : ''
             this.#options.log?.warn(
-              `antigravity-acp: 冷重放超出字节预算 ${report.originalBytes}B → ${report.finalBytes}B，`
-              + `省略工具结果 ${report.elidedToolResults} 条、较早消息 ${report.droppedMessages} 条`,
+              `antigravity-acp: холодный реплей превысил бюджет байтов ${report.originalBytes}B → ${report.finalBytes}B, `
+              + `пропущено результатов инструментов: ${report.elidedToolResults}${callsInfo}, более ранних сообщений: ${report.droppedMessages}`,
             )
           },
         })
       }
     } catch (error) {
-      this.#bridge.invalidateScope(bridgeOwner, 'prompt 构造失败')
+      this.#bridge.invalidateScope(bridgeOwner, 'Ошибка формирования prompt')
       this.#cleanupActive(lockKey, active)
       this.#releaseLinkStream(link)
       if (!link.closed) void link.closeSession(sessionId).catch(() => undefined)
-      if (chatKey !== undefined && live) this.#coordinator.drop(chatKey, !reused)
+      if (chatKey !== undefined && live) this.#coordinator.drop(chatKey, reused ? false : DROP.promptBuildFailed)
       throw error
     }
 
     try {
       if (live) await withAbort(this.#coordinator.markInFlightBeforePrompt(live), options.signal)
       if (this.#disposed) {
-        turn.abort('adapter 已卸载')
-        throw new LlmError('Antigravity ACP adapter 已卸载', 'AGY_LINK_CLOSED')
+        turn.abort('Адаптер выгружен')
+        throw new LlmError('Адаптер Antigravity ACP выгружен', 'AGY_LINK_CLOSED')
       }
 
       this.#options.log?.info(
-        `antigravity-acp: 回合开始 model=${options.model} purpose=${options.purpose ?? 'chat'} session=${sessionId} tools=${tools.length}`
+        `antigravity-acp: начало хода model=${options.model} purpose=${options.purpose ?? 'chat'} session=${sessionId} tools=${tools.length}`
         + `${reused ? ' reused=true' : ''}`,
       )
 
@@ -563,7 +587,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         }
         if (pending) {
           if (chunk.type === 'finish' && turn.executorRetrySafe && live && !options.signal?.aborted) {
-            this.#coordinator.drop(live.key, true, { allowFreshRetry: true })
+            this.#coordinator.drop(live.key, DROP.executorRetry, { allowFreshRetry: true })
             this.#bridge.invalidateScope(bridgeOwner, 'Сбой подготовки инструментов ACP')
             if (!link.closed) await link.closeSession(sessionId, { timeoutMs: 2_000 }).catch(() => undefined)
             this.#options.log?.info('antigravity-acp: сбой исполнителя до генерации, повторяем запрос в новой ACP-сессии')
@@ -595,18 +619,22 @@ export class AntigravityAcpAdapter extends LlmAdapter {
             allowFreshRetry: chunk.reason.kind === 'error' && turn.promptSettled,
           })
           if (outcome === 'failed') {
-            this.#bridge.invalidateScope(bridgeOwner, '回合失败，清理失效 ACP 会话')
+            this.#bridge.invalidateScope(bridgeOwner, 'Сбой хода, очистка нерабочей сессии ACP')
             if (!link.closed) void link.closeSession(sessionId).catch(() => undefined)
           }
         }
         yield chunk
       }
     } finally {
-      if (turn.promptSettled || turn.terminated) {
+      if (!turn.promptStarted || turn.promptSettled || turn.terminated) {
+        if (!turn.promptStarted) turn.dispose()
         this.#cleanupActive(lockKey, active)
         if (chatKey === undefined) {
           this.#bridge.releaseScope(bridgeOwner)
-          void link.closeSession(sessionId).catch(() => undefined)
+          if (!link.closed) void link.closeSession(sessionId).catch(() => undefined)
+        } else if (!turn.promptStarted && !reused && live) {
+          this.#coordinator.drop(chatKey, DROP.promptBuildFailed)
+          if (!link.closed) void link.closeSession(sessionId).catch(() => undefined)
         }
       }
       this.#releaseLinkStream(link)
@@ -624,6 +652,15 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#retainLinkStream(link)
     let failed = false
     try {
+      const chatKey = reusableSessionKey(options)
+      const live = chatKey ? this.#coordinator.getLive(chatKey) : undefined
+      if (live && live.route !== routeFingerprint(options)) {
+        this.#options.log?.info(
+          `antigravity-acp: модель или уровень рассуждений изменены во время цикла инструментов `
+          + `(model=${options.model}, effort=${options.reasoningEffort?.toString() ?? 'default'}); `
+          + 'текущий ход будет завершён с прежними параметрами, новые применятся со следующего хода',
+        )
+      }
       this.#bridge.publishTools(options.tools ?? [], turn.bridgeOwner)
       const imageOpts = this.#imageOptions(options.signal)
       const results: BridgeToolResult[] = []
@@ -635,10 +672,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
 
       turn.resume(options.signal)
-      await turn.deliverToolResults(results)
+      if (!turn.terminated && !turn.promptSettled) {
+        await turn.deliverToolResults(results)
+      }
 
-      const chatKey = reusableSessionKey(options)
-      const live = chatKey ? this.#coordinator.getLive(chatKey) : undefined
       const emitted: ContentBlock[] = []
       for await (const chunk of drainTurn(turn)) {
         if (chunk.type === 'block-end') {
@@ -657,7 +694,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
             allowFreshRetry: chunk.reason.kind === 'error' && turn.promptSettled,
           })
           if (outcome === 'failed') {
-            this.#bridge.invalidateScope(turn.bridgeOwner, '工具续轮失败，清理失效 ACP 会话')
+            this.#bridge.invalidateScope(turn.bridgeOwner, 'Сбой продолжения цикла инструментов, очистка нерабочей сессии ACP')
             if (!link.closed) void link.closeSession(turn.sessionId).catch(() => undefined)
           }
         }
@@ -666,7 +703,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     } catch (error) {
       failed = true
       if (!turn.terminated && !turn.promptSettled) {
-        turn.abort('工具续轮失败，终止当前回合')
+        turn.abort('Сбой продолжения цикла инструментов, текущий ход прерван')
       }
       throw error
     } finally {
@@ -812,7 +849,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         configOptions: updated ?? session.configOptions ?? undefined,
       }
     } catch (error) {
-      if (bridgeBegun) this.#bridge.invalidateScope(bridgeOwner, '会话初始化失败')
+      if (bridgeBegun) this.#bridge.invalidateScope(bridgeOwner, 'Ошибка инициализации сессии')
       if (sessionId && !link.closed) void link.closeSession(sessionId).catch(() => undefined)
       throw error
     }
@@ -830,19 +867,22 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const link = await this.#options.getLink(this.#handlers, options.signal)
     this.#observeLink(link)
     if (!link.supportsResumeSession()) {
-      this.#options.log?.info('antigravity-acp: agent 未声明 session/resume，改按新会话继续')
+      this.#options.log?.info('antigravity-acp: агент не объявил session/resume, продолжаем в новой сессии')
       return undefined
     }
 
     const tools = options.tools ?? []
     let mcpServers: AcpMcpServer[] = []
-    if (tools.length > 0) {
-      this.#bridge.beginRound(tools, bridgeOwner)
-      if (!this.#bridge.listening) await this.#bridge.start()
-      mcpServers = this.#bridge.acpRegistration(bridgeOwner)
-    }
-
+    let bridgeBegun = false
     try {
+      if (tools.length > 0) {
+        this.#bridge.beginRound(tools, bridgeOwner)
+        bridgeBegun = true
+        if (!this.#bridge.listening) await this.#bridge.start()
+        throwIfAborted(options.signal)
+        mcpServers = this.#bridge.acpRegistration(bridgeOwner)
+      }
+
       const timeoutMs = Math.min(settings.promptTimeoutMs ?? 1_800_000, 120_000)
       const response = await link.resumeSession({
         sessionId: entry.sessionId,
@@ -851,7 +891,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         _meta: { antigravity: { enabledTools: [], eagerMcpServers: tools.length > 0 ? [BRIDGE_MCP_SERVER_NAME] : [] } },
       }, { signal: options.signal, timeoutMs })
 
-      // 恢复旧会话或其后施加单会话档位切换均只学习选项表，不改写全局默认档位。
+      // Восстановление старой сессии и переключение уровня обновляют только таблицу опций модели.
       this.#catalog.observeConfigOptions(response.configOptions, { authoritative: false })
       const updated = await applySessionSelection({
         link,
@@ -873,8 +913,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       })
 
       this.#options.log?.info(
-        `antigravity-acp: 已恢复 ACP 会话 session=${entry.sessionId} sent=${entry.sentCount}`
-        + `${needsConfigUpdate ? `（原位切换配置 model=${options.model} effort=${options.reasoningEffort?.toString() ?? 'default'}，免重放）` : ''}`,
+        `antigravity-acp: восстановлена сессия ACP session=${entry.sessionId} sent=${entry.sentCount}`
+        + `${needsConfigUpdate ? ` (переключение параметров на месте model=${options.model} effort=${options.reasoningEffort?.toString() ?? 'default'}, без реплея)` : ''}`,
       )
       return this.#coordinator.registerResumed({
         key: chatKey,
@@ -890,8 +930,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         accountRevision: account?.revision,
       })
     } catch (error) {
-      this.#bridge.invalidateScope(bridgeOwner, '恢复失败')
-      // 请求被用户取消或仅因本次选定的模型/档位不被接受而失败时，不删除磁盘上仍有效的会话映射。
+      if (bridgeBegun) this.#bridge.invalidateScope(bridgeOwner, 'Ошибка восстановления сессии')
+      // При отмене пользователем или несовместимой модели/уровне не удаляем валидную запись с диска.
       if (options.signal?.aborted) {
         this.#coordinator.drop(chatKey, false)
         throwIfAborted(options.signal)
@@ -903,9 +943,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#coordinator.drop(chatKey, false)
         throw error
       }
-      this.#coordinator.drop(chatKey, true)
+      this.#coordinator.drop(chatKey, DROP.resumeFailed)
       throw new LlmError(
-        `无法接上原 ACP 会话（session/resume 失败：${error instanceof Error ? error.message : String(error)}）。请新开会话后再试。`,
+        `Не удалось продолжить прежнюю сессию ACP (ошибка session/resume: ${error instanceof Error ? error.message : String(error)}). Откройте новый чат и повторите попытку.`,
         AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
       )
     }
@@ -999,7 +1039,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const tail = previous.then(() => current)
     this.#locks.set(key, tail)
     try {
-      await withAbort(previous, signal, 'Antigravity ACP 请求在等待同对话锁时被取消')
+      await withAbort(previous, signal, 'Запрос Antigravity ACP отменён во время ожидания блокировки чата')
     } catch (error) {
       release()
       if (this.#locks.get(key) === tail) this.#locks.delete(key)

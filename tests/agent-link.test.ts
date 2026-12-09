@@ -191,7 +191,7 @@ describe('AgentLink 超时与取消', () => {
     // spawn 并重新弹登录），必须能在上层被区分。
     await expect(link.authenticate()).rejects.toMatchObject({
       code: AGY_LINK_ERROR.AUTH_TIMEOUT,
-      message: expect.stringContaining('40ms'),
+      message: expect.stringMatching(/40\s*(?:ms|мс)/),
     })
     await link.close()
   })
@@ -343,7 +343,7 @@ describe('AgentLink 事件与会话', () => {
     await expect(link.request('session/list', {})).resolves.toMatchObject({ sessions: [] })
     expect(link.closed).toBe(false)
     await vi.waitFor(() => expect(violations).toHaveLength(2))
-    expect(violations[0]).toContain('无法路由的 JSON-RPC 消息')
+    expect(violations[0]).toContain('Не удалось маршрутизировать JSON-RPC сообщение')
     await link.close()
   })
 
@@ -662,7 +662,7 @@ describe('ACP 单帧上限', () => {
     const failure = await stream.getReader().read().catch((cause: unknown) => cause)
     expect(failure).toBeInstanceOf(AgentLinkError)
     expect((failure as AgentLinkError).code).toBe(AGY_LINK_ERROR.PROTOCOL_VIOLATION)
-    expect((failure as Error).message).toContain('单帧超过上限')
+    expect((failure as Error).message).toContain('Размер кадра ACP превысил лимит')
   })
 
   it('跨 chunk 累计的同一帧超限同样失败', async () => {

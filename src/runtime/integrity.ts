@@ -51,11 +51,11 @@ export function parseLowIntegrityLabel(icaclsOutput: string): boolean {
 /** 面向用户的诊断文案；不含任何凭据。 */
 export function describeLowIntegrity(executablePath: string): string {
   return [
-    `可执行文件位于低完整性（Low integrity）目录：${executablePath}`,
-    'Windows 会按映像文件的强制完整性标签创建进程，因此官方 ACP server 将以 LOW 运行，',
-    '无法写入中等完整性的用户目录（~/.gemini/antigravity-acp），表现为 session/new 永久挂起。',
-    '请把它安装到 Low 标签树之外：默认安装根为 %LOCALAPPDATA%\\dsh-antigravity-host；',
-    '可用环境变量 AGY_ACP_HOME 或配置项 binaryPath 覆盖。',
+    `Исполняемый файл находится в каталоге с низким уровнем целостности (Low integrity): ${executablePath}. `,
+    'Windows запускает процесс с уровнем целостности файла образа, поэтому официальный ACP-сервер будет работать с уровнем LOW ',
+    'и не сможет записывать данные в каталог пользователя со средним уровнем целостности (~/.gemini/antigravity-acp), из-за чего session/new зависает навсегда. ',
+    'Установите его вне дерева с меткой Low: корневой каталог установки по умолчанию — %LOCALAPPDATA%\\dsh-antigravity-host; ',
+    'его можно переопределить переменной среды AGY_ACP_HOME или параметром binaryPath.',
   ].join('')
 }
 

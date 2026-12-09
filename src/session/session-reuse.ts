@@ -189,14 +189,16 @@ interface HistoryEntry {
 }
 
 export class ContinuationState {
-  readonly #route: string
+  readonly #routeSystem: string
   readonly #history: HistoryEntry[]
   readonly #knownIds: Set<string>
   readonly #emitted: ContentBlock[] = []
 
   constructor(options: GenerateOptions) {
-    // 与会话复用共享同一个路由指纹（不含 tools），确保回合中途动态注入工具不打断续轮。
-    this.#route = routeFingerprint(options)
+    // Якорим продолжение только на provider + system: смена reasoningEffort или model в UI
+    // во время выполнения инструмента не должна обрывать активный ACP prompt.
+    // Новые параметры применятся на следующем новом ходе через session/set_config_option.
+    this.#routeSystem = routeSystemFingerprint(options)
     this.#history = options.messages.map((message) => ({
       id: messageId(message),
       role: message.role,
@@ -223,14 +225,14 @@ export class ContinuationState {
   }
 
   accepts(options: GenerateOptions, resultCount: number): boolean {
-    if (routeFingerprint(options) !== this.#route) return false
+    if (routeSystemFingerprint(options) !== this.#routeSystem) return false
     const current = this.trimTrailingHostContext(options.messages)
     const prefix = current.slice(0, -resultCount)
     if (prefix.length < this.#history.length) return false
     for (const [index, entry] of this.#history.entries()) {
       const message = prefix[index]
       if (message === undefined) return false
-      // 宿主在工具等待期间原地刷新 `role === 'system'`（如插件列表变动）不得打断正在进行的工具续轮。
+      // Обновление системных сообщений хостом на месте во время ожидания инструмента не должно рвать продолжение.
       if (entry.role === 'system' && message.role === 'system') continue
       if (messageId(message) !== entry.id) return false
       if (stableJson(messageValue(message)) !== entry.value) return false

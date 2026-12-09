@@ -32,7 +32,7 @@ export function unwrapEnvelope<T>(result: T | RemoteEnvelope<T>): T {
   if (result && typeof result === 'object' && 'ok' in result) {
     const env = result as RemoteEnvelope<T>
     if (env.ok) return env.value as T
-    throw new Error(env.error?.message || '未知错误')
+    throw new Error(env.error?.message || 'Неизвестная ошибка')
   }
   return result as T
 }
@@ -109,7 +109,7 @@ async function waitForRemoteFace(ctx: ClientContextLike): Promise<RawRemoteFace>
     const face = ctx.get?.(REMOTE_KEY) as RawRemoteFace | undefined
     if (face && typeof face.readQuota === 'function') return face
     if (Date.now() >= deadline) {
-      throw new Error(`宿主 ${REMOTE_KEY} 服务未就绪；请确认 Host 插件已启用且版本一致`)
+      throw new Error(`Служба хоста ${REMOTE_KEY} не готова; убедитесь, что Host-плагин включён и версии совпадают`)
     }
     await new Promise((resolve) => setTimeout(resolve, 80))
   }
@@ -135,8 +135,8 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
   ): Promise<T> => {
     const face = await waitForRemoteFace(ctx)
     const raw = invoke(face)
-    if (!raw) throw new Error('远程方法不可用')
-    return unwrapEnvelope<T>(await withTimeout(raw, timeoutMs, '请求 Host 超时，请稍后重试') as T | RemoteEnvelope<T>)
+    if (!raw) throw new Error('Удалённый метод недоступен')
+    return unwrapEnvelope<T>(await withTimeout(raw, timeoutMs, 'Таймаут запроса к Host; повторите попытку позже') as T | RemoteEnvelope<T>)
   }
 
   return {

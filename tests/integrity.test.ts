@@ -84,6 +84,6 @@ describe('describeLowIntegrity', () => {
     expect(text).toContain('C:\\x\\agy_acp_server.exe')
     expect(text).toContain('AGY_ACP_HOME')
     expect(text).toContain('binaryPath')
-    expect(text).toContain('低完整性')
+    expect(text).toContain('низким уровнем целостности')
   })
 })

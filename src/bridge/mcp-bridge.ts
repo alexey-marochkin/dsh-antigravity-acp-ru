@@ -37,6 +37,7 @@ export const BRIDGE_SESSION_HEADER = 'mcp-session-id'
 
 const DEFAULT_SCOPE_OWNER = '__default__'
 const MAX_SCOPES = 128
+const MAX_SESSIONS_PER_SCOPE = 32
 
 export function matchesBridgeToken(header: string | string[] | undefined, token: string): boolean {
   if (typeof header !== 'string') return false
@@ -144,7 +145,7 @@ export class McpToolBridge {
 
   /** 为新 ACP 会话准备隔离作用域：轮换该 owner 的 token 与代次，绝不影响其他并发对话。 */
   beginRound(tools: readonly ToolSchema[], owner = DEFAULT_SCOPE_OWNER): void {
-    this.resetPending('已切换 ACP 回合', owner)
+    this.resetPending('Выполнен переход к новому ходу ACP', owner)
     const existing = this.#scopes.get(owner)
     if (existing) {
       existing.generation += 1
@@ -163,7 +164,7 @@ export class McpToolBridge {
   activateRound(tools: readonly ToolSchema[], owner: string): boolean {
     const scope = this.#scopes.get(owner)
     if (!scope || !scope.valid) return false
-    this.resetPending('已切换 ACP 回合', owner)
+    this.resetPending('Выполнен переход к новому ходу ACP', owner)
     scope.tools = [...tools]
     this.#touchScope(scope)
     return true
@@ -186,7 +187,7 @@ export class McpToolBridge {
     if (owner === DEFAULT_SCOPE_OWNER) return
     const scope = this.#scopes.get(owner)
     if (!scope) return
-    this.resetPending('对话作用域已释放', owner)
+    this.resetPending('Область диалога освобождена', owner)
     scope.generation += 1
     scope.valid = false
     scope.tools = []
@@ -197,7 +198,7 @@ export class McpToolBridge {
 
   acpRegistration(owner = DEFAULT_SCOPE_OWNER): AcpMcpServer[] {
     if (!this.#address) {
-      throw new Error(`${AGY_BRIDGE_ERROR.NOT_LISTENING}: MCP 桥尚未监听，无法生成 ACP 注册信息`)
+      throw new Error(`${AGY_BRIDGE_ERROR.NOT_LISTENING}: MCP-мост ещё не запущен, невозможно сформировать регистрацию ACP`)
     }
     const scope = this.#getOrCreateScope(owner)
     return [{
@@ -218,13 +219,13 @@ export class McpToolBridge {
   }
 
   async deliverResults(results: readonly BridgeToolResult[]): Promise<void> {
-    if (this.#closed) throw new Error(`${AGY_BRIDGE_ERROR.CLOSED}: MCP 桥已关闭，无法回喂工具结果`)
+    if (this.#closed) throw new Error(`${AGY_BRIDGE_ERROR.CLOSED}: MCP-мост закрыт, невозможно вернуть результаты инструментов`)
     for (const result of results) {
       const owner = this.#callOwners.get(result.callId)
       const scope = owner === undefined ? undefined : this.#scopes.get(owner)
       const entry = scope?.pending.get(result.callId)
       if (!entry || !scope) {
-        throw new Error(`${AGY_BRIDGE_ERROR.UNKNOWN_TOOL}: 未登记的 park 调用 ${result.callId}`)
+        throw new Error(`${AGY_BRIDGE_ERROR.UNKNOWN_TOOL}: Незарегистрированный отложенный вызов ${result.callId}`)
       }
       scope.pending.delete(result.callId)
       this.#callOwners.delete(result.callId)
@@ -250,7 +251,7 @@ export class McpToolBridge {
 
   async attach(transport: Transport, owner = DEFAULT_SCOPE_OWNER): Promise<void> {
     if (this.#attached) {
-      throw new Error(`${AGY_BRIDGE_ERROR.ALREADY_ATTACHED}: 桥已绑定一条 MCP transport，请先 close() 再重新 attach`)
+      throw new Error(`${AGY_BRIDGE_ERROR.ALREADY_ATTACHED}: Мост уже привязан к MCP transport; сначала вызовите close()`)
     }
     const scope = this.#getOrCreateScope(owner)
     const server = this.#createServer(scope)
@@ -265,7 +266,7 @@ export class McpToolBridge {
   }
 
   async start(): Promise<void> {
-    if (this.#closed) throw new Error(`${AGY_BRIDGE_ERROR.CLOSED}: MCP 桥已关闭`)
+    if (this.#closed) throw new Error(`${AGY_BRIDGE_ERROR.CLOSED}: MCP-мост закрыт`)
     if (this.#bound) return
     if (this.#starting) return this.#starting
     const run = (async () => {
@@ -294,7 +295,7 @@ export class McpToolBridge {
           http.closeIdleConnections?.()
           http.closeAllConnections?.()
         })
-        throw new Error(`${AGY_BRIDGE_ERROR.CLOSED}: MCP 桥在启动期间已关闭`)
+        throw new Error(`${AGY_BRIDGE_ERROR.CLOSED}: MCP-мост был закрыт во время запуска`)
       }
       this.#http = http
       const address = http.address() as AddressInfo | null
@@ -313,7 +314,7 @@ export class McpToolBridge {
     if (this.#closed) return
     this.#closed = true
     await this.#starting?.catch(() => undefined)
-    this.resetPending(`${AGY_BRIDGE_ERROR.CLOSED}: MCP 桥已关闭，未执行的工具调用作废`)
+    this.resetPending(`${AGY_BRIDGE_ERROR.CLOSED}: MCP-мост закрыт, невыполненные вызовы инструментов отменены`)
     const http = this.#http
     this.#http = undefined
     if (http) {
@@ -421,7 +422,7 @@ export class McpToolBridge {
         res.setHeader('content-type', 'application/json')
         res.end(JSON.stringify({
           jsonrpc: '2.0',
-          error: { code: -32001, message: `${AGY_BRIDGE_ERROR.UNKNOWN_SESSION}: 未知的 MCP 会话` },
+          error: { code: -32001, message: `${AGY_BRIDGE_ERROR.UNKNOWN_SESSION}: Неизвестная MCP-сессия` },
           id: null,
         }))
         return
@@ -444,12 +445,26 @@ export class McpToolBridge {
   }
 
   async #createHttpChannel(scope: BridgeScope): Promise<HttpChannel> {
+    const generation = scope.generation
     const server = this.#createServer(scope)
     let channel: HttpChannel | undefined
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (sessionId) => {
-        if (channel) scope.sessions.set(sessionId, channel)
+        if (!channel) return
+        if (this.#closed || !scope.valid || generation !== scope.generation) {
+          void transport.close().catch(() => undefined)
+          void server.close().catch(() => undefined)
+          return
+        }
+        scope.sessions.set(sessionId, channel)
+        while (scope.sessions.size > MAX_SESSIONS_PER_SCOPE) {
+          const oldest = scope.sessions.entries().next().value as [string, HttpChannel] | undefined
+          if (!oldest || oldest[0] === sessionId) break
+          scope.sessions.delete(oldest[0])
+          void oldest[1].transport.close().catch(() => undefined)
+          void oldest[1].server.close().catch(() => undefined)
+        }
       },
     })
     channel = { server, transport }
@@ -505,7 +520,7 @@ export class McpToolBridge {
       return Promise.resolve({
         content: [{
           type: 'text',
-          text: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: ${name} 缺少必填参数 ${safeKeyNames(missing).join(', ')}。正确签名：${renderToolSignature(tool)}。请补齐后重新调用。`,
+          text: `${AGY_BRIDGE_ERROR.INVALID_ARGUMENTS}: для ${name} отсутствуют обязательные параметры: ${safeKeyNames(missing).join(', ')}. Корректная сигнатура: ${renderToolSignature(tool)}. Заполните их и повторите вызов.`,
         }],
         isError: true,
       })
@@ -515,7 +530,13 @@ export class McpToolBridge {
     return new Promise<CallToolResult>((resolve) => {
       scope.pending.set(callId, { owner: scope.owner, call, settle: resolve })
       this.#callOwners.set(callId, scope.owner)
-      for (const listener of scope.listeners) listener(call)
+      for (const listener of [...scope.listeners]) {
+        try {
+          listener(call)
+        } catch {
+          // Сбой одного слушателя не должен прерывать доставку события остальным или зависать вызов.
+        }
+      }
     })
   }
 }

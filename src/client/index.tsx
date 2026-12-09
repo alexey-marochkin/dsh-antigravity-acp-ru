@@ -42,7 +42,7 @@ const clientPlugin = {
       const unmount = mountAntigravityRemote(ctx)
       ctx.effect(() => unmount, 'antigravity-acp: mount remote')
     } catch (error) {
-      console.error(`[${PACKAGE_NAME}] remote 客户端挂载失败:`, error)
+      console.error(`[${PACKAGE_NAME}] не удалось подключить remote-клиент:`, error)
     }
 
     const api = createAntigravityClientApi(ctx)

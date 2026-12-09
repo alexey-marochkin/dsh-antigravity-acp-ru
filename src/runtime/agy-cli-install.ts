@@ -94,13 +94,13 @@ export function resolveAgyCliTarget(input: {
   if (normalizedArch === undefined) {
     throw new AgyCliInstallError(
       AGY_CLI_INSTALL_ERROR.UNSUPPORTED_PLATFORM,
-      `官方 CLI 只提供 64 位包，当前架构是 ${arch}`,
+      `Официальный CLI доступен только для 64-битных систем; текущая архитектура: ${arch}`,
     )
   }
   if (platform === 'win32') {
     throw new AgyCliInstallError(
       AGY_CLI_INSTALL_ERROR.UNSUPPORTED_PLATFORM,
-      'Windows 请用官方安装包；这里的一键安装只覆盖 macOS 与 Linux',
+      'Для Windows используйте официальный установщик; автоустановка в один клик поддерживается только для macOS и Linux',
     )
   }
   if (platform === 'darwin') {
@@ -117,7 +117,7 @@ export function resolveAgyCliTarget(input: {
   }
   throw new AgyCliInstallError(
     AGY_CLI_INSTALL_ERROR.UNSUPPORTED_PLATFORM,
-    `不支持的平台：${platform}`,
+    `Неподдерживаемая платформа: ${platform}`,
   )
 }
 
@@ -127,15 +127,15 @@ export function assertAgyCliUrl(raw: string): URL {
   try {
     url = new URL(raw)
   } catch {
-    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_REJECTED, `下载地址不是合法 URL：${raw}`)
+    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_REJECTED, `Адрес загрузки не является корректным URL: ${raw}`)
   }
   if (url.protocol !== 'https:') {
-    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_REJECTED, `下载地址必须是 https：${raw}`)
+    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_REJECTED, `Адрес загрузки должен использовать https: ${raw}`)
   }
   if (!AGY_CLI_DOWNLOAD_HOSTS.has(url.hostname)) {
     throw new AgyCliInstallError(
       AGY_CLI_INSTALL_ERROR.DOWNLOAD_REJECTED,
-      `下载地址主机不在白名单内：${url.hostname}`,
+      `Хост загрузки не входит в список разрешённых: ${url.hostname}`,
     )
   }
   return url
@@ -150,7 +150,7 @@ export function parseAgyCliManifest(payload: unknown): AgyCliManifest {
   if (typeof url !== 'string' || url === '' || typeof sha512 !== 'string' || !/^[a-f0-9]{128}$/i.test(sha512)) {
     throw new AgyCliInstallError(
       AGY_CLI_INSTALL_ERROR.MANIFEST_INVALID,
-      'manifest 缺少可用的 url 或 sha512，已放弃安装',
+      'В manifest отсутствуют корректные url или sha512; установка отменена',
     )
   }
   return {
@@ -225,7 +225,7 @@ export function extractExecutableFromTar(archive: Uint8Array, candidates: readon
     const typeFlag = String.fromCharCode(header[156] ?? 0)
     const dataStart = offset + TAR_BLOCK
     if (!Number.isFinite(size) || size < 0) {
-      throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, `tar 条目长度非法：${fullName}`)
+      throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED, `Некорректный размер записи tar: ${fullName}`)
     }
     // 普通文件且名字匹配 → 取出；把 x 位一并交给调用方 chmod。
     if ((typeFlag === '0' || typeFlag === '\0') && candidates.includes(base)) {
@@ -235,7 +235,7 @@ export function extractExecutableFromTar(archive: Uint8Array, candidates: readon
   }
   throw new AgyCliInstallError(
     AGY_CLI_INSTALL_ERROR.EXTRACT_FAILED,
-    `归档里没有找到可执行文件（期望 ${candidates.join(' 或 ')}）`,
+    `В архиве не найден исполняемый файл (ожидался ${candidates.join(' или ')})`,
   )
 }
 
@@ -248,14 +248,14 @@ async function fetchManifest(options: AgyCliInstallOptions, target: AgyCliTarget
   } catch (error) {
     throw new AgyCliInstallError(
       AGY_CLI_INSTALL_ERROR.MANIFEST_UNAVAILABLE,
-      `无法连接官方安装服务（${target.platform}）：${error instanceof Error ? error.message : String(error)}`,
+      `Не удалось подключиться к официальному серверу установки (${target.platform}): ${error instanceof Error ? error.message : String(error)}`,
       { cause: error },
     )
   }
   if (!response.ok) {
     throw new AgyCliInstallError(
       AGY_CLI_INSTALL_ERROR.MANIFEST_UNAVAILABLE,
-      `官方安装服务返回 HTTP ${response.status}（${target.platform}）`,
+      `Официальный сервер установки вернул HTTP ${response.status} (${target.platform})`,
     )
   }
   const payload = await response.json().catch(() => undefined)
@@ -277,17 +277,17 @@ async function download(
   } catch (error) {
     throw new AgyCliInstallError(
       AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED,
-      `下载失败：${error instanceof Error ? error.message : String(error)}`,
+      `Ошибка загрузки: ${error instanceof Error ? error.message : String(error)}`,
       { cause: error },
     )
   }
   if (!response.ok) {
-    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `下载失败：HTTP ${response.status}`)
+    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `Ошибка загрузки: HTTP ${response.status}`)
   }
   const declared = Number.parseInt(response.headers.get('content-length') ?? '', 10)
   if (Number.isSafeInteger(declared) && declared > maxBytes) {
     await response.body?.cancel().catch(() => undefined)
-    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `安装包过大（${declared} 字节）`)
+    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `Установочный пакет слишком большой (${declared} байт)`)
   }
 
   const hash = createHash('sha512')
@@ -303,7 +303,7 @@ async function download(
         total += value.byteLength
         if (total > maxBytes) {
           await reader.cancel().catch(() => undefined)
-          throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `安装包过大（>${maxBytes} 字节）`)
+          throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `Установочный пакет слишком большой (>${maxBytes} байт)`)
         }
         const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
         hash.update(chunk)
@@ -314,7 +314,7 @@ async function download(
       if (error instanceof AgyCliInstallError) throw error
       throw new AgyCliInstallError(
         AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED,
-        `下载流读取失败：${error instanceof Error ? error.message : String(error)}`,
+        `Ошибка чтения потока загрузки: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },
       )
     } finally {
@@ -325,7 +325,7 @@ async function download(
 
   const bytes = Buffer.from(await response.arrayBuffer())
   if (bytes.byteLength > maxBytes) {
-    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `安装包过大（${bytes.byteLength} 字节）`)
+    throw new AgyCliInstallError(AGY_CLI_INSTALL_ERROR.DOWNLOAD_FAILED, `Установочный пакет слишком большой (${bytes.byteLength} байт)`)
   }
   hash.update(bytes)
   return { bytes, sha512: hash.digest('hex') }
@@ -355,21 +355,21 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
     return { installed: false, path: destination, version: 'unknown' }
   }
 
-  options.onStage?.('读取官方发布信息…')
+  options.onStage?.('Чтение сведений о релизе…')
   const manifest = await fetchManifest(options, target)
 
-  options.onStage?.(`下载 ${manifest.version}…`)
+  options.onStage?.(`Загрузка ${manifest.version}…`)
   const { bytes: payload, sha512: digest } = await download(options, manifest.url)
 
-  options.onStage?.('校验安装包…')
+  options.onStage?.('Проверка контрольной суммы пакета…')
   if (digest !== manifest.sha512) {
     throw new AgyCliInstallError(
       AGY_CLI_INSTALL_ERROR.CHECKSUM_MISMATCH,
-      '安装包 SHA-512 与官方清单不符，已中止（文件可能损坏或被篡改）',
+      'Контрольная сумма SHA-512 пакета не совпадает с официальным манифестом; установка прервана (файл мог быть повреждён или подменён)',
     )
   }
 
-  options.onStage?.('解包…')
+  options.onStage?.('Распаковка…')
   let executable: Buffer
   if (/\.tar\.gz(\?|$)/i.test(manifest.url)) {
     const unpacked = await gunzipAsync(payload)
@@ -378,7 +378,7 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
     executable = payload
   }
 
-  options.onStage?.('写入安装目录…')
+  options.onStage?.('Запись в каталог установки…')
   await mkdir(options.targetDir, { recursive: true })
   const temporary = `${destination}.${randomUUID()}.tmp`
   try {
@@ -389,7 +389,7 @@ export async function installAgyCli(options: AgyCliInstallOptions): Promise<AgyC
     await rm(temporary, { force: true }).catch(() => undefined)
     throw new AgyCliInstallError(
       AGY_CLI_INSTALL_ERROR.INSTALL_FAILED,
-      `写入 ${destination} 失败：${error instanceof Error ? error.message : String(error)}`,
+      `Не удалось записать ${destination}: ${error instanceof Error ? error.message : String(error)}`,
       { cause: error },
     )
   }

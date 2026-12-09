@@ -95,7 +95,7 @@ describe('повторная авторизация в той же карточ�
     try {
       const { snapshot } = await next.importRefreshToken({ refreshToken: 'fake-token-long' })
       expect(snapshot.activeAccountId).toBe('B')
-      expect(snapshot.accounts.map(a => a.alias)).toEqual(['账号 2', '账号 1'])
+      expect(snapshot.accounts.map(a => a.alias)).toEqual(['账号 2', 'Аккаунт 1'])
     } finally { await next.dispose() }
   })
 

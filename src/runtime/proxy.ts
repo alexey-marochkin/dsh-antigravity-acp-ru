@@ -33,14 +33,14 @@ export function normalizeProxyUrl(raw: string | undefined): string | undefined {
   try {
     parsed = new URL(candidate)
   } catch {
-    throw new ProxyConfigError('代理地址无法解析（示例：http://127.0.0.1:7890）；请检查主机名和端口')
+    throw new ProxyConfigError('Не удалось разобрать адрес прокси (пример: http://127.0.0.1:7890); проверьте имя хоста и порт')
   }
   const protocol = parsed.protocol.toLowerCase()
   if (!KNOWN_PROTOCOLS.includes(protocol as (typeof KNOWN_PROTOCOLS)[number])) {
-    throw new ProxyConfigError(`不支持的代理协议 ${parsed.protocol}（支持 ${KNOWN_PROTOCOLS.map((item) => item.replace(':', '')).join('、')}）`)
+    throw new ProxyConfigError(`Неподдерживаемый протокол прокси ${parsed.protocol} (поддерживаются ${KNOWN_PROTOCOLS.map((item) => item.replace(':', '')).join(', ')})`)
   }
   if (!parsed.hostname) {
-    throw new ProxyConfigError('代理地址缺少主机名（示例：http://127.0.0.1:7890）')
+    throw new ProxyConfigError('В адресе прокси отсутствует имя хоста (пример: http://127.0.0.1:7890)')
   }
   const credentials = parsed.username
     ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@`
@@ -192,7 +192,7 @@ export function createLiveProxiedFetch(
   }
 
   const request: typeof fetch = (input, init) => {
-    if (closed) return Promise.reject(new ProxyConfigError('代理传输已关闭；请求未发送'))
+    if (closed) return Promise.reject(new ProxyConfigError('Прокси-транспорт закрыт; запрос не отправлен'))
     let proxy: ResolvedProxy | undefined
     try {
       proxy = readProxy()
@@ -242,14 +242,14 @@ export function createProxiedFetch(
     return Object.assign(((input, init) => fallback(input, init)) as typeof fetch, { close: async () => undefined })
   }
   if (!isSupportedProxy(proxy.url)) {
-    throw new ProxyConfigError('插件请求支持 HTTP、HTTPS、SOCKS5 代理；不支持 SOCKS4')
+    throw new ProxyConfigError('Запросы плагина поддерживают прокси HTTP, HTTPS и SOCKS5; SOCKS4 не поддерживается')
   }
   const load = deps.loadUndici ?? defaultLoadUndici
   let closed = false
   let prepared: Promise<{ undici: UndiciLike; agent: { close?(): Promise<void>; destroy?(): Promise<void> } }> | undefined
   const prepare = (): NonNullable<typeof prepared> => {
     prepared ??= load().catch(() => undefined).then((undici) => {
-      if (!undici) throw new ProxyConfigError('无法加载代理传输依赖 undici；请求未发送，请重新安装插件')
+      if (!undici) throw new ProxyConfigError('Не удалось загрузить зависимость прокси-транспорта undici; запрос не отправлен, переустановите плагин')
       try {
         const uri = new URL(proxy.url)
         if (uri.protocol === 'socks5h:') uri.protocol = 'socks5:'
@@ -270,23 +270,23 @@ export function createProxiedFetch(
         uri.password = ''
         return { undici, agent: new undici.ProxyAgent({ uri: uri.href, ...(token ? { token } : {}) }) }
       } catch {
-        throw new ProxyConfigError('无法初始化代理传输；请求未发送，请检查代理设置')
+        throw new ProxyConfigError('Не удалось инициализировать прокси-транспорт; запрос не отправлен, проверьте настройки прокси')
       }
     })
     return prepared
   }
   const doFetch: typeof fetch = async (input, init) => {
-    if (closed) throw new ProxyConfigError('代理传输已关闭；请求未发送')
+    if (closed) throw new ProxyConfigError('Прокси-транспорт закрыт; запрос не отправлен')
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
     let hostname = ''
     try {
       hostname = new URL(url).hostname
     } catch {
-      throw new ProxyConfigError('请求地址无效；请求未发送')
+      throw new ProxyConfigError('Некорректный адрес запроса; запрос не отправлен')
     }
     if (matchesBypass(hostname, proxy.bypass)) return fallback(input, init)
     const route = await prepare()
-    if (closed) throw new ProxyConfigError('代理传输已关闭；请求未发送')
+    if (closed) throw new ProxyConfigError('Прокси-транспорт закрыт; запрос не отправлен')
     const requestInit = input instanceof Request
       ? {
           method: input.method, headers: input.headers, body: input.body,
@@ -312,7 +312,7 @@ export function createProxiedFetch(
           await Promise.race([
             stop,
             new Promise<never>((_resolve, reject) => {
-              timer = setTimeout(() => reject(new ProxyConfigError('代理连接回收超时')), PROXY_CLOSE_TIMEOUT_MS)
+              timer = setTimeout(() => reject(new ProxyConfigError('Таймаут закрытия прокси-соединения')), PROXY_CLOSE_TIMEOUT_MS)
             }),
           ])
         } finally {

@@ -7,6 +7,51 @@ import { mkdir, open, rename, unlink } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { basename, dirname, join } from 'node:path'
 
+const WINDOWS_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+const RENAME_RETRY_DELAYS_MS = [15, 30, 60, 120] as const
+
+function isTransientRenameError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return typeof code === 'string' && WINDOWS_RETRY_CODES.has(code)
+}
+
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {
+    const until = Date.now() + ms
+    while (Date.now() < until) { /* резервное ожидание при недоступном SharedArrayBuffer */ }
+  }
+}
+
+/** Асинхронный rename с короткими повторами при временных блокировках файлов на Windows (EPERM/EACCES/EBUSY). */
+export async function renameWithRetry(from: string, to: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(from, to)
+      return
+    } catch (error) {
+      const delay = RENAME_RETRY_DELAYS_MS[attempt]
+      if (delay === undefined || !isTransientRenameError(error)) throw error
+      await new Promise((resolve) => setTimeout(resolve, delay))
+    }
+  }
+}
+
+/** Синхронный rename с короткими повторами при временных блокировках файлов на Windows (EPERM/EACCES/EBUSY). */
+export function renameSyncWithRetry(from: string, to: string): void {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameSync(from, to)
+      return
+    } catch (error) {
+      const delay = RENAME_RETRY_DELAYS_MS[attempt]
+      if (delay === undefined || !isTransientRenameError(error)) throw error
+      sleepSync(delay)
+    }
+  }
+}
+
 /** 异步原子写文本文件（默认 0600 权限）。 */
 export async function writeAtomicText(filePath: string, content: string, mode = 0o600): Promise<void> {
   const dir = dirname(filePath)
@@ -21,7 +66,7 @@ export async function writeAtomicText(filePath: string, content: string, mode = 
     } finally {
       await handle.close()
     }
-    await rename(temp, filePath)
+    await renameWithRetry(temp, filePath)
     ownsTemp = false
   } finally {
     if (ownsTemp) await unlink(temp).catch(() => undefined)
@@ -42,9 +87,9 @@ export function writeAtomicJsonSync(filePath: string, payload: unknown, mode = 0
   try {
     writeFileSync(temp, body, { encoding: 'utf8', mode, flag: 'wx' })
     JSON.parse(readFileSync(temp, 'utf8'))
-    renameSync(temp, filePath)
+    renameSyncWithRetry(temp, filePath)
   } catch (error) {
-    try { rmSync(temp, { force: true }) } catch { /* 不掩盖原始错误 */ }
+    try { rmSync(temp, { force: true }) } catch { /* не скрывать исходную ошибку */ }
     throw error
   }
 }

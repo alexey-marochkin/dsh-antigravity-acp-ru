@@ -82,5 +82,5 @@ export function redactSensitiveText(text: string | undefined | null): string {
 export function describeAuthWait(text: string | undefined | null): string | undefined {
   const body = text ?? ''
   if (!/launching browser login flow/i.test(body)) return undefined
-  return '官方进程已打开 Google 登录页，请在浏览器里完成授权；完成后本轮会自动继续。'
+  return 'Официальный процесс открыл страницу входа Google. Завершите авторизацию в браузере — после этого запрос продолжится автоматически.'
 }

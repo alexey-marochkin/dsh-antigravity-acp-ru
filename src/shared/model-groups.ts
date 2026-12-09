@@ -53,7 +53,7 @@ export function stripModelTierSuffix(modelId: string): string {
  */
 export function modelDisplayGroup(
   id: string | undefined | null,
-  fallbackName = '其它',
+  fallbackName = 'Прочее',
 ): ModelDisplayGroup {
   const trimmed = id?.trim()
   if (!trimmed) return { key: 'other', name: fallbackName }
@@ -117,7 +117,7 @@ export interface GroupedQuotaEntry {
  */
 export function groupedQuotas(
   data: QuotaSnapshot | null | undefined,
-  fallbackOtherName = '其他额度',
+  fallbackOtherName = 'Другие квоты',
 ): GroupedQuotaEntry[] {
   const entries = new Map<string, GroupedQuotaEntry>()
 

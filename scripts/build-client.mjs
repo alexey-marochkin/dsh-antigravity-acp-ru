@@ -36,7 +36,7 @@ if (/require\(["']node:/.test(chunk.code)) {
 const wrapped = [
   '/* Generated from src/client/index.tsx via scripts/build-client.mjs */',
   'window.__ModuleLoader__.load({',
-  "  id: 'dsh-bundle-antigravity-acp',",
+  "  id: '@devos-dsh/dsh-antigravity-acp-ru',",
   '  factory: (require) => {',
   '    const exports = {};',
   '    const module = { exports };',

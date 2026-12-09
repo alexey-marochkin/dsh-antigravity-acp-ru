@@ -4,7 +4,7 @@
  */
 import React from 'react'
 
-export const CLIENT_LOCALE_NS = 'dsh-bundle-antigravity-acp'
+export const CLIENT_LOCALE_NS = '@devos-dsh/dsh-antigravity-acp-ru'
 
 export interface ClientLocaleServiceLike {
   getLocale?(): { active?: string; revision?: number }
@@ -377,7 +377,7 @@ function formatTemplate(template: string, params?: Record<string, string | numbe
   )
 }
 
-export function createStaticTranslator(lang: 'zh' | 'en' | 'ru' = 'zh'): TranslateFn {
+export function createStaticTranslator(lang: 'zh' | 'en' | 'ru' = 'ru'): TranslateFn {
   const dict = lang === 'en' ? CLIENT_LOCALE_EN : lang === 'ru' ? CLIENT_LOCALE_RU : CLIENT_LOCALE_ZH
   const fallback = lang === 'ru' ? CLIENT_LOCALE_EN : CLIENT_LOCALE_ZH
   return (key, params) => formatTemplate(dict[key] ?? fallback[key] ?? key, params)
@@ -388,13 +388,13 @@ export function registerClientLocales(locale: ClientLocaleServiceLike | undefine
   const disposers: Array<() => void> = []
   try {
     disposers.push(locale.register(CLIENT_LOCALE_NS, 'zh', CLIENT_LOCALE_ZH))
-  } catch { /* 忽略重复或不支持的注册 */ }
+  } catch { /* пропуск повторной или неподдерживаемой регистрации */ }
   try {
     disposers.push(locale.register(CLIENT_LOCALE_NS, 'en', CLIENT_LOCALE_EN))
-  } catch { /* 忽略重复或不支持的注册 */ }
+  } catch { /* пропуск повторной или неподдерживаемой регистрации */ }
   try {
     disposers.push(locale.register(CLIENT_LOCALE_NS, 'ru', CLIENT_LOCALE_RU))
-  } catch { /* 忽略重复或不支持的注册 */ }
+  } catch { /* пропуск повторной или неподдерживаемой регистрации */ }
   return () => {
     for (const dispose of disposers) {
       try { dispose() } catch { /* ignore */ }
@@ -404,10 +404,11 @@ export function registerClientLocales(locale: ClientLocaleServiceLike | undefine
 
 function resolveLangFromService(locale: ClientLocaleServiceLike | undefined): 'zh' | 'en' | 'ru' {
   const active = locale?.getSnapshot?.()?.active ?? locale?.getLocale?.()?.active
-  if (!active) return 'zh'
+  if (!active) return 'ru'
   const tag = active.toLowerCase()
-  if (tag.startsWith('ru')) return 'ru'
-  return tag.startsWith('en') ? 'en' : 'zh'
+  if (tag.startsWith('zh')) return 'zh'
+  if (tag.startsWith('en')) return 'en'
+  return 'ru'
 }
 
 export function useClientTranslator(locale?: ClientLocaleServiceLike): TranslateFn {
@@ -417,7 +418,7 @@ export function useClientTranslator(locale?: ClientLocaleServiceLike): Translate
   )
   const getSnapshot = React.useCallback(() => {
     const snap = locale?.getSnapshot?.() ?? locale?.getLocale?.()
-    return `${snap?.active ?? 'zh'}:${snap?.revision ?? 0}`
+    return `${snap?.active ?? 'ru'}:${snap?.revision ?? 0}`
   }, [locale])
 
   React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)

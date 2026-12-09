@@ -102,7 +102,7 @@ function describeTokenError(payload: TokenPayload, status: number): string {
       : undefined
   const detail = typeof payload.error_description === 'string' ? payload.error_description : undefined
   const parts = [code, detail].filter(Boolean).join(': ')
-  return redactSensitiveText(parts ? `OAuth token 端点失败（HTTP ${status}，${parts}）` : `OAuth token 端点失败（HTTP ${status}）`)
+  return redactSensitiveText(parts ? `Ошибка OAuth token endpoint (HTTP ${status}, ${parts})` : `Ошибка OAuth token endpoint (HTTP ${status})`)
 }
 
 async function postTokenEndpoint(
@@ -123,7 +123,7 @@ async function postTokenEndpoint(
     })
   } catch (error) {
     const message = error instanceof Error && error.name === 'TimeoutError'
-      ? `OAuth 请求超过 ${Math.round(timeoutMs / 1000)} 秒未完成；请检查网络或代理设置`
+      ? `OAuth-запрос не завершился за ${Math.round(timeoutMs / 1000)} с; проверьте сеть или настройки прокси`
       : redactSensitiveText(error instanceof Error ? error.message : String(error))
     throw new Error(message)
   }
@@ -131,11 +131,11 @@ async function postTokenEndpoint(
   try {
     payload = (await response.json()) as TokenPayload
   } catch {
-    throw new Error(`OAuth token 端点响应不是合法 JSON（HTTP ${response.status}）`)
+    throw new Error(`Ответ OAuth token endpoint не является корректным JSON (HTTP ${response.status})`)
   }
   if (!response.ok) throw new Error(describeTokenError(payload, response.status))
   const accessToken = typeof payload.access_token === 'string' ? payload.access_token.trim() : ''
-  if (!accessToken) throw new Error('OAuth token 端点未返回 access_token')
+  if (!accessToken) throw new Error('OAuth token endpoint не вернул access_token')
   const refreshToken = typeof payload.refresh_token === 'string' && payload.refresh_token.trim()
     ? payload.refresh_token.trim()
     : undefined
@@ -317,7 +317,7 @@ export function startCallbackListener(options: {
     server.once('error', (error) => {
       const err = error as NodeJS.ErrnoException
       const wrapped = err?.code === 'EADDRINUSE'
-        ? new Error(`端口 ${portToBind} 已被占用（EADDRINUSE），请关闭占用该端口的程序或稍后重试`)
+        ? new Error(`Порт ${portToBind} уже занят (EADDRINUSE). Закройте занимающую его программу или повторите позже`)
         : (error instanceof Error ? error : new Error(String(error)))
       if (!listening) rejectListener(wrapped)
       else fail(wrapped)
@@ -326,13 +326,13 @@ export function startCallbackListener(options: {
       listening = true
       const address = server.address()
       const port = typeof address === 'object' && address ? address.port : portToBind
-      timer = setTimeout(() => fail(new CallbackRejected('等待浏览器授权超时', 'timeout')), timeoutMs)
+      timer = setTimeout(() => fail(new CallbackRejected('Истекло время ожидания авторизации в браузере', 'timeout')), timeoutMs)
       timer.unref?.()
       resolveListener({
         port,
         result,
         close,
-        cancel: (reason = '登录已取消') => {
+        cancel: (reason = 'Вход отменён') => {
           fail(new CallbackRejected(reason, 'cancelled'))
           void close()
         },
@@ -347,21 +347,21 @@ export type ManualCallbackOutcome =
 
 export function parseManualCallback(raw: string, expectedState: string): ManualCallbackOutcome {
   const trimmed = raw.trim()
-  if (trimmed === '') return { ok: false, reason: '回调地址为空' }
+  if (trimmed === '') return { ok: false, reason: 'URL обратного вызова пуст' }
   let url: URL
   try {
     url = new URL(trimmed)
   } catch {
-    return { ok: false, reason: '这不是一个完整地址；请粘贴浏览器地址栏里的整条 URL' }
+    return { ok: false, reason: 'Это не полный URL; вставьте всю строку из адресной строки браузера' }
   }
   const error = url.searchParams.get('error')
-  if (error) return { ok: false, reason: `Google 返回授权错误：${error}` }
+  if (error) return { ok: false, reason: `Google вернул ошибку авторизации: ${error}` }
   const code = url.searchParams.get('code')
   const state = url.searchParams.get('state')
-  if (!code) return { ok: false, reason: '地址里没有 code 参数；请确认复制的是授权完成后的那条地址' }
-  if (!state) return { ok: false, reason: '地址里没有 state 参数；请确认复制的是完整地址' }
+  if (!code) return { ok: false, reason: 'В адресе отсутствует параметр code; убедитесь, что скопирован URL после завершения входа' }
+  if (!state) return { ok: false, reason: 'В адресе отсутствует параметр state; убедитесь, что скопирован полный URL' }
   if (state !== expectedState) {
-    return { ok: false, reason: 'state 不匹配：这条地址可能来自上一次登录或已过期，请重新发起登录' }
+    return { ok: false, reason: 'Параметр state не совпадает: возможно, этот URL от предыдущей попытки входа или устарел. Начните вход заново' }
   }
   return { ok: true, code }
 }

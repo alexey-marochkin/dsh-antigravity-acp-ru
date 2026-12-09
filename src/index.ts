@@ -138,7 +138,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   catalogRef = catalog
 
   const sessionStore = createFileSessionStore(cacheDir, () => {
-    log.warn('antigravity-acp: 会话映射读写失败（恢复能力已降级）')
+    log.warn('antigravity-acp: ошибка чтения/записи карты сессий (восстановление сессий ограничено)')
   })
 
   const runtime = new AcpRuntimeManager({
@@ -174,7 +174,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     }),
     canReadImages: () => attachmentStore !== undefined,
     readImage: (ref, signal) => {
-      if (!attachmentStore) throw new LlmError('宿主附件服务不可用，无法读取图片', 'AGY_IMAGE_UNAVAILABLE')
+      if (!attachmentStore) throw new LlmError('Сервис вложений хоста недоступен, чтение изображения невозможно', 'AGY_IMAGE_UNAVAILABLE')
       return attachmentStore.readImage(ref, signal)
     },
     log,
@@ -214,7 +214,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   }
   sessionEvents.on('session/disposed', (session) => {
     try { adapter.releaseConversation(String(session.id)) }
-    catch (error) { log.warn('antigravity-acp: 释放已卸载会话失败', error) }
+    catch (error) { log.warn('antigravity-acp: не удалось освободить выгруженную сессию', error) }
   })
 
   const unregisterAdapter = ctx.llm.registerAdapter([AGY_PROVIDER_ID], adapter)
@@ -254,13 +254,13 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     },
     installCli: async () => {
       const existing = findCli()
-      if (existing) return { installed: false, message: `官方 CLI 已存在：${existing}` }
+      if (existing) return { installed: false, message: `Официальный CLI уже установлен: ${existing}` }
       const outcome = await installAgyCli({
         targetDir: join(homedir(), '.local', 'bin'),
         fetchImpl: pluginFetch as unknown as typeof fetch,
       })
-      log.info(`antigravity-acp: 已安装官方 CLI ${outcome.version} → ${outcome.path}`)
-      return { installed: true, message: `已安装官方 CLI ${outcome.version}（${outcome.path}）` }
+      log.info(`antigravity-acp: установлен официальный CLI ${outcome.version} → ${outcome.path}`)
+      return { installed: true, message: `Установлен официальный CLI ${outcome.version} (${outcome.path})` }
     },
     log,
   })

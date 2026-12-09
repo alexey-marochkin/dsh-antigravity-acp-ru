@@ -27,6 +27,7 @@ import {
   systemMessagesDigest,
   toolsDigest,
 } from './session-reuse.js'
+import { SESSION_DELETE_REASON as DROP, type SessionDeleteReason } from './session-map-journal.js'
 import type { SessionMapEntry, SessionStore } from './session-store.js'
 import { ACP_EXECUTOR_JSON_NOTICE } from './turn-runner.js'
 
@@ -89,58 +90,52 @@ export function evaluateRecordContinuity(
   options: GenerateOptions,
   cwd: string,
   currentAccountId?: string,
-): { ok: true; needsConfigUpdate: boolean } | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; reason: string } {
+): { ok: true; needsConfigUpdate: boolean } | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; deleteReason: SessionDeleteReason; reason: string } {
   if (record.outputHash === executorJsonNoticeHash) {
-    return { ok: false, kind: 'reset-fresh', reason: 'Предыдущий ход завершился ошибкой ACP. Создаём сессию заново с историей DSH.' }
+    return { ok: false, kind: 'reset-fresh', deleteReason: DROP.executorNotice, reason: 'Предыдущий ход завершился ошибкой ACP. Создаём сессию заново с историей DSH.' }
   }
   if (record.inFlight === true) {
-    return { ok: false, kind: 'reset-fresh', reason: '上一轮在途时进程中断或未正常收尾，按新会话继续（历史保留）' }
+    return { ok: false, kind: 'reset-fresh', deleteReason: DROP.inFlight, reason: 'Предыдущий ход прервался до завершения; продолжаем в новой сессии (с сохранением истории)' }
   }
   if (record.cwd !== cwd) {
-    return { ok: false, kind: 'reset-fresh', reason: '会话工作目录已变化，按新会话继续（历史保留）' }
+    return { ok: false, kind: 'reset-fresh', deleteReason: DROP.cwdChanged, reason: 'Рабочий каталог сессии изменился; продолжаем в новой сессии (с сохранением истории)' }
   }
   if (record.routeVersion !== ROUTE_FINGERPRINT_VERSION) {
-    return { ok: false, kind: 'reset-fresh', reason: '会话映射来自旧的路由指纹版本，按新会话重新开始' }
+    return { ok: false, kind: 'reset-fresh', deleteReason: DROP.routeVersionChanged, reason: 'Привязка сессии относится к устаревшей версии маршрутизации; запускаем новую сессию' }
   }
   if (currentAccountId !== undefined && record.accountId !== undefined && record.accountId !== currentAccountId) {
-    return { ok: false, kind: 'reset-fresh', reason: '当前账号已切换，按新会话继续（历史保留）' }
+    return { ok: false, kind: 'reset-fresh', deleteReason: DROP.accountChanged, reason: 'Текущий аккаунт изменён; продолжаем в новой сессии (с сохранением истории)' }
   }
   let needsConfigUpdate = false
   if (record.route !== routeFingerprint(options)) {
-    // 模型与思考档位均是 ACP 运行时可调的 `config_option`（真机实测：live 复用与跨进程 resume
-    // 均支持原位 `session/set_config_option` 热切模型与思考档位并保留上下文）。
-    // 只要 provider 与 system 保持一致（routeBase 或 routeSystem 匹配），就原位切换而非冷重放，
-    // 彻底避免长会话重放撞上 agy 单次 USER_INPUT ~180KB 截断上限。
     const sameBase = record.routeBase !== undefined && record.routeBase === routeBaseFingerprint(options)
     const sameSystem = record.routeSystem !== undefined && record.routeSystem === routeSystemFingerprint(options)
     if (!sameBase && !sameSystem) {
-      return { ok: false, kind: 'unrecoverable', reason: '模型、思考档位或系统提示已变化' }
+      return { ok: false, kind: 'unrecoverable', deleteReason: DROP.routeMismatch, reason: 'Изменились модель, уровень рассуждений или системный промпт' }
     }
     needsConfigUpdate = true
   }
   if (options.messages.length <= record.sentCount) {
-    // 上下文压缩（/compact）会把消息条数大幅缩减并插入 compact-checkpoint；
-    // 必须在长度检查阶段识别，否则会被误判为「没有严格追加的新输入」而判死对话。
     if (hasCompactionCheckpoint(options.messages)) {
-      return { ok: false, kind: 'reset-fresh', reason: '会话已触发上下文压缩，按新会话开始' }
+      return { ok: false, kind: 'reset-fresh', deleteReason: DROP.compacted, reason: 'Выполнено сжатие контекста; запускаем новую сессию' }
     }
-    return { ok: false, kind: 'unrecoverable', reason: '没有严格追加的新输入' }
+    return { ok: false, kind: 'unrecoverable', deleteReason: DROP.notAppended, reason: 'Нет строго добавленных новых сообщений' }
   }
   if (!prefixMatches(options.messages, record.sentCount, record.sentHash)) {
-    return { ok: false, kind: 'reset-fresh', reason: '历史前缀已变化（如触发上下文压缩），按新会话开始' }
+    return { ok: false, kind: 'reset-fresh', deleteReason: DROP.prefixChanged, reason: 'Префикс истории изменился (например, после сжатия контекста); запускаем новую сессию' }
   }
   const fresh = options.messages.slice(record.sentCount)
   if (record.cancelled !== true && !outputMatches(fresh, record.outputHash)) {
     if (looksLikeInterruptedTurn(fresh, record.outputHash)) {
-      return { ok: false, kind: 'reset-fresh', reason: `上一轮疑似异常中断（映射停在 sent=${record.sentCount}），按新会话开始` }
+      return { ok: false, kind: 'reset-fresh', deleteReason: DROP.interrupted, reason: `Предыдущий ход, вероятно, оборвался (привязка остановилась на sent=${record.sentCount}); запускаем новую сессию` }
     }
-    return { ok: false, kind: 'unrecoverable', reason: '上一轮输出已变化或来自其他会话' }
+    return { ok: false, kind: 'unrecoverable', deleteReason: DROP.outputChanged, reason: 'Ответ предыдущего хода изменился или относится к другой сессии' }
   }
   if (record.cancelled !== true && fresh.some((message) => message.role === 'tool')) {
-    return { ok: false, kind: 'unrecoverable', reason: '新增消息包含未匹配的工具结果' }
+    return { ok: false, kind: 'unrecoverable', deleteReason: DROP.unmatchedTool, reason: 'Новые сообщения содержат несопоставленный результат инструмента' }
   }
   if (incrementalMessages(options.messages, record.sentCount, { skipToolResults: record.cancelled === true }).length === 0) {
-    return { ok: false, kind: 'unrecoverable', reason: '没有可发送的增量消息' }
+    return { ok: false, kind: 'unrecoverable', deleteReason: DROP.noDelta, reason: 'Нет новых сообщений для отправки' }
   }
   return { ok: true, needsConfigUpdate }
 }
@@ -212,19 +207,19 @@ export class SessionCoordinator {
         && live.accountRevision !== undefined
         && live.accountRevision !== currentAccountRevision
       ) {
-        this.drop(key, true)
-        return { kind: 'reset-fresh', reason: '当前账号已重新登录，按新会话继续（历史保留）' }
+        this.drop(key, DROP.accountRelogin)
+        return { kind: 'reset-fresh', reason: 'Выполнен повторный вход в текущий аккаунт; продолжаем в новой сессии (с сохранением истории)' }
       }
       const check = evaluateRecordContinuity(live, options, this.#cwd, currentAccountId)
       if (!check.ok) {
-        this.drop(key, true)
+        this.drop(key, check.deleteReason)
         return { kind: check.kind, reason: check.reason }
       }
       // Если сессия открыта без MCP-моста, его первое подключение требует новой ACP-сессии.
       const needsTools = (options.tools?.length ?? 0) > 0
       if (!live.usesTools && needsTools) {
-        this.drop(key, true)
-        return { kind: 'reset-fresh', reason: '当前会话首次启用工具，需新建 ACP 会话以挂载 MCP 桥' }
+        this.drop(key, DROP.toolsEnabled)
+        return { kind: 'reset-fresh', reason: 'В текущей сессии впервые включены инструменты; нужна новая сессия ACP для подключения MCP-моста' }
       }
       const linkAlive = !live.link.closed
       const bridgeValid = !live.usesTools || hasValidBridgeScope(key)
@@ -232,58 +227,63 @@ export class SessionCoordinator {
         const currentTools = toolsDigest(options.tools)
         if (live.toolsDigest !== undefined && live.toolsDigest !== currentTools) {
           log?.info(
-            `antigravity-acp: 工具目录已变化（${live.toolsDigest.slice(0, 8)} → ${currentTools.slice(0, 8)}），`
-            + '本轮仍复用原 ACP 会话；新工具从下一个新会话开始可用',
+            `antigravity-acp: каталог инструментов изменился (${live.toolsDigest.slice(0, 8)} → ${currentTools.slice(0, 8)}); `
+            + 'в этом ходе используется прежняя сессия ACP, новые инструменты станут доступны со следующей новой сессии',
           )
         }
         const currentSystem = systemMessagesDigest(options.messages)
         if (live.systemDigest !== undefined && live.systemDigest !== currentSystem) {
           live.systemDigest = currentSystem
           log?.info(
-            'antigravity-acp: 系统提示消息已刷新，本轮仍复用原 ACP 会话；'
-            + '新系统提示从下一个新会话开始生效',
+            'antigravity-acp: системные сообщения обновились; в этом ходе используется прежняя сессия ACP, '
+            + 'новые системные инструкции вступят в силу со следующей новой сессии',
           )
         }
         return { kind: 'reuse', live, needsConfigUpdate: check.needsConfigUpdate }
       }
-      // 链路已断或桥作用域失效：清内存句柄但保留磁盘映射，转入 resume 路径。
+      // Соединение разорвано или область моста устарела: очищаем память, но оставляем запись на диске для resume.
       this.#live.delete(key)
     }
 
-    // 2. 没有历史的新对话直接开新会话
+    // 2. Новый диалог без истории сразу открывает новую сессию
     if (!hasPriorHistory) {
       this.#recoverableFreshResets.delete(key)
-      return { kind: 'reset-fresh', reason: '新对话首次请求' }
+      return { kind: 'reset-fresh', reason: 'Первый запрос в новом чате' }
     }
 
-    // 2.5 上一轮因新建会话首轮失败或连续上游失败主动丢弃了废 ACP 会话：允许干净重开，避免复用毒丸会话或误判不可恢复。
+    // 2.5 Предыдущая нерабочая сессия очищена — разрешаем чистый перезапуск.
     if (this.#recoverableFreshResets.delete(key)) {
-      return { kind: 'reset-fresh', reason: '上一轮失效的 ACP 会话已清理，按全新会话重试' }
+      return { kind: 'reset-fresh', reason: 'Нерабочая сессия ACP предыдущего хода очищена; повтор в новой сессии' }
     }
 
-    // 3. 有历史：尝试从磁盘映射恢复
+    // 3. Есть история: пытаемся восстановить по записи на диске
     if (!resumeEnabled) {
       const existing = await this.#store?.get(key)
       if (isSeededSession && !existing) {
-        return { kind: 'reset-fresh', reason: '分叉会话首次接入 ACP，按新会话开始（历史保留）' }
+        return { kind: 'reset-fresh', reason: 'Первое подключение разветвлённой сессии к ACP; запускаем новую сессию (с сохранением истории)' }
       }
-      this.#store?.delete(key)
-      return { kind: 'unrecoverable', reason: 'resumeSessions 未开启' }
+      this.#store?.delete(key, DROP.resumeDisabled)
+      return { kind: 'unrecoverable', reason: 'Опция resumeSessions отключена' }
     }
     const entry = await this.#store?.get(key)
     if (!entry) {
       if (isSeededSession) {
-        return { kind: 'reset-fresh', reason: '分叉会话首次接入 ACP，按新会话开始（历史保留）' }
+        return { kind: 'reset-fresh', reason: 'Первое подключение разветвлённой сессии к ACP; запускаем новую сессию (с сохранением истории)' }
       }
       if (lastAssistantForeign) {
-        // 切回场景：上一条回复明确来自其它 provider，ACP 侧不存在需要对齐的输出，冷重放安全。
-        return { kind: 'reset-fresh', reason: '从其它 provider 切回且缺少会话映射，按新会话继续（历史保留）' }
+        return { kind: 'reset-fresh', reason: 'Переключение с другого провайдера без привязки сессии; продолжаем в новой сессии (с сохранением истории)' }
       }
-      return { kind: 'unrecoverable', reason: '没有可用的会话映射' }
+      // После потери привязки начинаем новый ACP-диалог только для нового запроса пользователя.
+      // Результат инструмента или служебное продолжение не должны повторно запускать незавершённый ход.
+      const lastTurn = [...options.messages].reverse().find(message => message.role === 'assistant' || message.role === 'tool' || (message.role === 'user' && message.source?.kind === 'user'))
+      if (!options.purpose && lastTurn?.role === 'user') {
+        return { kind: 'reset-fresh', reason: 'Привязка ACP отсутствует; продолжаем новый запрос с историей DSH' }
+      }
+      return { kind: 'unrecoverable', reason: 'Нет привязки ACP для служебного продолжения; отправьте новое сообщение в этот чат' }
     }
     const check = evaluateRecordContinuity(entry, options, this.#cwd, currentAccountId)
     if (!check.ok) {
-      this.#store?.delete(key)
+      this.#store?.delete(key, check.deleteReason)
       return { kind: check.kind, reason: check.reason }
     }
     return { kind: 'resume', entry, needsConfigUpdate: check.needsConfigUpdate }
@@ -418,7 +418,8 @@ export class SessionCoordinator {
     advanceOptions?: { allowFreshRetry?: boolean },
   ): void {
     if (outcome === 'failed') {
-      this.drop(live.key, true, { allowFreshRetry: advanceOptions?.allowFreshRetry })
+      const reason = !promptSettled ? DROP.unsettledError : (live.consecutiveErrors ?? 0) > 0 ? DROP.repeatedError : DROP.firstError
+      this.drop(live.key, reason, { allowFreshRetry: advanceOptions?.allowFreshRetry })
       return
     }
     if (this.#live.get(live.key) !== live) return
@@ -463,11 +464,11 @@ export class SessionCoordinator {
     })
   }
 
-  /** 丢弃内存句柄；`deletePersisted=true` 时同步删磁盘映射。 */
-  drop(key: string, deletePersisted: boolean, options?: { allowFreshRetry?: boolean }): LiveSession | undefined {
+  /** Убирает сессию из памяти; запись на диске удаляет только при указанной причине. */
+  drop(key: string, reason: SessionDeleteReason | false, options?: { allowFreshRetry?: boolean }): LiveSession | undefined {
     const live = this.#live.get(key)
     this.#live.delete(key)
-    if (deletePersisted) this.#store?.delete(key)
+    if (reason) this.#store?.delete(key, reason)
     if (options?.allowFreshRetry === true) this.#recoverableFreshResets.add(key)
     else this.#recoverableFreshResets.delete(key)
     return live

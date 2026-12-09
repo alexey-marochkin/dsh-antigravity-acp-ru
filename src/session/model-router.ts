@@ -114,10 +114,10 @@ export async function applySessionSelection(input: {
   let latestOptions = input.configOptions ?? undefined
   const modelSelector = findModelSelector(latestOptions)
   if (!modelSelector) {
-    throw new LlmError('ACP 会话未声明 model 配置选择器，无法设置模型', AGY_ROUTING_ERROR.NO_MODEL_SELECTOR)
+    throw new LlmError('Сессия ACP не объявила селектор конфигурации model — невозможно выбрать модель', AGY_ROUTING_ERROR.NO_MODEL_SELECTOR)
   }
 
-  // 1. 选模型（若当前会话值已一致则跳过无谓往返）。
+  // 1. Выбор модели (пропускаем лишний запрос, если текущее значение уже совпадает).
   if (modelSelector.currentValue !== input.model) {
     const resp = await input.link.setConfigOption(
       { sessionId: input.sessionId, configId: modelSelector.configId, value: input.model },
@@ -130,26 +130,26 @@ export async function applySessionSelection(input: {
     const confirmed = findModelSelector(latestOptions)?.currentValue
     if (confirmed !== undefined && confirmed !== input.model) {
       throw new LlmError(
-        `ACP agent 未确认所选模型（请求=${input.model}，实际=${confirmed}）`,
+        `Агент ACP не подтвердил выбранную модель (запрошено=${input.model}, фактически=${confirmed})`,
         AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH,
       )
     }
   }
 
-  // 2. 选思考强度（仅当用户显式指定了档位）。
+  // 2. Выбор уровня рассуждений (только если задан явно).
   const requestedEffort = normalizeEffort(input.effort)
   if (requestedEffort !== undefined) {
     const thoughtSelector = findThoughtLevelSelector(latestOptions)
     if (!thoughtSelector || thoughtSelector.options.length === 0) {
       throw new LlmError(
-        `当前模型或 ACP agent 未声明 thought_level 档位通道，无法应用思考档位 ${requestedEffort}`,
+        `Текущая модель или агент ACP не объявили канал thought_level — невозможно применить уровень рассуждений ${requestedEffort}`,
         AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
       )
     }
     const allowed = thoughtSelector.options.map((opt) => opt.value)
     if (!allowed.includes(requestedEffort)) {
       throw new LlmError(
-        `agent 未声明思考档位 ${requestedEffort}（可选：${allowed.join(' / ')}）。请改选已声明的档位。`,
+        `Агент не объявил уровень рассуждений ${requestedEffort} (доступно: ${allowed.join(' / ')}). Выберите один из доступных уровней.`,
         AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
       )
     }
@@ -180,13 +180,13 @@ export async function applyAgentMode(input: {
   if (!mode) return
   const declared = input.modes?.availableModes?.some((entry) => entry.id === mode) ?? false
   if (!declared) {
-    input.log?.warn(`antigravity-acp: 会话模式 ${mode} 未被 agent 声明，沿用默认模式`)
+    input.log?.warn(`antigravity-acp: режим сессии ${mode} не объявлен агентом, используется режим по умолчанию`)
     return
   }
   try {
     await input.link.setMode({ sessionId: input.sessionId, modeId: mode }, { signal: input.signal })
-    input.log?.info(`antigravity-acp: 会话模式已设为 ${mode} session=${input.sessionId}`)
+    input.log?.info(`antigravity-acp: установлен режим сессии ${mode} session=${input.sessionId}`)
   } catch (error) {
-    input.log?.warn(`antigravity-acp: session/set_mode 失败（mode=${mode}）`, error)
+    input.log?.warn(`antigravity-acp: ошибка session/set_mode (mode=${mode})`, error)
   }
 }

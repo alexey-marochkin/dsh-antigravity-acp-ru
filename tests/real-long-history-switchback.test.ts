@@ -118,7 +118,7 @@ describe.skipIf(!ENABLED)('issue #6 真机：长历史跨 provider 切回', () =
       for (const l of real.logs) if (/冷重放|reused|回合开始/.test(l.message)) console.log(`[long-history] log: ${l.message}`)
       expect(r1.failure).not.toMatch(/UNRECOVERABLE/)
       expect(r1.failure).toBe('')
-      expect(logText).toMatch(/冷重放超出字节预算/)
+      expect(logText).toMatch(/холодный реплей превысил бюджет байтов/)
       expect(r1.text).toContain(canary)
 
       const a1 = createAssistantMessage({ content: r1.blocks, source: { provider: PROVIDER, model: MODEL } })
@@ -129,7 +129,7 @@ describe.skipIf(!ENABLED)('issue #6 真机：长历史跨 provider 切回', () =
       console.log(`[long-history] 第 2 轮 failure=${r2.failure || '无'} reused=${/reused=true/.test(round2)}`)
       expect(r2.failure).toBe('')
       expect(round2).toMatch(/reused=true/)
-      expect(round2).not.toMatch(/冷重放超出字节预算/)
+      expect(round2).not.toMatch(/холодный реплей превысил бюджет байтов/)
     } finally {
       await real.dispose()
     }

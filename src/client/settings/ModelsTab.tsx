@@ -10,7 +10,7 @@ import type { ModelRowView } from '../../shared/rpc-contract.js'
 import { createStaticTranslator } from '../i18n.js'
 import type { TranslateFn } from '../i18n.js'
 
-const DEFAULT_T = createStaticTranslator('zh')
+const DEFAULT_T = createStaticTranslator('ru')
 
 export function ModelsTab({
   models,

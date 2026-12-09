@@ -51,7 +51,7 @@ export function normalizeAccounts(baseDir: string, raw: unknown): AccountRecord[
     if (!isContainedDir(baseDir, dir)) continue
     const alias = typeof value.alias === 'string' && value.alias.trim()
       ? value.alias.trim().slice(0, 80)
-      : `账号 ${accounts.length + 1}`
+      : `Аккаунт ${accounts.length + 1}`
     const email = typeof value.email === 'string' && value.email.trim()
       ? value.email.trim().slice(0, 254)
       : undefined
@@ -80,10 +80,10 @@ function readAccountsFile(file: string): AccountsFile | undefined {
   }
   const parsed = JSON.parse(raw) as unknown
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`账号文件结构无效（不是对象）: ${file}`)
+    throw new Error(`Некорректная структура файла аккаунтов (не объект): ${file}`)
   }
   const value = parsed as Record<string, unknown>
-  if (!Array.isArray(value.accounts)) throw new Error(`账号文件缺少 accounts 数组: ${file}`)
+  if (!Array.isArray(value.accounts)) throw new Error(`В файле аккаунтов отсутствует массив accounts: ${file}`)
   return {
     version: FILE_VERSION,
     accounts: value.accounts as AccountRecord[],

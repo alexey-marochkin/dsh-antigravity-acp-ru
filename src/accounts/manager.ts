@@ -90,26 +90,26 @@ const AUTH_TERMINAL_RESET_MS = 15_000
  */
 export function extractRefreshTokenInput(raw: string): string {
   const trimmed = raw.trim()
-  if (!trimmed) throw new Error('请输入有效的 refresh_token')
+  if (!trimmed) throw new Error('Введите корректный refresh_token')
   if (trimmed.startsWith('{')) {
     let parsed: unknown
     try {
       parsed = JSON.parse(trimmed)
     } catch {
-      throw new Error('JSON 格式不合法，无法解析 refresh_token')
+      throw new Error('Некорректный формат JSON, не удалось разобрать refresh_token')
     }
     const state = parseTokenState(parsed)
     const camel = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
       ? (parsed as { refreshToken?: unknown }).refreshToken
       : undefined
     const token = state.refreshToken ?? (typeof camel === 'string' && camel.trim() ? camel.trim() : undefined)
-    if (!token) throw new Error('JSON 中未找到 refresh_token 字段')
+    if (!token) throw new Error('В JSON не найдено поле refresh_token')
     return token
   }
   const kvMatch = /^refresh_token\s*[:=]\s*["']?([^\s"']+)["']?$/i.exec(trimmed)
   const candidate = kvMatch?.[1] ?? trimmed
   if (/\s/.test(candidate) || candidate.length < 8) {
-    throw new Error('refresh_token 格式不合法（请粘贴纯 token 或完整 JSON）')
+    throw new Error('Некорректный формат refresh_token (вставьте сам токен или полный JSON)')
   }
   return candidate
 }
@@ -214,7 +214,7 @@ export class AccountsManager {
 
   async startLogin(input: { mode: 'add' | 'relogin'; id?: string; alias?: string }): Promise<AccountActionResult> {
     const target = this.beginAttempt(input)
-    this.setAuth({ phase: 'preparing', mode: target.kind, message: '正在准备授权流程…', accountId: target.id, startedAt: this.now() })
+    this.setAuth({ phase: 'preparing', mode: target.kind, message: 'Подготовка процесса авторизации…', accountId: target.id, startedAt: this.now() })
     const pkce = generatePkce()
     const state = randomBytes(16).toString('hex')
     const client = this.resolveClient()
@@ -230,8 +230,8 @@ export class AccountsManager {
       if (this.attempt !== target) throw new Error('Вход отменён.')
       this.attempt = undefined
       const message = error instanceof Error ? error.message : String(error)
-      this.setAuth({ phase: 'failed', mode: target.kind, message: `无法启动本机授权回调监听：${message}`, accountId: target.id })
-      throw new Error(`无法启动本机授权回调监听：${message}`)
+      this.setAuth({ phase: 'failed', mode: target.kind, message: `Не удалось запустить локальный сервер обратного вызова: ${message}`, accountId: target.id })
+      throw new Error(`Не удалось запустить локальный сервер обратного вызова: ${message}`)
     }
 
     if (this.disposed || this.attempt !== target) {
@@ -259,7 +259,7 @@ export class AccountsManager {
         manualResolve(parsed.code)
       },
       cancel: () => {
-        listener.cancel('登录已取消')
+        listener.cancel('Вход отменён')
       },
     }
     this.login = active
@@ -270,8 +270,8 @@ export class AccountsManager {
     this.setAuth({
       phase: 'waiting', mode: target.kind,
       message: opened
-        ? '已打开浏览器，请在页面中完成 Google 授权…'
-        : '请点击授权链接在浏览器中完成登录；无头主机可直接粘贴回调地址',
+        ? 'Браузер открыт, завершите авторизацию Google на странице…'
+        : 'Откройте ссылку авторизации в браузере; на сервере без браузера можно вставить URL обратного вызова вручную',
       authUrl,
       accountId: target.id,
       startedAt: this.auth.startedAt,
@@ -279,14 +279,14 @@ export class AccountsManager {
 
     return {
       snapshot: this.snapshot(),
-      message: this.auth.message ?? '等待浏览器授权…',
+      message: this.auth.message ?? 'Ожидание авторизации в браузере…',
     }
   }
 
   submitCallback(callbackUrl: string): AccountActionResult {
-    if (!this.login) throw new Error('当前没有等待中的登录流程')
+    if (!this.login) throw new Error('Сейчас нет ожидающего завершения входа')
     this.login.submit(callbackUrl)
-    return { snapshot: this.snapshot(), message: '已收到回调地址，正在完成登录…' }
+    return { snapshot: this.snapshot(), message: 'URL обратного вызова получен, завершается вход…' }
   }
 
   /**
@@ -301,7 +301,7 @@ export class AccountsManager {
   }): Promise<AccountActionResult> {
     const refreshToken = extractRefreshTokenInput(input.refreshToken)
     const target = this.beginAttempt(input)
-    this.setAuth({ phase: 'exchanging', mode: target.kind, message: '正在验证 refresh_token 并换取登录态…', accountId: target.id, startedAt: this.now() })
+    this.setAuth({ phase: 'exchanging', mode: target.kind, message: 'Проверка refresh_token и получение сессии…', accountId: target.id, startedAt: this.now() })
     const client = this.resolveClient()
 
     try {
@@ -311,7 +311,7 @@ export class AccountsManager {
         fetchImpl: this.fetchImpl,
         now: this.now,
       })
-      if (this.disposed) throw new Error('插件已停止，导入已取消')
+      if (this.disposed) throw new Error('Плагин остановлен, импорт отменён')
 
       const finalTokens: TokenSet = {
         ...tokens,
@@ -326,7 +326,7 @@ export class AccountsManager {
       const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
       if (!this.disposed && this.attempt === target) {
         this.setAuth({ phase: 'failed', mode: target.kind, message, accountId: target.id })
-        this.log?.warn?.('antigravity-acp: RT 导入失败', message)
+        this.log?.warn?.('antigravity-acp: ошибка импорта refresh_token', message)
       }
       throw new Error(message)
     } finally {
@@ -336,32 +336,32 @@ export class AccountsManager {
 
   async cancelLogin(): Promise<AccountActionResult> {
     const target = this.attempt
-    if (!target) return { snapshot: this.snapshot(), message: '当前没有进行中的登录' }
+    if (!target) return { snapshot: this.snapshot(), message: 'Сейчас нет активного процесса входа' }
     const active = this.login
     this.attempt = undefined
     this.login = undefined
-    this.setAuth({ phase: 'cancelled', mode: target.kind, message: '已取消登录', accountId: target.id })
+    this.setAuth({ phase: 'cancelled', mode: target.kind, message: 'Вход отменён', accountId: target.id })
     active?.cancel()
     await active?.listener.close().catch(() => undefined)
-    return { snapshot: this.snapshot(), message: '已取消登录' }
+    return { snapshot: this.snapshot(), message: 'Вход отменён' }
   }
 
   activate(id: string): AccountActionResult {
     this.syncFromDisk()
     const record = this.file.accounts.find(row => row.id === id)
-    if (!record) throw new Error('账号不存在或已删除')
+    if (!record) throw new Error('Аккаунт не найден или был удалён')
     record.lastUsedAt = this.now()
     this.file.activeAccountId = id
     this.persist()
     this.emitChange({ kind: 'activate', accountId: id })
-    return { snapshot: this.snapshot(), message: '已切换当前账号（将在下次连接时生效）' }
+    return { snapshot: this.snapshot(), message: 'Текущий аккаунт переключён (применится при следующем подключении)' }
   }
 
   async remove(id: string): Promise<AccountActionResult> {
     if (this.attempt?.id === id) await this.cancelLogin()
     this.syncFromDisk()
     const index = this.file.accounts.findIndex(row => row.id === id)
-    if (index < 0) throw new Error('账号不存在或已删除')
+    if (index < 0) throw new Error('Аккаунт не найден или был удалён')
     const [removed] = this.file.accounts.splice(index, 1)
     if (this.file.activeAccountId === id) {
       this.file.activeAccountId = this.file.accounts[0]?.id
@@ -372,7 +372,7 @@ export class AccountsManager {
       await rm(removed.dir, { recursive: true, force: true }).catch(() => undefined)
     }
     this.emitChange({ kind: 'remove', accountId: id })
-    return { snapshot: this.snapshot(), message: `已删除账号「${removed?.alias ?? id}」` }
+    return { snapshot: this.snapshot(), message: `Аккаунт «${removed?.alias ?? id}» удалён` }
   }
 
   async dispose(): Promise<void> {
@@ -400,7 +400,7 @@ export class AccountsManager {
       await active.listener.close().catch(() => undefined)
       if (this.login !== active || this.disposed) return
 
-      this.setAuth({ phase: 'exchanging', mode: target.kind, message: '已收到授权，正在换取登录态…', accountId: target.id, startedAt: this.auth.startedAt })
+      this.setAuth({ phase: 'exchanging', mode: target.kind, message: 'Авторизация получена, выполняется обмен токенов…', accountId: target.id, startedAt: this.auth.startedAt })
       const tokens = await exchangeCode({
         code: callback.code,
         verifier,
@@ -411,7 +411,7 @@ export class AccountsManager {
       })
       if (this.login !== active || this.disposed) return
       if (!tokens.refreshToken) {
-        throw new Error('Google 未返回 refresh_token；请重新授权并确认 consent')
+        throw new Error('Google не вернул refresh_token; повторите авторизацию и подтвердите доступ (consent)')
       }
       const email = await fetchUserEmail(tokens.accessToken, this.fetchImpl)
 
@@ -431,16 +431,16 @@ export class AccountsManager {
 
   // Фиксирует адресата до первого await: вторая попытка не может занять чужой callback.
   private beginAttempt(input: { mode?: 'add' | 'relogin'; id?: string; alias?: string }): LoginTarget {
-    if (this.disposed) throw new Error('账号服务已卸载')
-    if (this.attempt) throw new Error('已有一条登录流程在进行中；请先完成或取消当前登录')
+    if (this.disposed) throw new Error('Сервис аккаунтов выгружен')
+    if (this.attempt) throw new Error('Процесс входа уже выполняется; сначала завершите или отмените текущий вход')
     this.syncFromDisk()
     if (input.mode === 'relogin') {
       const record = this.file.accounts.find(row => row.id === input.id?.trim())
-      if (!record || !this.resolve(record.id)) throw new Error('账号不存在或已删除')
+      if (!record || !this.resolve(record.id)) throw new Error('Аккаунт не найден или был удалён')
       return this.attempt = { kind: 'relogin', id: record.id, alias: record.alias, home: record.dir, email: record.email }
     }
     const id = this.randomId()
-    if (!isValidAccountId(id)) throw new Error('生成的账号标识不合法')
+    if (!isValidAccountId(id)) throw new Error('Сгенерированный идентификатор аккаунта некорректен')
     const home = accountDirFor(this.baseDir, id)
     if (this.resolve(id) || existsSync(home)) throw new Error('Каталог этого аккаунта уже существует.')
     return this.attempt = { kind: 'add', id, alias: input.alias?.trim().slice(0, 80), home }
@@ -479,7 +479,7 @@ export class AccountsManager {
       let number = 1
       while (numbers.has(String(number))) number++
       const accounts = target.kind === 'add' ? [...before.accounts, {
-        id, dir: home, alias: target.alias || `账号 ${number}`, createdAt: this.now(), ...(email ? { email } : {}),
+        id, dir: home, alias: target.alias || `Аккаунт ${number}`, createdAt: this.now(), ...(email ? { email } : {}),
       }] : before.accounts.map(row => row.id === id && email ? { ...row, email } : row)
       const next = { ...before, accounts, activeAccountId: this.activeRecordId() || id }
       const persist = () => saveAccountsFile(this.baseDir, next, this.knownIds)
@@ -522,7 +522,7 @@ export class AccountsManager {
   private emitChange(event: AccountChangeEvent): void {
     this.onChange?.()
     for (const listener of this.changeListeners) {
-      try { listener(event) } catch { /* 订阅方异常不影响账号状态机 */ }
+      try { listener(event) } catch { /* ошибка подписчика не влияет на конечный автомат аккаунтов */ }
     }
   }
 

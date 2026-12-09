@@ -16,7 +16,9 @@ import {
   createToolResultMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, GenerateOptions, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import type { ContentBlock, GenerateOptions, RequestMessage, ToolCallBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import { AntigravityAcpAdapter, classifyTurnOutcome } from '../src/session/adapter.js'
 import { CatalogStore, defaultContextWindowFor } from '../src/session/catalog-store.js'
@@ -319,7 +321,12 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       resumeEnabled: true,
       hasValidBridgeScope: () => true,
     })
-    expect(missingDecision).toMatchObject({ kind: 'unrecoverable' })
+    expect(missingDecision).toMatchObject({ kind: 'reset-fresh' })
+    const afterRestart = new SessionCoordinator('/work', createFileSessionStore(dir))
+    const cold = { key: 'sess-1::chat', options: opts, hasPriorHistory: true, resumeEnabled: true, hasValidBridgeScope: () => true }
+    expect(await afterRestart.decide(cold)).toMatchObject({ kind: 'reset-fresh' })
+    const result = createToolResultMessage({ callId: ToolCallId('t1'), content: [{ type: 'text', text: 'done' }], isError: false })
+    expect(await afterRestart.decide({ ...cold, options: { ...opts, messages: [u1, a1, result] } })).toMatchObject({ kind: 'unrecoverable' })
   })
 
   it('CatalogStore isolates thought_level per model, unions CLI family tiers, ignores non-authoritative currentValue, and omits tierless models', async () => {
@@ -628,7 +635,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     const options: GenerateOptions = { provider: 'antigravity-acp', model: 'gemini-4-neon', messages: [u1, agyA1, u2, foreignA2, u3] }
     const base = { key: 'switch-back::chat', options, hasPriorHistory: true, hasValidBridgeScope: () => true }
     expect(await coord.decide({ ...base, resumeEnabled: true, lastAssistantForeign: true })).toMatchObject({ kind: 'reset-fresh' })
-    expect(await coord.decide({ ...base, resumeEnabled: true, lastAssistantForeign: false })).toMatchObject({ kind: 'unrecoverable' })
+    expect(await coord.decide({ ...base, resumeEnabled: true, lastAssistantForeign: false })).toMatchObject({ kind: 'reset-fresh' })
     expect(await coord.decide({ ...base, resumeEnabled: false, lastAssistantForeign: true })).toMatchObject({ kind: 'unrecoverable' })
 
     // 字节预算：短对话不裁剪
@@ -649,7 +656,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     const texts = blocks.flatMap((b) => (b.type === 'text' ? [b.text] : []))
     const joined = texts.join('')
     expect(Buffer.byteLength(joined, 'utf8')).toBeLessThanOrEqual(20_000)
-    expect(joined).toContain('已省略这条较早的工具结果')
+    expect(joined).toContain('более ранний результат инструмента пропущен')
     expect(joined).toContain('from agy')
     expect(joined).toContain('from deepseek')
     expect(texts.at(-1)).toContain('back to gemini')
@@ -659,7 +666,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     const longA = createAssistantMessage({ content: [{ type: 'text', text: 'y'.repeat(30_000) }], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
     const trimmed = await buildFullPrompt('sys', [u1, longA, u2, foreignA2, u3], [], { ...imageOpts, byteBudget: 5_000 })
     const trimmedText = trimmed.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('')
-    expect(trimmedText).toContain('条更早的对话消息')
+    expect(trimmedText).toContain('более ранних сообщений диалога')
     expect(trimmedText).not.toContain('y'.repeat(100))
     expect(trimmedText).toContain('from deepseek')
     expect(trimmedText).toContain('back to gemini')
@@ -1006,5 +1013,269 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
 
     await adapter.dispose()
     await store.close()
+  })
+
+  it('ContinuationState допускает смену reasoningEffort и model во время цикла инструментов, но отклоняет смену provider/system', () => {
+    const u1 = createUserMessage({ content: [{ type: 'text', text: 'run ping' }], source: { kind: 'user' } })
+    const baseOpts: GenerateOptions = {
+      provider: 'antigravity-acp',
+      model: 'gemini-4-neon',
+      reasoningEffort: ReasoningEffortId('high'),
+      system: 'sys-a',
+      messages: [u1],
+    }
+    const state = new ContinuationState(baseOpts)
+    const callBlock: ToolCallBlock = {
+      type: 'tool-call',
+      id: ToolCallId('dsh-1'),
+      name: 'ping',
+      arguments: '{}',
+    }
+    state.emitted(callBlock)
+    const a1 = createAssistantMessage({ content: [callBlock], source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+    const tr = createToolResultMessage({ callId: ToolCallId('dsh-1'), content: [{ type: 'text', text: 'pong' }], isError: false })
+
+    // Смена reasoningEffort во время цикла инструментов допустима
+    expect(state.accepts({
+      ...baseOpts,
+      reasoningEffort: ReasoningEffortId('low'),
+      messages: [u1, a1, tr],
+    }, 1)).toBe(true)
+
+    // Смена model того же провайдера во время цикла инструментов допустима
+    expect(state.accepts({
+      ...baseOpts,
+      model: 'claude-opus-5-5',
+      reasoningEffort: ReasoningEffortId('low'),
+      messages: [u1, a1, tr],
+    }, 1)).toBe(true)
+
+    // Смена system или provider должна отклоняться
+    expect(state.accepts({
+      ...baseOpts,
+      system: 'sys-b',
+      messages: [u1, a1, tr],
+    }, 1)).toBe(false)
+    expect(state.accepts({
+      ...baseOpts,
+      provider: 'other-provider',
+      messages: [u1, a1, tr],
+    }, 1)).toBe(false)
+  })
+
+  it('смена reasoningEffort во время цикла инструментов не срывает текущий ход и применяется на месте со следующего хода', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-tool-effort-switch-'))
+    dirs.push(dir)
+    const store = createFileSessionStore(dir)
+    const catalog = new CatalogStore({ cacheDir: dir, acpVersion: '1.4.0' })
+
+    const makeOpts = (model: string, effort: string) => [
+      {
+        id: 'model',
+        name: 'Model',
+        type: 'select' as const,
+        category: 'model' as const,
+        currentValue: model,
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thinking Level',
+        type: 'select' as const,
+        category: 'thought_level' as const,
+        currentValue: effort,
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    ]
+
+    let currentModel = 'gemini-4-neon'
+    let currentEffort = 'high'
+    let newSessionCalls = 0
+    let promptCalls = 0
+    const setConfigCalls: Array<{ sessionId: string; configId: string; value: string }> = []
+    const promptPayloads: Array<{ sessionId: string; text: string }> = []
+    const logs: string[] = []
+    let handlersRef: { onSessionUpdate: (n: unknown) => void } | undefined
+    let mcpEndpoint: { url: string; authHeader: string } | undefined
+    let mcpClient: Client | undefined
+
+    const pingTool: ToolSchema = {
+      name: 'ping',
+      description: 'Return pong',
+      parameters: {
+        type: 'object',
+        properties: { value: { type: 'string' } },
+        required: ['value'],
+      },
+    }
+
+    const mockLink = {
+      closed: false,
+      initializeResponse: {
+        agentCapabilities: {
+          promptCapabilities: { image: false },
+          sessionCapabilities: { resume: {} },
+        },
+      },
+      supportsSystemPromptAppend: () => true,
+      supportsResumeSession: () => true,
+      newSession: async (req: { mcpServers?: Array<{ url?: string; headers?: Array<{ name: string; value: string }> }> }) => {
+        newSessionCalls += 1
+        const server = req.mcpServers?.[0]
+        const authHeader = server?.headers?.find((h) => h.name.toLowerCase() === 'authorization')?.value ?? ''
+        if (server?.url) mcpEndpoint = { url: server.url, authHeader }
+        currentModel = 'gemini-4-neon'
+        currentEffort = 'high'
+        return { sessionId: `acp-tool-sess-${newSessionCalls}`, configOptions: makeOpts(currentModel, currentEffort) }
+      },
+      resumeSession: async (params: { sessionId: string }) => ({
+        sessionId: params.sessionId,
+        configOptions: makeOpts(currentModel, currentEffort),
+      }),
+      setConfigOption: async (params: { sessionId: string; configId: string; value: string }) => {
+        setConfigCalls.push(params)
+        if (params.configId === 'model') currentModel = params.value
+        if (params.configId === 'thought_level') currentEffort = params.value
+        return { configOptions: makeOpts(currentModel, currentEffort) }
+      },
+      setMode: async () => ({}),
+      closeSession: async () => ({}),
+      cancel: async () => undefined,
+      prompt: async (params: { sessionId: string; prompt: Array<{ type: string; text?: string }> }) => {
+        promptCalls += 1
+        const text = params.prompt.map((b) => b.text ?? '').join('\n')
+        promptPayloads.push({ sessionId: params.sessionId, text })
+        if (promptCalls === 1) {
+          if (!mcpEndpoint) throw new Error('MCP endpoint not registered')
+          const transport = new StreamableHTTPClientTransport(new URL(mcpEndpoint.url), {
+            requestInit: { headers: { authorization: mcpEndpoint.authHeader } },
+          })
+          mcpClient = new Client({ name: 'mock-acp-agent', version: '1.0.0' })
+          await mcpClient.connect(transport)
+          const toolResult = await mcpClient.callTool({ name: 'ping', arguments: { value: 'hello' } })
+          const firstText = Array.isArray(toolResult.content)
+            ? (toolResult.content[0] as { text?: string } | undefined)?.text ?? ''
+            : ''
+          handlersRef?.onSessionUpdate({
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: `final:${firstText}:${currentEffort}` },
+            },
+          })
+          return { stopReason: 'end_turn' as const }
+        }
+        handlersRef?.onSessionUpdate({
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `turn2:${currentModel}:${currentEffort}` },
+          },
+        })
+        return { stopReason: 'end_turn' as const }
+      },
+    }
+
+    const adapter = new AntigravityAcpAdapter({
+      cwd: '/work',
+      catalog,
+      sessionStore: store,
+      getLink: async (handlers) => {
+        handlersRef = handlers as { onSessionUpdate: (n: unknown) => void }
+        return mockLink as never
+      },
+      recycleLink: async () => undefined,
+      resolveAccount: () => ({ id: 'primary', revision: 1 }),
+      readSettings: () => ({ resumeSessions: true, idleRecycleMs: 0 }),
+      log: {
+        info: (msg) => { logs.push(String(msg)) },
+        warn: (msg) => { logs.push(String(msg)) },
+      },
+    })
+
+    const run = async (opts: GenerateOptions) => {
+      const blocks: ContentBlock[] = []
+      let finishKind = ''
+      let failureMessage = ''
+      for await (const chunk of adapter.stream(opts)) {
+        if (chunk.type === 'block-end') blocks.push(chunk.block)
+        if (chunk.type === 'finish') {
+          finishKind = chunk.reason.kind
+          if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
+            failureMessage = chunk.reason.failure.message
+          }
+        }
+      }
+      return { blocks, finishKind, failureMessage }
+    }
+
+    try {
+      const sid = 'dsh-tool-effort-1' as GenerateOptions['sessionId']
+      const u1 = createUserMessage({ content: [{ type: 'text', text: 'call ping' }], source: { kind: 'user' } })
+
+      // Шаг 1: старт с high → агент вызывает MCP-инструмент ping
+      const step1 = await run({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        reasoningEffort: ReasoningEffortId('high'),
+        sessionId: sid,
+        tools: [pingTool],
+        messages: [u1],
+      })
+      expect(step1.finishKind).toBe('tool-calls')
+      const call = step1.blocks.find((b): b is ToolCallBlock => b.type === 'tool-call')
+      expect(call?.name).toBe('ping')
+
+      // Шаг 2: пока шёл инструмент, пользователь переключил reasoningEffort на low.
+      // Продолжение хода должно завершиться без срыва и без пересоздания сессии!
+      const a1 = createAssistantMessage({ content: step1.blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+      const tr1 = createToolResultMessage({
+        callId: ToolCallId(call!.id),
+        content: [{ type: 'text', text: 'pong:hello' }],
+        isError: false,
+      })
+      const step2 = await run({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        reasoningEffort: ReasoningEffortId('low'),
+        sessionId: sid,
+        tools: [pingTool],
+        messages: [u1, a1, tr1],
+      })
+      expect(step2.failureMessage).toBe('')
+      expect(step2.finishKind).toBe('stop')
+      expect((step2.blocks[0] as { text?: string })?.text).toBe('final:pong:hello:high')
+      expect(newSessionCalls).toBe(1)
+      expect(logs.some((line) => line.includes('применятся со следующего хода'))).toBe(true)
+
+      // Шаг 3: следующий пользовательский ход с low → та же сессия переиспользуется,
+      // а thought_level = low применяется на месте через setConfigOption без холодного реплея.
+      const a2 = createAssistantMessage({ content: step2.blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-neon' } })
+      const u2 = createUserMessage({ content: [{ type: 'text', text: 'next turn' }], source: { kind: 'user' } })
+      const step3 = await run({
+        provider: 'antigravity-acp',
+        model: 'gemini-4-neon',
+        reasoningEffort: ReasoningEffortId('low'),
+        sessionId: sid,
+        tools: [pingTool],
+        messages: [u1, a1, tr1, a2, u2],
+      })
+      expect(step3.finishKind).toBe('stop')
+      expect(newSessionCalls).toBe(1)
+      expect(setConfigCalls).toContainEqual({ sessionId: 'acp-tool-sess-1', configId: 'thought_level', value: 'low' })
+      expect(promptPayloads[1]?.text).not.toContain('<dsh-conversation-history>')
+      expect((step3.blocks[0] as { text?: string })?.text).toBe('turn2:gemini-4-neon:low')
+    } finally {
+      await mcpClient?.close().catch(() => undefined)
+      await adapter.dispose()
+      await store.close()
+    }
   })
 })

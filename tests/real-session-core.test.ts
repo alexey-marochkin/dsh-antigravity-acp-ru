@@ -236,8 +236,8 @@ describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)('v1.0 r
     })
     expect(r3.finishKind).toBe('stop')
     expect(r3.text).toContain('ALPHA-99')
-    expect(stack.logs.some((l) => l.includes('原位切换会话配置'))).toBe(true)
-    expect(stack.logs.some((l) => l.includes('将新建会话并重放当前历史'))).toBe(false)
+    expect(stack.logs.some((l) => l.includes('параметры сессии переключены на месте'))).toBe(true)
+    expect(stack.logs.some((l) => l.includes('будет создана новая сессия с повтором текущей истории'))).toBe(false)
     // 切换单会话到 low 后，全局 defaultEffort 仍稳定为 high（不被该会话污染）
     expect((await stack.catalog.resolveModel('antigravity-acp', MODEL)).reasoning?.defaultEffort?.toString()).toBe('high')
 
@@ -256,8 +256,8 @@ describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)('v1.0 r
     })
     expect(r4.finishKind).toBe('stop')
     expect(r4.text).toContain('ALPHA-99')
-    expect(stack.logs.some((l) => l.includes('已恢复 ACP 会话') && l.includes('原位切换配置'))).toBe(true)
-    expect(stack.logs.some((l) => l.includes('将新建会话并重放当前历史'))).toBe(false)
+    expect(stack.logs.some((l) => l.includes('восстановлена сессия ACP') && l.includes('переключение параметров на месте'))).toBe(true)
+    expect(stack.logs.some((l) => l.includes('будет создана новая сессия с повтором текущей истории'))).toBe(false)
     expect((await stack.catalog.resolveModel('antigravity-acp', MODEL)).reasoning?.defaultEffort?.toString()).toBe('high')
   }, 240_000)
 
@@ -330,7 +330,7 @@ describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)('v1.0 r
       break
     }
 
-    expect(stack.logs.some((l) => l.includes('首次启用工具'))).toBe(true)
+    expect(stack.logs.some((l) => l.includes('впервые включены инструменты'))).toBe(true)
     expect(toolBatches).toBeGreaterThanOrEqual(2)
     expect(finalText).toContain('K101')
     expect(finalText).toContain('K202')

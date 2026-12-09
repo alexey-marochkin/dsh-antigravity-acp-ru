@@ -1,6 +1,6 @@
 {
-  "name": "dsh-bundle-antigravity-acp",
-  "version": "1.2.4-ru.8",
+  "name": "@devos-dsh/dsh-antigravity-acp-ru",
+  "version": "1.2.5",
   "description": "Официальный агент Google Antigravity через ACP для DeepSeek Harness: сессии, модели и инструменты DSH. Русский интерфейс.",
   "displayName": "Antigravity ACP",
   "keywords": [
@@ -17,7 +17,7 @@
     "type": "git",
     "url": "git+https://github.com/alexey-marochkin/dsh-antigravity-acp-ru.git"
   },
-  "homepage": "https://github.com/alexey-marochkin/dsh-antigravity-acp-ru#readme",
+  "homepage": "https://devos.aicent.ru/dsh-plugins/dsh-antigravity-acp-ru/",
   "bugs": {
     "url": "https://github.com/alexey-marochkin/dsh-antigravity-acp-ru/issues"
   },
@@ -29,7 +29,9 @@
     ".": "./dist/index.js",
     "./client": "./dist/client.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg"
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
   },
   "engines": {
     "node": ">=22.19",
@@ -91,5 +93,8 @@
     "typescript": "^5.9.3",
     "vitest": "^5.0.4"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  }
 }

@@ -8,9 +8,8 @@
  *   所有权/claim/unclaim 复杂度；
  * - 复用 `atomic-json.ts` 统一原子写。
  */
-import { mkdir, readFile, stat } from 'node:fs/promises'
-import { join } from 'node:path'
-import { writeAtomicJson } from '../storage/atomic-json.js'
+import { PerChatFiles } from './per-chat-files.js'
+import { deleteReason, journal } from './session-map-journal.js'
 
 export interface SessionMapEntry {
   sessionId: string
@@ -33,15 +32,9 @@ export interface SessionMapEntry {
   inFlight?: boolean
 }
 
-interface SessionMapFile {
-  format: number
-  entries: Record<string, SessionMapEntry>
-}
-
 export const SESSION_MAP_FORMAT = 3
 export const SESSION_MAP_MAX_ENTRIES = 500
 export const SESSION_MAP_TTL_MS = 30 * 24 * 60 * 60 * 1000
-const FILE_NAME = 'sessions.json'
 
 export interface SessionMapPruneOptions {
   maxEntries?: number
@@ -64,108 +57,58 @@ export function pruneSessionMap(
   return Object.fromEntries(bounded)
 }
 
-function mergeAndPruneSessionMap(
-  onDisk: Record<string, SessionMapEntry>,
-  entries: Record<string, SessionMapEntry>,
-  deletedKeys?: ReadonlySet<string>,
-  options?: SessionMapPruneOptions,
-): Record<string, SessionMapEntry> {
-  const merged: Record<string, SessionMapEntry> = { ...onDisk }
-  if (deletedKeys) {
-    for (const key of deletedKeys) delete merged[key]
-  }
-  for (const [key, entry] of Object.entries(entries)) {
-    const existing = merged[key]
-    if (existing === undefined || entry.updatedAt >= existing.updatedAt) merged[key] = entry
-  }
-  return pruneSessionMap(merged, options)
-}
-
-async function readSessionFileSig(cacheDir: string): Promise<string> {
-  try {
-    const st = await stat(join(cacheDir, FILE_NAME))
-    return `${st.ino}:${st.mtimeMs}:${st.size}`
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'ENOENT'
-    return ''
-  }
-}
-
 function isHash(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 }
 
-export async function readSessionMap(cacheDir: string): Promise<Record<string, SessionMapEntry>> {
-  const file = join(cacheDir, FILE_NAME)
-  let raw: string
-  try {
-    raw = await readFile(file, 'utf8')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
-    throw error
-  }
-  try {
-    const parsed = JSON.parse(raw) as Partial<SessionMapFile>
-    if (parsed.format !== SESSION_MAP_FORMAT || !parsed.entries || typeof parsed.entries !== 'object') {
-      return {}
-    }
-    const entries: Record<string, SessionMapEntry> = {}
-    for (const [key, entry] of Object.entries(parsed.entries)) {
-      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue
-      if (!entry || typeof entry !== 'object') continue
-      const row = entry as Partial<SessionMapEntry>
-      if (typeof row.sessionId !== 'string' || row.sessionId === '') continue
-      if (typeof row.cwd !== 'string' || row.cwd === '') continue
-      if (!Number.isSafeInteger(row.sentCount) || row.sentCount === undefined || row.sentCount < 0) continue
-      if (!isHash(row.sentHash) || !isHash(row.outputHash) || !isHash(row.route)) continue
-      if (row.routeBase !== undefined && !isHash(row.routeBase)) continue
-      if (row.routeSystem !== undefined && !isHash(row.routeSystem)) continue
-      if (row.accountId !== undefined && (typeof row.accountId !== 'string' || row.accountId.trim() === '')) continue
-      const routeVersion = typeof row.routeVersion === 'number' && Number.isSafeInteger(row.routeVersion)
-        ? row.routeVersion
-        : 0
-      entries[key] = {
-        sessionId: row.sessionId,
-        cwd: row.cwd,
-        sentCount: row.sentCount,
-        sentHash: row.sentHash,
-        outputHash: row.outputHash,
-        route: row.route,
-        ...(isHash(row.routeBase) ? { routeBase: row.routeBase } : {}),
-        ...(isHash(row.routeSystem) ? { routeSystem: row.routeSystem } : {}),
-        routeVersion,
-        ...(typeof row.accountId === 'string' && row.accountId.trim() !== '' ? { accountId: row.accountId.trim() } : {}),
-        updatedAt: typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
-        ...(row.cancelled === true ? { cancelled: true } : {}),
-        ...(row.inFlight === true ? { inFlight: true } : {}),
-      }
-    }
-    return entries
-  } catch {
-    return {}
+export function decodeEntry(entry: unknown): SessionMapEntry | undefined {
+  if (!entry || typeof entry !== 'object') return undefined
+  const row = entry as Partial<SessionMapEntry>
+  if (typeof row.sessionId !== 'string' || row.sessionId === '') return undefined
+  if (typeof row.cwd !== 'string' || row.cwd === '') return undefined
+  if (!Number.isSafeInteger(row.sentCount) || row.sentCount === undefined || row.sentCount < 0) return undefined
+  if (!isHash(row.sentHash) || !isHash(row.outputHash) || !isHash(row.route)) return undefined
+  if (row.routeBase !== undefined && !isHash(row.routeBase)) return undefined
+  if (row.routeSystem !== undefined && !isHash(row.routeSystem)) return undefined
+  if (row.accountId !== undefined && (typeof row.accountId !== 'string' || row.accountId.trim() === '')) return undefined
+  const routeVersion = typeof row.routeVersion === 'number' && Number.isSafeInteger(row.routeVersion)
+    ? row.routeVersion
+    : 0
+  return {
+    sessionId: row.sessionId,
+    cwd: row.cwd,
+    sentCount: row.sentCount,
+    sentHash: row.sentHash,
+    outputHash: row.outputHash,
+    route: row.route,
+    ...(isHash(row.routeBase) ? { routeBase: row.routeBase } : {}),
+    ...(isHash(row.routeSystem) ? { routeSystem: row.routeSystem } : {}),
+    routeVersion,
+    ...(typeof row.accountId === 'string' && row.accountId.trim() !== '' ? { accountId: row.accountId.trim() } : {}),
+    updatedAt: typeof row.updatedAt === 'number' && Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
+    ...(row.cancelled === true ? { cancelled: true } : {}),
+    ...(row.inFlight === true ? { inFlight: true } : {}),
   }
 }
 
-export async function writeSessionMap(
-  cacheDir: string,
-  entries: Record<string, SessionMapEntry>,
-  deletedKeys?: ReadonlySet<string>,
-  options?: SessionMapPruneOptions,
-): Promise<boolean> {
-  const onDisk = await readSessionMap(cacheDir).catch(() => ({} as Record<string, SessionMapEntry>))
-  const ordered = mergeAndPruneSessionMap(onDisk, entries, deletedKeys, options)
+export const perChatFiles = (dir: string, options?: SessionMapPruneOptions) => new PerChatFiles(dir, decodeEntry, options)
+export async function readSessionMap(dir: string) { return perChatFiles(dir, { ttlMs: 0, maxEntries: 0 }).readAll() }
+export async function writeSessionMap(dir: string, entries: Record<string, SessionMapEntry>, deleted?: ReadonlySet<string>, options?: SessionMapPruneOptions) {
+  const files = perChatFiles(dir, options)
   try {
-    await mkdir(cacheDir, { recursive: true })
-    await writeAtomicJson(join(cacheDir, FILE_NAME), { format: SESSION_MAP_FORMAT, entries: ordered }, 0o600)
+    for (const key of deleted ?? []) if (!Object.hasOwn(entries, key)) await files.delete(key)
+    for (const [key, entry] of Object.entries(entries)) if (decodeEntry(entry)) await files.set(key, entry)
     return true
-  } catch {
-    return false
-  }
+  } catch { return false }
 }
+
+type Mutation = { kind: 'set' | 'delete'; key: string; reason?: string }
 
 export interface SessionStoreBackend {
+  read?(key: string): Promise<SessionMapEntry | undefined>
   load(): Promise<Record<string, SessionMapEntry>>
-  save(entries: Record<string, SessionMapEntry>, deletedKeys?: ReadonlySet<string>): Promise<void> | void
+  save(entries: Record<string, SessionMapEntry>, deletedKeys?: ReadonlySet<string>, mutation?: Mutation): Promise<void> | void
+  onMiss?(key: string): Promise<void> | void
   onError?(): void
 }
 
@@ -181,20 +124,22 @@ export class SessionStore {
 
   async get(key: string): Promise<SessionMapEntry | undefined> {
     await this.#ensureLoaded()
-    const entry = this.#entries[key]
+    if (this.backend.read) await this.flush()
+    const entry = this.backend.read ? await this.backend.read(key) : this.#entries[key]
+    if (!entry) await this.backend.onMiss?.(key)
     return entry ? { ...entry } : undefined
   }
 
   set(key: string, entry: SessionMapEntry): void {
     this.#deleted.delete(key)
     this.#entries[key] = { ...entry }
-    this.#enqueue()
+    this.#enqueue({ kind: 'set', key })
   }
 
-  delete(key: string): void {
+  delete(key: string, reason?: string): void {
     delete this.#entries[key]
     this.#deleted.set(key, ++this.#deleteSeq)
-    this.#enqueue()
+    this.#enqueue({ kind: 'delete', key, reason })
   }
 
   async flush(): Promise<void> {
@@ -220,13 +165,13 @@ export class SessionStore {
     await this.#ready
   }
 
-  #enqueue(): void {
-    const snapshot = structuredClone(this.#entries)
+  #enqueue(mutation: Mutation): void {
+    const snapshot = this.backend.read ? (mutation.kind === 'set' ? { [mutation.key]: { ...this.#entries[mutation.key]! } } : {}) : structuredClone(this.#entries)
     const deletedSnapshot = new Map(this.#deleted)
     const deletedKeys = deletedSnapshot.size > 0 ? new Set(deletedSnapshot.keys()) : undefined
     this.#writes = this.#writes.then(async () => {
       await this.#ensureLoaded()
-      await this.backend.save(snapshot, deletedKeys)
+      await this.backend.save(snapshot, deletedKeys, mutation)
       for (const [key, seq] of deletedSnapshot) {
         if (this.#deleted.get(key) === seq) this.#deleted.delete(key)
       }
@@ -247,32 +192,27 @@ export function createFileSessionStore(
   onError?: () => void,
   options?: SessionMapPruneOptions,
 ): SessionStore {
-  let cachedSig: string | undefined
-  let cachedDisk: Record<string, SessionMapEntry> | undefined
-
+  const files = perChatFiles(cacheDir, options)
   return new SessionStore({
-    load: async () => {
-      const entries = await readSessionMap(cacheDir)
-      cachedSig = await readSessionFileSig(cacheDir)
-      cachedDisk = { ...entries }
-      return entries
-    },
-    save: async (entries, deletedKeys) => {
-      const currentSig = await readSessionFileSig(cacheDir)
-      const onDisk = currentSig && currentSig === cachedSig && cachedDisk !== undefined
-        ? cachedDisk
-        : await readSessionMap(cacheDir).catch(() => ({} as Record<string, SessionMapEntry>))
-      const ordered = mergeAndPruneSessionMap(onDisk, entries, deletedKeys, options)
+    load: async () => ({}),
+    read: key => files.read(key),
+    onMiss: key => journal(cacheDir, 'skip', key, 'get-miss'),
+    save: async (entries, _deleted, mutation) => {
+      if (!mutation) throw new Error('Missing session mutation')
+      const { key } = mutation
       try {
-        await mkdir(cacheDir, { recursive: true })
-        await writeAtomicJson(join(cacheDir, FILE_NAME), { format: SESSION_MAP_FORMAT, entries: ordered }, 0o600)
-      } catch {
-        cachedSig = undefined
-        cachedDisk = undefined
-        throw new Error('Session map write failed')
+        if (mutation.kind === 'delete') {
+          await files.delete(key)
+          await journal(cacheDir, 'delete', key, deleteReason(mutation.reason))
+        } else {
+          const result = await files.set(key, entries[key]!)
+          if (result === 'write') await journal(cacheDir, 'write', key)
+          else await journal(cacheDir, 'skip', key, result)
+        }
+      } catch (error) {
+        await journal(cacheDir, 'write-error', key, 'write-io')
+        throw error
       }
-      cachedSig = await readSessionFileSig(cacheDir)
-      cachedDisk = { ...ordered }
     },
     onError,
   })

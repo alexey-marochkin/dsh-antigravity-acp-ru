@@ -1,0 +1,24 @@
+name: Publish @devos-dsh/dsh-antigravity-acp-ru
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      force_catalog_sync:
+        description: "Обновить каталог devos.aicent.ru даже если версия уже в npm"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  release:
+    uses: alexey-marochkin/devos-dsh-catalog/.github/workflows/reusable-publish-plugin.yml@main
+    with:
+      force-catalog-sync: ${{ github.event_name == 'workflow_dispatch' && inputs.force_catalog_sync == true }}
+    secrets: inherit

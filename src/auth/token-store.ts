@@ -243,7 +243,7 @@ export function createSubprocessKeyringReader(
       return { status: 'unavailable', ...(cleanStderr ? { note: cleanStderr } : {}) }
     } catch (error) {
       if (controller.signal.aborted) {
-        return { status: 'denied', note: '读取系统钥匙串超时（可能正在等待解锁或权限确认）' }
+        return { status: 'denied', note: 'Истекло время ожидания чтения системной связки ключей (возможно, ожидается разблокировка или подтверждение доступа)' }
       }
       const message = redactSensitiveText(error instanceof Error ? error.message : String(error)).slice(0, 200)
       return { status: 'unavailable', ...(message ? { note: message } : {}) }
@@ -287,7 +287,7 @@ export async function readCliTokenDetail(
           return {
             ...(fileState ? { state: fileState, source: 'file' as const } : {}),
             keyringStatus: 'unavailable',
-            keyringNote: '系统钥匙串中的登录态格式无法解析',
+            keyringNote: 'Не удалось разобрать формат сессии из системной связки ключей',
           }
         }
       }
@@ -375,7 +375,7 @@ export function buildAcpCredentialDocument(input: {
   tokenUri?: string
 }): AcpCredentialDocument {
   if (!input.state.refreshToken) {
-    throw new Error('登录态里没有 refresh_token，无法生成 acp_token.json')
+    throw new Error('В сессии отсутствует refresh_token; невозможно сформировать acp_token.json')
   }
   return {
     client_id: input.client.clientId,
@@ -477,7 +477,7 @@ export async function ensureAcpCredentials(deps: EnsureAcpCredentialsDeps): Prom
       }
       return { ...base, ready: true, status: 'existing', settingsWritten: !hasAuthType }
     } catch (error) {
-      return degrade(`无法写入 settings.json：${error instanceof Error ? error.message : String(error)}`, false)
+      return degrade(`Не удалось записать settings.json: ${error instanceof Error ? error.message : String(error)}`, false)
     }
   }
 
@@ -487,7 +487,7 @@ export async function ensureAcpCredentials(deps: EnsureAcpCredentialsDeps): Prom
     client = managedRefreshClient(credentials, deps.env)
     refreshed = await refreshAccessToken({ refreshToken: credentials.state.refreshToken, client, fetchImpl: deps.fetchImpl, now })
   } catch (error) {
-    return degrade(`换发 access token 失败：${error instanceof Error ? error.message : String(error)}`, false)
+    return degrade(`Не удалось обновить access token: ${error instanceof Error ? error.message : String(error)}`, false)
   }
 
   let projectId = credentials.projectId
@@ -512,6 +512,6 @@ export async function ensureAcpCredentials(deps: EnsureAcpCredentialsDeps): Prom
     )
     return { ...base, ready: true, status: source === 'acp' ? 'refreshed' : 'imported', settingsWritten: true }
   } catch (error) {
-    return degrade(`无法写 acp_token.json：${error instanceof Error ? error.message : String(error)}`, false)
+    return degrade(`Не удалось записать acp_token.json: ${error instanceof Error ? error.message : String(error)}`, false)
   }
 }

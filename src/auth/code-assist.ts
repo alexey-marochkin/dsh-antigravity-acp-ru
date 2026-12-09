@@ -78,13 +78,13 @@ function effectiveTimeoutMs(deps: CodeAssistDeps): number {
 function describeRequestError(method: string, error: unknown, deps: CodeAssistDeps): string {
   const timeoutMs = effectiveTimeoutMs(deps)
   if (error instanceof Error && error.name === 'TimeoutError') {
-    const label = timeoutMs >= 1_000 ? `${Math.round(timeoutMs / 1_000)} 秒` : `${timeoutMs} 毫秒`
-    return `${method} 请求超过 ${label}未完成；请检查网络或代理设置`
+    const label = timeoutMs >= 1_000 ? `${Math.round(timeoutMs / 1_000)} с` : `${timeoutMs} мс`
+    return `Запрос ${method} не завершился за ${label}; проверьте сеть или настройки прокси`
   }
   if (error instanceof Error && error.name === 'AbortError') {
-    return `${method} 请求在完成前被中止`
+    return `Запрос ${method} был прерван до завершения`
   }
-  return `请求 ${method} 失败：${redactSensitiveText(error instanceof Error ? error.message : String(error))}`
+  return `Ошибка запроса ${method}: ${redactSensitiveText(error instanceof Error ? error.message : String(error))}`
 }
 
 async function postCodeAssist(
@@ -113,13 +113,13 @@ async function postCodeAssist(
     throw new QuotaError('request-failed', describeRequestError(method, error, deps))
   }
   if (!response.ok) {
-    throw new QuotaError('request-failed', `${method} 失败（HTTP ${response.status}）`, response.status)
+    throw new QuotaError('request-failed', `Ошибка ${method} (HTTP ${response.status})`, response.status)
   }
   let body: unknown
   try {
     body = await response.json()
   } catch {
-    throw new QuotaError('bad-response', '响应不是合法 JSON')
+    throw new QuotaError('bad-response', 'Ответ не является корректным JSON')
   }
   return isRecord(body) ? body : {}
 }
@@ -128,7 +128,7 @@ export async function loadCodeAssist(accessToken: string, deps: CodeAssistDeps =
   const payload = await postCodeAssist('loadCodeAssist', { metadata: { ideType: 'ANTIGRAVITY' } }, accessToken, deps)
   const projectId = typeof payload.cloudaicompanionProject === 'string' ? payload.cloudaicompanionProject : ''
   if (!projectId) {
-    throw new QuotaError('bad-response', 'loadCodeAssist 未返回 cloudaicompanionProject')
+    throw new QuotaError('bad-response', 'loadCodeAssist не вернул cloudaicompanionProject')
   }
   const plan = [payload.paidTier, payload.currentTier]
     .map((tier) => (isRecord(tier) && typeof tier.name === 'string' ? tier.name : undefined))
@@ -146,7 +146,7 @@ export function parseQuotaSummary(raw: unknown): QuotaGroup[] {
     const models = stringArray(group.models) ?? stringArray(group.modelIds)
     return {
       ...(id ? { id } : {}),
-      name: firstString(group.displayName) ?? '额度',
+      name: firstString(group.displayName) ?? 'Квота',
       ...(desc ? { description: desc } : {}),
       ...(models ? { models } : {}),
       buckets: rawBuckets.filter(isRecord).map((bucket) => {
@@ -155,7 +155,7 @@ export function parseQuotaSummary(raw: unknown): QuotaGroup[] {
         const win = firstString(bucket.window)
         const reset = firstString(bucket.resetTime)
         return {
-          name: firstString(bucket.displayName) ?? firstString(bucket.bucketId) ?? '额度',
+          name: firstString(bucket.displayName) ?? firstString(bucket.bucketId) ?? 'Квота',
           ...(bDesc ? { description: bDesc } : {}),
           ...(win ? { window: win } : {}),
           ...(fraction === undefined ? {} : { remainingFraction: fraction, remainingPct: Math.round(fraction * 10000) / 100 }),
@@ -175,7 +175,7 @@ function failure(updatedAt: string, code: QuotaErrorCode, message: string): Quot
 async function refreshInMemory(credentials: ManagedCredentials, deps: CodeAssistDeps): Promise<string> {
   const { state } = credentials
   if (!state.refreshToken) {
-    throw new QuotaError('token-expired', 'access token 已过期且登录态缺少 refresh_token，请重新登录')
+    throw new QuotaError('token-expired', 'Срок действия access token истёк, а в сессии отсутствует refresh_token — войдите заново')
   }
   try {
     const refreshed = await refreshAccessToken({
@@ -215,7 +215,7 @@ export function fetchQuotaSnapshot(deps: CodeAssistDeps = {}): Promise<QuotaSnap
     if (!home) return undefined
     const detail = await readCliTokenDetail(home, deps)
     if (detail.keyringStatus === 'denied' && !detail.state) {
-      throw new QuotaError('token-missing', '无法读取系统钥匙串中的官方 CLI 登录态（钥匙串已锁定或未授权），请解锁钥匙串或改用「添加账号」登录')
+      throw new QuotaError('token-missing', 'Не удалось прочитать сессию официального CLI из системной связки ключей (она заблокирована или нет разрешения). Разблокируйте её или используйте «Добавить аккаунт»')
     }
     return detail.state && { source: 'cli', state: detail.state }
   })

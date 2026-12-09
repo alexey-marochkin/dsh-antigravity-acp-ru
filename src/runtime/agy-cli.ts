@@ -131,11 +131,11 @@ export async function fetchAgyModels(run: CliRun, cliPath: string, homeDir: stri
     homeDir,
   })
   if (result.exitCode !== 0) {
-    throw new AgyCliError('cli-failed', `agy models 退出码 ${result.exitCode}：${result.stderr.slice(-300)}`)
+    throw new AgyCliError('cli-failed', `agy models завершился с кодом ${result.exitCode}: ${result.stderr.slice(-300)}`)
   }
   const models = parseAgyModels(result.stdout)
   if (models.length === 0) {
-    throw new AgyCliError('cli-bad-output', 'agy models 输出里没有模型')
+    throw new AgyCliError('cli-bad-output', 'Вывод agy models не содержит моделей')
   }
   return foldCliModelFamilies(models)
 }
@@ -171,7 +171,7 @@ export function parseAgyUsage(value: unknown, updatedAt = new Date().toISOString
   const command = asRecord(root.command)
   const data = asRecord(command.data)
   if (root.status !== 'SUCCESS' || command.name !== 'usage') {
-    throw new AgyCliError('cli-bad-output', 'agy /usage 未返回成功的本地额度报告')
+    throw new AgyCliError('cli-bad-output', 'agy /usage не вернул успешный отчёт о локальных квотах')
   }
   const plan = firstString(data.plan_name) ?? firstString(data.planName) ?? firstString(data.tier)
   const rawGroups = Array.isArray(data.groups) ? data.groups : Array.isArray(data.quota_groups) ? data.quota_groups : []
@@ -196,7 +196,7 @@ export function parseAgyUsage(value: unknown, updatedAt = new Date().toISOString
       const win = firstString(b.window)
       const reset = firstString(b.reset_time) ?? firstString(b.resetTime)
       return {
-        name: firstString(b.display_name) ?? firstString(b.displayName) ?? firstString(b.name) ?? '额度',
+        name: firstString(b.display_name) ?? firstString(b.displayName) ?? firstString(b.name) ?? 'Квота',
         ...(desc ? { description: desc } : {}),
         ...(win ? { window: win } : {}),
         ...(fraction !== undefined && fraction >= 0 && fraction <= 1 ? { remainingFraction: fraction } : {}),
@@ -210,7 +210,7 @@ export function parseAgyUsage(value: unknown, updatedAt = new Date().toISOString
     const models = stringArray(g.models) ?? stringArray(g.model_ids) ?? stringArray(g.modelIds)
     return {
       ...(id ? { id } : {}),
-      name: firstString(g.display_name) ?? firstString(g.displayName) ?? firstString(g.name) ?? '额度',
+      name: firstString(g.display_name) ?? firstString(g.displayName) ?? firstString(g.name) ?? 'Квота',
       ...(desc ? { description: desc } : {}),
       ...(models ? { models } : {}),
       buckets,
@@ -238,12 +238,12 @@ export async function fetchAgyUsage(run: CliRun, cliPath: string, homeDir: strin
         status: 'error',
         updatedAt,
         groups: [],
-        error: { code: 'request-failed', message: `agy /usage 退出码 ${result.exitCode}${message ? `：${message}` : ''}` },
+        error: { code: 'request-failed', message: `agy /usage завершился с кодом ${result.exitCode}${message ? `: ${message}` : ''}` },
       }
     }
     let payload: unknown
     try { payload = JSON.parse(result.stdout) }
-    catch { throw new AgyCliError('cli-bad-output', 'agy /usage 输出不是合法 JSON') }
+    catch { throw new AgyCliError('cli-bad-output', 'Вывод agy /usage не является корректным JSON') }
     return parseAgyUsage(payload, updatedAt)
   } catch (error) {
     return {
@@ -265,11 +265,11 @@ export function parseAgyCredits(value: unknown): Pick<CreditsSnapshot, 'remainin
   const command = asRecord(envelope.command)
   const data = asRecord(command.data)
   if (envelope.status !== 'SUCCESS' || command.name !== 'credits') {
-    throw new AgyCliError('cli-bad-output', 'agy /credits 未返回成功的本地余额报告')
+    throw new AgyCliError('cli-bad-output', 'agy /credits не вернул успешный отчёт о балансе')
   }
   const remaining = data.remaining_credits
   if (typeof remaining !== 'number' || !Number.isSafeInteger(remaining) || remaining < 0) {
-    throw new AgyCliError('cli-bad-output', 'agy /credits 缺少有效的 remaining_credits 非负整数')
+    throw new AgyCliError('cli-bad-output', 'В ответе agy /credits отсутствует корректное неотрицательное целое remaining_credits')
   }
   const planName = firstString(data.plan_name)
   return {
@@ -289,16 +289,16 @@ export async function fetchAgyCredits(run: CliRun, cliPath: string, homeDir: str
     if (result.exitCode !== 0) {
       const message = redactSensitiveText(result.stderr.slice(-500))
       if (/no credits? info(?:rmation)? (?:is available|found)/i.test(message)) {
-        return { status: 'unavailable', updatedAt, error: { code: 'no-credit-info', message: '官方 CLI 未提供此账户的 AI Credits 信息' } }
+        return { status: 'unavailable', updatedAt, error: { code: 'no-credit-info', message: 'Официальный CLI не предоставил сведения об AI Credits для этого аккаунта' } }
       }
       if (/(?:unknown|unsupported|unrecognized|not supported)[^\n]*\/?credits|\/?credits[^\n]*(?:unknown|unsupported|not supported)/i.test(message)) {
-        return { status: 'unavailable', updatedAt, error: { code: 'unsupported', message: '当前官方 CLI 不支持无头 /credits 查询' } }
+        return { status: 'unavailable', updatedAt, error: { code: 'unsupported', message: 'Текущая версия официального CLI не поддерживает headless-запрос /credits' } }
       }
-      return { status: 'error', updatedAt, error: { code: 'request-failed', message: `agy /credits 退出码 ${result.exitCode}${message ? `：${message}` : ''}` } }
+      return { status: 'error', updatedAt, error: { code: 'request-failed', message: `agy /credits завершился с кодом ${result.exitCode}${message ? `: ${message}` : ''}` } }
     }
     let payload: unknown
     try { payload = JSON.parse(result.stdout) }
-    catch { throw new AgyCliError('cli-bad-output', 'agy /credits 输出不是合法 JSON') }
+    catch { throw new AgyCliError('cli-bad-output', 'Вывод agy /credits не является корректным JSON') }
     return { status: 'ok', updatedAt, ...parseAgyCredits(payload) }
   } catch (error) {
     return {
@@ -316,7 +316,7 @@ export async function fetchAgyCredits(run: CliRun, cliPath: string, homeDir: str
 
 function describeCliAuthFailure(stderr: string, exitCode: number | null): string | undefined {
   if (!/Authentication required|Please visit the URL to log in|not logged (?:in|into)/i.test(stderr)) return undefined
-  return `官方 agy CLI 无法完成登录态刷新${exitCode === null ? '（等待登录超时）' : `（退出码 ${exitCode}）`}：登录已失效，或当前网络/代理无法访问 Google；请先检查出网代理，再重新登录 Antigravity 账号`
+  return `Официальный agy CLI не смог обновить сессию входа${exitCode === null ? ' (таймаут ожидания входа)' : ` (код выхода ${exitCode})`}: сессия истекла либо текущая сеть/прокси не имеет доступа к Google. Проверьте исходящий прокси и повторно войдите в аккаунт Antigravity`
 }
 
 export function createSubprocessCliRun(

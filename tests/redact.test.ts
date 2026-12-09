@@ -72,7 +72,7 @@ describe('redactSensitiveText', () => {
 describe('describeAuthWait', () => {
   it('识别官方登录等待提示并给出可行动文案', () => {
     expect(describeAuthWait('Credentials missing or invalid. Launching browser login flow...'))
-      .toContain('请在浏览器里完成授权')
+      .toContain('Завершите авторизацию в браузере')
   })
 
   it('非登录场景返回 undefined', () => {

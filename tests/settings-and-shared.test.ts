@@ -54,7 +54,7 @@ describe('v1.0 settings schema & shared contracts', () => {
     expect(modelDisplayGroup('claude-opus-5-5')).toEqual({ key: 'claude', name: 'Claude' })
     expect(modelDisplayGroup('gpt-5-codex')).toEqual({ key: 'gpt', name: 'GPT' })
     expect(modelDisplayGroup('vela-2-pro')).toEqual({ key: 'vela', name: 'Vela' })
-    expect(modelDisplayGroup('')).toEqual({ key: 'other', name: '其它' })
+    expect(modelDisplayGroup('')).toEqual({ key: 'other', name: 'Прочее' })
 
     const ordered = [
       modelDisplayGroup(''),

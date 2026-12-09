@@ -80,7 +80,7 @@ export function mapNodePlatform(
   if (!mappedPlatform || !mappedArch) {
     throw new AgyBinaryError(
       AGY_BINARY_ERROR.PLATFORM_UNSUPPORTED,
-      `当前平台/架构不受支持（platform=${platform}, arch=${arch}）`,
+      `Текущая платформа/архитектура не поддерживается (platform=${platform}, arch=${arch})`,
     )
   }
   return { platform: mappedPlatform, arch: mappedArch }
@@ -90,7 +90,7 @@ export function mapNodePlatform(
 export function assertValidVersion(version: string): string {
   const trimmed = version.trim()
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(trimmed) || trimmed.includes('..')) {
-    throw new AgyBinaryError(AGY_BINARY_ERROR.INVALID_VERSION, `acpVersion 格式不合法: ${version}`)
+    throw new AgyBinaryError(AGY_BINARY_ERROR.INVALID_VERSION, `Некорректный формат acpVersion: ${version}`)
   }
   return trimmed
 }
@@ -141,7 +141,7 @@ export function pickExecutablePath(entries: readonly string[], flavor: Executabl
   if (candidates.length === 0) {
     throw new AgyBinaryError(
       AGY_BINARY_ERROR.ARCHIVE_LAYOUT,
-      `目录内未找到 ACP server 可执行文件（flavor=${flavor}，条目数=${entries.length}）`,
+      `В каталоге не найден исполняемый файл ACP-сервера (flavor=${flavor}, записей=${entries.length})`,
     )
   }
   const depth = (entry: string): number => entry.split('/').length
@@ -220,7 +220,7 @@ export async function ensureAgentBinary(options: AgentBinaryOptions = {}): Promi
   if (options.binaryPath && options.binaryPath.trim().length > 0) {
     const candidate = options.binaryPath.trim()
     if (!(await fileExists(candidate))) {
-      throw new AgyBinaryError(AGY_BINARY_ERROR.BINARY_MISSING, `config.binaryPath 不存在: ${candidate}`)
+      throw new AgyBinaryError(AGY_BINARY_ERROR.BINARY_MISSING, `Файл config.binaryPath не существует: ${candidate}`)
     }
     return { executablePath: resolve(candidate), source: 'config' }
   }
@@ -228,7 +228,7 @@ export async function ensureAgentBinary(options: AgentBinaryOptions = {}): Promi
   const envPath = env.AGY_ACP_BIN?.trim()
   if (envPath) {
     if (!(await fileExists(envPath))) {
-      throw new AgyBinaryError(AGY_BINARY_ERROR.BINARY_MISSING, `环境变量 AGY_ACP_BIN 指向的文件不存在: ${envPath}`)
+      throw new AgyBinaryError(AGY_BINARY_ERROR.BINARY_MISSING, `Файл, указанный в переменной среды AGY_ACP_BIN, не существует: ${envPath}`)
     }
     return { executablePath: resolve(envPath), source: 'env' }
   }
@@ -250,6 +250,6 @@ export async function ensureAgentBinary(options: AgentBinaryOptions = {}): Promi
 
   throw new AgyBinaryError(
     AGY_BINARY_ERROR.BINARY_MISSING,
-    `未找到 ACP server 二进制（binaryPath 未配置、AGY_ACP_BIN 未设置、缓存无 ${version} 版本，且未在 PATH 或默认目录找到官方 agy CLI）。`,
+    `Исполняемый файл ACP-сервера не найден (binaryPath не задан, AGY_ACP_BIN не установлен, версия ${version} отсутствует в кэше, а официальный agy CLI не найден в PATH или стандартных каталогах).`,
   )
 }
