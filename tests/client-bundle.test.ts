@@ -73,7 +73,7 @@ function bindRealServiceWithGatewayValidation(
   return face
 }
 
-function loadClientBundleWithService(service?: object) {
+function loadClientBundleWithService(service?: object, acpBackend: 'auto' | 'cli' | 'standalone' = 'auto') {
   let loaded: { id: string; factory: (req: (id: string) => unknown) => { name: string; inject: string[]; apply: (ctx: unknown) => void } } | undefined
   runInNewContext(clientBundleSource, {
     window: { __ModuleLoader__: { load: (v: unknown) => { loaded = v as typeof loaded } } },
@@ -112,7 +112,7 @@ function loadClientBundleWithService(service?: object) {
       settings: {
         describe: async () => ({
           ok: true,
-          value: { writable: true, namespaces: [{ ns: 'llm-antigravity-acp', revision: 1, value: { hiddenModels: [] } }] },
+          value: { writable: true, namespaces: [{ ns: 'llm-antigravity-acp', revision: 1, value: { hiddenModels: [], acpBackend } }] },
         }),
         mutate: async () => ({ ok: true, value: {} }),
       },
@@ -139,12 +139,13 @@ function loadClientBundleWithService(service?: object) {
   }
 
   plugin.apply(ctx)
-  return { plugin, mountCalls, injectDecls, slots, getMountedFace: () => mountedFace }
+  return { plugin, ctx, mountCalls, injectDecls, slots, getMountedFace: () => mountedFace }
 }
 
 describe('dist/client.js bundled TSX client', () => {
   it('contains zero Node builtins, mounts remote.antigravity once, and enforces inject rules', () => {
     expect(clientBundleSource).not.toMatch(/require\(["']node:/)
+    expect(clientBundleSource).not.toMatch(/cliQuotaEnabled|agy models|agy -p \/usage|agy \/credits/)
     const { mountCalls, injectDecls, slots } = loadClientBundleWithService()
 
     expect(mountCalls).toHaveLength(1)
@@ -176,7 +177,7 @@ describe('dist/client.js bundled TSX client', () => {
     const accounts = new AccountsManager(opts)
     const service = new AntigravityRemoteService(new Context(), {
       accounts, listModels: async () => ({ status: 'ok', models: [] }),
-      cliQuotaEnabled: () => true,
+      deps: { fetchImpl: async () => Response.json({}, { status: 503 }) },
       installCli: async () => ({ installed: false, message: '' }),
     })
     let tree: TestRenderer.ReactTestRenderer | undefined
@@ -200,12 +201,57 @@ describe('dist/client.js bundled TSX client', () => {
       const props = { ...settings.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }
       await act(async () => { tree = TestRenderer.create(React.createElement(settings.component, props)) })
       const rendered = JSON.stringify(tree!.toJSON())
-      expect(rendered).toContain(success ? 'Loopback-Test' : 'invalid_grant')
-      expect(rendered).toContain(success ? 'Вход выполнен' : 'HTTP 400')
+      expect(rendered).toContain(success ? 'Loopback-Test' : 'Не удалось войти')
+      expect(rendered).toContain(success ? 'Вход выполнен' : 'Сервер отклонил данные входа')
+      expect(rendered).not.toContain('one-time-test-code')
     } finally {
       await act(async () => tree?.unmount())
       await accounts.dispose()
     }
+  })
+
+  it('поздний ответ каталога предыдущего аккаунта не заменяет модели текущего', async () => {
+    let finish!: (value: unknown) => void
+    const listModels = vi.fn()
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValue({ status: 'ok', models: [{ id: 'new-id', name: 'Current model' }] })
+    const { slots } = loadClientBundleWithService({
+      listModels, listAccounts: async () => ({ accounts: [], activeAccountId: '', auth: { phase: 'idle' }, cliInstalled: true }),
+    })
+    const slot = slots.get('antigravity-acp')!
+    const props = { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }
+    let tree!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => { tree = TestRenderer.create(React.createElement(slot.component, props)) })
+      const api = (props as { api?: ReturnType<typeof createAntigravityClientApi> }).api!
+      await act(async () => { api.notifyAccountChanged() })
+      await act(async () => { finish({ status: 'ok', models: [{ id: 'old-id', name: 'Previous model' }] }) })
+      const rendered = JSON.stringify(tree.toJSON())
+      expect(rendered).toContain('Current model')
+      expect(rendered).not.toContain('Previous model')
+    } finally { await act(async () => tree?.unmount()) }
+  })
+
+  it.each([['cli', true], ['cli', false], ['cli', undefined], ['auto', true]] as const)('способ входа зависит от режима %s и доступности терминала %s', async (backend, available) => {
+    const testCard = { id: 'existing', alias: 'Профиль', active: true, ready: true, system: false, createdAt: 1 }
+    const state: AccountsResult = { accounts: [testCard], activeAccountId: testCard.id, cliInstalled: true, auth: { phase: 'idle' },
+      ...(available === undefined ? {} : { terminalLoginAvailable: available }) }
+    const start = vi.fn(async (_: StartLoginRequest) => state)
+    const { slots } = loadClientBundleWithService({ listAccounts: async () => state, startAccountLogin: start,
+      listModels: async () => ({ status: 'ok', models: [] }), readQuota: async () => ({ status: 'ok', updatedAt: 'test', groups: [] }) }, backend)
+    const slot = slots.get('antigravity-acp')!
+    let tree!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => { tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } })) })
+      const button = tree.root.findAllByType('button').find(b => b.children.includes('Войти через терминал'))
+      expect(Boolean(button)).toBe(backend === 'cli' && available === true)
+      expect(tree.root.findAllByType('button').some(b => b.children.includes('Войти заново'))).toBe(false)
+      if (button) {
+        expect(start).not.toHaveBeenCalled()
+        await act(async () => { button.props.onClick() })
+        expect(start.mock.calls).toEqual([[{ mode: 'relogin', id: 'existing', terminal: true }]])
+      }
+    } finally { await act(async () => tree?.unmount()) }
   })
 
   it.each([true, false])('повторный вход обновляет именно выбранную карточку (успех: %s)', async success => {
@@ -222,7 +268,7 @@ describe('dist/client.js bundled TSX client', () => {
     const { slots } = loadClientBundleWithService({
       listAccounts: async () => state, listModels: async () => ({ status: 'ok', models: [] }),
       startAccountLogin: start, readQuota: quota,
-    })
+    }, 'standalone')
     const slot = slots.get('antigravity-acp')!
     const props = { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }
     let tree!: TestRenderer.ReactTestRenderer
@@ -284,5 +330,41 @@ describe('dist/client.js bundled TSX client', () => {
       expect(readQuota).not.toHaveBeenCalled()
       expect(removeAccount).not.toHaveBeenCalled()
     } finally { await act(async () => tree?.unmount()) }
+  })
+
+  it('вкладка «Подключение и доп. настройки» позволяет переключить вариант запуска ACP и сохраняет acpBackend через settings.mutate', async () => {
+    const loaded = loadClientBundleWithService({
+      listAccounts: async () => ({ accounts: [], activeAccountId: '', auth: { phase: 'idle' }, cliInstalled: true }),
+      listModels: async () => ({ status: 'ok', models: [] }),
+    })
+    const mutate = vi.fn(async () => ({ ok: true, value: {} }))
+    loaded.ctx.remote.settings.mutate = mutate
+    const slot = loaded.slots.get('antigravity-acp')!
+    const locale = { getSnapshot: () => ({ active: 'ru' }) }
+    let tree!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale }))
+      })
+      const hasText = (node: TestRenderer.ReactTestInstance, text: string): boolean =>
+        node.children.some(c => typeof c === 'string' ? c.includes(text) : hasText(c, text))
+
+      const advTabBtn = tree.root.findAllByType('button').find(b => hasText(b, 'Подключение и доп. настройки'))!
+      await act(async () => { advTabBtn.props.onClick() })
+
+      const cliSegBtn = tree.root.findAllByType('button').find(b => hasText(b, 'Официальный CLI (agy acp)'))!
+      await act(async () => { cliSegBtn.props.onClick() })
+
+      const saveBtn = tree.root.findAllByType('button').find(b => hasText(b, 'Сохранить доп. настройки'))!
+      await act(async () => { saveBtn.props.onClick() })
+
+      expect(mutate).toHaveBeenCalledWith(
+        'llm-antigravity-acp',
+        [{ op: 'set', path: ['acpBackend'], value: 'cli' }],
+        1,
+      )
+    } finally {
+      await act(async () => tree?.unmount())
+    }
   })
 })

@@ -24,13 +24,13 @@ import type {
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import type { AnyRequest, McpServer as AcpMcpServer, RequestPermissionRequest, SessionConfigOption, SessionNotification } from '@agentclientprotocol/sdk'
-import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
+import { AgentLinkError, AGY_LINK_ERROR, type AgentLink, type AgentLinkHandlers } from '../protocol/agent-link.js'
 import { BRIDGE_MCP_SERVER_NAME, McpToolBridge } from '../bridge/mcp-bridge.js'
 import type { BridgeToolResult } from '../bridge/mcp-bridge.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import { throwIfAborted, withAbort } from '../runtime/abort.js'
 import type { CatalogStore } from './catalog-store.js'
-import { AGY_ROUTING_ERROR, applyAgentMode, applySessionSelection, selectionNeedsUpdate } from './model-router.js'
+import { AGY_ROUTING_ERROR, applyAgentMode, applySessionSelection, findModelSelector, selectionNeedsUpdate } from './model-router.js'
 import { SessionCoordinator } from './session-coordinator.js'
 import type { LiveSession, TurnDeliveryOutcome } from './session-coordinator.js'
 import {
@@ -129,6 +129,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   readonly #pendingCancels = new Map<string, PendingCancel>()
   /** 按链路统计正在运行的流数量，精确告知 AcpRuntimeManager 某条链路是否繁忙。 */
   readonly #streamsByLink = new Map<AgentLink, number>()
+  readonly #catalogGenerations = new WeakMap<AgentLink, number>()
+  #discovery = 0
   #currentLink: AgentLink | undefined
   #idleTimer: ReturnType<typeof setTimeout> | undefined
   #activeStreams = 0
@@ -177,8 +179,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   override async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
     if ((this.#options.canReadImages?.() ?? false) && this.#catalog.imageSupported === undefined) {
-      const link = await this.#options.getLink(this.#handlers, signal)
-      this.#observeLink(link)
+      await this.#getScopedLink(signal)
       this.#scheduleIdleTimer()
     }
     const resolved = await this.resolveModel(provider, model)
@@ -197,11 +198,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   async discoverModels(signal?: AbortSignal): Promise<readonly LlmModelInfo[]> {
     if (this.#disposed) throw new LlmError('Адаптер Antigravity ACP выгружен', 'AGY_LINK_CLOSED')
     this.#clearIdleTimer()
-    const link = await this.#options.getLink(this.#handlers, signal)
-    this.#observeLink(link)
+    const discovery = ++this.#discovery
+    const link = await this.#getScopedLink(signal)
     this.#retainLinkStream(link)
-    throwIfAborted(signal)
     try {
+      throwIfAborted(signal)
       const session = await link.newSession({
         cwd: this.#cwd,
         mcpServers: [],
@@ -210,6 +211,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       try {
         // 探针会话只为读模型清单：它的 currentValue 是 agent 自己的默认档位，
         // 不是用户的思考强度选择，绝不能写进 defaultEffort。
+        if (discovery !== this.#discovery || !this.#isCurrentCatalog(link)) return []
+        if (!findModelSelector(session.configOptions)) throw new LlmError('ACP не сообщил список моделей. Последний каталог оставлен без изменений.', 'AGY_NO_MODEL_SELECTOR')
         this.#catalog.observeConfigOptions(session.configOptions, { authoritative: false })
         return await this.#catalog.listVisibleModels(AGY_PROVIDER_ID)
       } finally {
@@ -335,6 +338,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       this.#cleanupActive(lockKey, existing)
     }
 
+    // Результат инструмента принимается только живым ходом с тем же набором ожидающих ID.
+    const last = options.messages.findLast(message => message.role !== 'system' && (message.role !== 'user' || message.source?.kind === 'user'))
+    if (!options.purpose && last?.role === 'tool') {
+      throw new LlmError('Не найден ожидающий вызов для результата инструмента. Отправьте новое сообщение в этот чат.', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+    }
+
     // Повтор остаётся под той же блокировкой чата и получает исходную историю DSH.
     if (yield* this.#runNewRound(lockKey, options, true)) {
       if (options.signal?.aborted) {
@@ -392,7 +401,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       })
       if (decision.kind === 'unrecoverable') {
         throw new LlmError(
-          `Не удалось продолжить прежнюю сессию ACP (${decision.reason}). Откройте новый чат и повторите попытку.`,
+          `Не удалось продолжить прежнюю сессию ACP: ${decision.reason}. История чата сохранена.`,
           AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
         )
       }
@@ -416,7 +425,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           if (updated) {
             liveRef.configOptions = updated
             // Переключение модели/уровня в одной сессии обновляет только таблицу опций модели, не глобальный дефолт.
-            this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
+            if (this.#isCurrentCatalog(liveRef.link)) this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
           }
           this.#coordinator.updateLiveRoute(liveRef, options, updated ?? liveRef.configOptions)
           this.#options.log?.info(
@@ -474,18 +483,19 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       // 仅用于同步该会话内存快照与模型选项表，绝不覆盖其它对话共享的全局默认思考档位。
       onConfigOptions: (opts) => {
         if (live) live.configOptions = opts
-        this.#catalog.observeConfigOptions(opts, { authoritative: false, modelId: options.model })
+        if (this.#isCurrentCatalog(link)) this.#catalog.observeConfigOptions(opts, { authoritative: false, modelId: options.model })
       },
       onUsageUpdate: (size) => {
-        if (typeof size === 'number' && size > 0) this.#catalog.noteContextWindow(options.model, size)
+        if (this.#isCurrentCatalog(link) && typeof size === 'number' && size > 0) this.#catalog.noteContextWindow(options.model, size)
       },
       onPromptSettled: (settledTurn, response) => {
         this.#resolvePendingCancel(settledTurn)
         if (response) {
           const own = this.#coordinator.findBySessionId(settledTurn.sessionId)
           if (own?.cancelled) this.#coordinator.persist(own)
-        } else if (settledTurn.terminated && (link.closed || !this.isLinkBusy(link))) {
-          void this.#options.recycleLink(link).catch(() => undefined)
+        } else if (settledTurn.terminated) {
+          if (chatKey && this.#coordinator.getLive(chatKey)?.sessionId === sessionId) this.#coordinator.drop(chatKey, false)
+          if (link.closed || !this.isLinkBusy(link)) void this.#options.recycleLink(link).catch(() => undefined)
         }
         this.#notifyIdleIfUnused(link)
       },
@@ -507,7 +517,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           return
         }
         this.#bridge.invalidateScope(bridgeOwner, reason)
-        if (chatKey !== undefined) this.#coordinator.drop(chatKey, false, { allowFreshRetry: true })
+        if (chatKey !== undefined) this.#coordinator.drop(chatKey, false)
         if (active) this.#cleanupActive(lockKey, active)
         // 方案 A 故障隔离：若共享链路仍存活且有其它并发对话运行中，只关闭故障会话，不误杀其它会话。
         if (!link.closed && this.#hasOtherActiveTurnsOnLink(link, sessionId)) {
@@ -559,12 +569,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       this.#cleanupActive(lockKey, active)
       this.#releaseLinkStream(link)
       if (!link.closed) void link.closeSession(sessionId).catch(() => undefined)
-      if (chatKey !== undefined && live) this.#coordinator.drop(chatKey, reused ? false : DROP.promptBuildFailed)
+      if (chatKey !== undefined && live) this.#coordinator.drop(chatKey, false)
       throw error
     }
 
     try {
-      if (live) await withAbort(this.#coordinator.markInFlightBeforePrompt(live), options.signal)
+      if (live) await withAbort(this.#coordinator.markInFlightBeforePrompt(live, options.messages), options.signal)
       if (this.#disposed) {
         turn.abort('Адаптер выгружен')
         throw new LlmError('Адаптер Antigravity ACP выгружен', 'AGY_LINK_CLOSED')
@@ -633,7 +643,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           this.#bridge.releaseScope(bridgeOwner)
           if (!link.closed) void link.closeSession(sessionId).catch(() => undefined)
         } else if (!turn.promptStarted && !reused && live) {
-          this.#coordinator.drop(chatKey, DROP.promptBuildFailed)
+          this.#bridge.releaseScope(bridgeOwner)
+          this.#coordinator.drop(chatKey, false)
           if (!link.closed) void link.closeSession(sessionId).catch(() => undefined)
         }
       }
@@ -787,8 +798,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     options: GenerateOptions,
     settings: ReturnType<AntigravityAdapterOptions['readSettings']>,
   ): Promise<{ link: AgentLink; sessionId: string; systemViaMeta: boolean; configOptions?: readonly SessionConfigOption[] }> {
-    const link = await this.#options.getLink(this.#handlers, options.signal)
-    this.#observeLink(link)
+    const link = await this.#getScopedLink(options.signal)
     throwIfAborted(options.signal)
 
     const tools = options.tools ?? []
@@ -822,7 +832,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       // 仅从刚建立、尚未施加单会话档位覆写的 `session/new` 返回中学习 agent 自身的默认档位；
       // 后续 `applySessionSelection` 的返回带的是本会话的用户覆写值，只能更新选项表（authoritative: false），
       // 防止任意一个会话手动选 low/high/xhigh 后污染全局 defaultEffort、牵连其它对话。
-      this.#catalog.observeConfigOptions(session.configOptions, { authoritative: options.purpose === undefined })
+      if (this.#isCurrentCatalog(link)) this.#catalog.observeConfigOptions(session.configOptions, { authoritative: options.purpose === undefined })
       const updated = await applySessionSelection({
         link,
         sessionId: session.sessionId,
@@ -832,7 +842,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         signal: options.signal,
         log: this.#options.log,
       })
-      if (updated) this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
+      if (updated && this.#isCurrentCatalog(link)) this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
       await applyAgentMode({
         link,
         sessionId: session.sessionId,
@@ -864,8 +874,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     account: AdapterAccountRef | undefined,
     needsConfigUpdate = false,
   ): Promise<LiveSession | undefined> {
-    const link = await this.#options.getLink(this.#handlers, options.signal)
-    this.#observeLink(link)
+    const link = await this.#getScopedLink(options.signal)
     if (!link.supportsResumeSession()) {
       this.#options.log?.info('antigravity-acp: агент не объявил session/resume, продолжаем в новой сессии')
       return undefined
@@ -874,6 +883,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const tools = options.tools ?? []
     let mcpServers: AcpMcpServer[] = []
     let bridgeBegun = false
+    let awaitingResume = false
     try {
       if (tools.length > 0) {
         this.#bridge.beginRound(tools, bridgeOwner)
@@ -884,15 +894,17 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
 
       const timeoutMs = Math.min(settings.promptTimeoutMs ?? 1_800_000, 120_000)
+      awaitingResume = true
       const response = await link.resumeSession({
         sessionId: entry.sessionId,
         cwd: this.#cwd,
         mcpServers,
         _meta: { antigravity: { enabledTools: [], eagerMcpServers: tools.length > 0 ? [BRIDGE_MCP_SERVER_NAME] : [] } },
       }, { signal: options.signal, timeoutMs })
+      awaitingResume = false
 
       // Восстановление старой сессии и переключение уровня обновляют только таблицу опций модели.
-      this.#catalog.observeConfigOptions(response.configOptions, { authoritative: false })
+      if (this.#isCurrentCatalog(link)) this.#catalog.observeConfigOptions(response.configOptions, { authoritative: false })
       const updated = await applySessionSelection({
         link,
         sessionId: entry.sessionId,
@@ -902,7 +914,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         signal: options.signal,
         log: this.#options.log,
       })
-      if (updated) this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
+      if (updated && this.#isCurrentCatalog(link)) this.#catalog.observeConfigOptions(updated, { authoritative: false, modelId: options.model })
       await applyAgentMode({
         link,
         sessionId: entry.sessionId,
@@ -936,16 +948,19 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         this.#coordinator.drop(chatKey, false)
         throwIfAborted(options.signal)
       }
-      if (
-        error instanceof LlmError
-        && (error.code === AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED || error.code === AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH)
-      ) {
+      if (error instanceof Error && 'code' in error && typeof error.code === 'string'
+        && (error.code.startsWith('AGY_ACCOUNT_') || error.code === AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED || error.code === AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH)) {
         this.#coordinator.drop(chatKey, false)
         throw error
       }
+      // Удаляем ID только при явном ответе ACP об отсутствии именно сессии.
+      if (!(awaitingResume && error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.AGENT_REFUSED
+        && /^session not found(?:\s*:\s*.+)?[.!]?$/i.test(error.jsonRpc?.message.trim() ?? ''))) {
+        throw new LlmError('Временно не удалось восстановить сессию ACP. Повторите запрос: привязка сохранена.', 'AGY_SESSION_RESUME_TEMPORARY')
+      }
       this.#coordinator.drop(chatKey, DROP.resumeFailed)
       throw new LlmError(
-        `Не удалось продолжить прежнюю сессию ACP (ошибка session/resume: ${error instanceof Error ? error.message : String(error)}). Откройте новый чат и повторите попытку.`,
+        'Агент ACP сообщил, что прежняя сессия не найдена. Откройте новый чат или отправьте новое сообщение.',
         AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
       )
     }
@@ -959,10 +974,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       active.turn.handleSessionUpdate(notification)
       return
     }
-    if (notification.update.sessionUpdate === 'config_option_update') {
-      // 无法确认这是哪一类回合：只学习档位选项表，不改写用户聊天路由的默认档位。
-      this.#catalog.observeConfigOptions(notification.update.configOptions, { authoritative: false })
-    }
+    // Уведомление без владельца может прийти от уже сменившегося аккаунта.
   }
 
   #dispatchPermission(request: RequestPermissionRequest) {
@@ -984,6 +996,20 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   /* ── 并发锁、空闲回收与清理 ──────────────────────────────────────── */
+
+  // Запоминает владельца до асинхронного запуска; старый процесс не становится источником нового каталога.
+  async #getScopedLink(signal?: AbortSignal): Promise<AgentLink> {
+    const generation = this.#catalog.generation
+    const link = await this.#options.getLink(this.#handlers, signal)
+    if (!this.#catalogGenerations.has(link)) this.#catalogGenerations.set(link, generation)
+    if (!this.#isCurrentCatalog(link)) throw new LlmError('Аккаунт изменился. Повторите запрос.', 'AGY_ACCOUNT_CHANGED')
+    this.#observeLink(link)
+    return link
+  }
+
+  #isCurrentCatalog(link: AgentLink): boolean {
+    return this.#catalogGenerations.get(link) === this.#catalog.generation
+  }
 
   #observeLink(link: AgentLink): void {
     this.#currentLink = link

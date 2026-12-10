@@ -6,11 +6,12 @@ import { AccountsManager } from '../src/accounts/manager.js'
 import { accountsFilePath } from '../src/accounts/paths.js'
 import { saveAccountsFile } from '../src/accounts/store.js'
 import { ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME, CLI_TOKEN_SUBPATH } from '../src/auth/token-store.js'
+import { AUTH_GUARD_REL } from '../src/auth/refresh-guard.js'
 import { publishRelogin, SETTINGS_REL } from '../src/accounts/credential-commit.js'
 
 const roots: string[] = []
 const acp = join(...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME), cli = join(...CLI_TOKEN_SUBPATH)
-const creds = [acp, cli, SETTINGS_REL]
+const creds = [acp, cli, SETTINGS_REL, AUTH_GUARD_REL]
 afterEach(() => { for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
 // Настоящие loopback и реестр; все файлы временные, оба запроса Google подменены.
@@ -99,7 +100,7 @@ describe('повторная авторизация в той же карточ�
     } finally { await next.dispose() }
   })
 
-  it('восстанавливает все три исходных файла при отказе реестра', async () => {
+  it('откатывает файлы входа и состояние авторизации при отказе реестра', async () => {
     const { manager, files, base } = fixture(), stage = join(base, '.fixture-stage')
     const before = files('B')
     try {

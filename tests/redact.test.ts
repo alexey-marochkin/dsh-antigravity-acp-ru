@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { describeAuthWait, redactSensitiveText } from '../src/runtime/redact.js'
+import { describeAuthWait, isInteractiveAuthStderr, redactSensitiveText } from '../src/runtime/redact.js'
 
 describe('redactSensitiveText', () => {
   it('空值安全', () => {
@@ -79,5 +79,19 @@ describe('describeAuthWait', () => {
     expect(describeAuthWait('Starting AGY ACP Server...')).toBeUndefined()
     expect(describeAuthWait('')).toBeUndefined()
     expect(describeAuthWait(undefined)).toBeUndefined()
+  })
+})
+
+describe('isInteractiveAuthStderr', () => {
+  it('распознаёт оба маркера интерактивного OAuth в stderr ACP-сервера', () => {
+    expect(isInteractiveAuthStderr(
+      'I1015 13:01:19 credential_manager.py:561] Credentials missing or invalid. Launching browser login flow...',
+    )).toBe(true)
+    expect(isInteractiveAuthStderr(
+      'Open the following link to authenticate the ACP server: https://accounts.google.com/o/oauth2/v2/auth?client_id=1071',
+    )).toBe(true)
+    expect(isInteractiveAuthStderr('Starting AGY ACP Server...\nFutureWarning: python')).toBe(false)
+    expect(isInteractiveAuthStderr('')).toBe(false)
+    expect(isInteractiveAuthStderr(undefined)).toBe(false)
   })
 })

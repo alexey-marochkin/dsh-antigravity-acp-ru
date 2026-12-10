@@ -449,6 +449,23 @@ describe('AgentLink 事件与会话', () => {
     await link.close()
   })
 
+  it('обрабатывает требование входа без authenticate и повтора исходного запроса', async () => {
+    const pair = fakePair()
+    const methods: string[] = []
+    pumpAgent(pair, async (message, reply) => {
+      methods.push(message.method!)
+      await reply({ jsonrpc: '2.0', id: message.id!, error: { code: -32000, message: 'Authentication required' } })
+    })
+    const onAuthRequired = vi.fn(async (): Promise<never> => { throw Error('Тихое обновление недоступно') })
+    const link = new AgentLink({ stream: pair.stream, onAuthRequired })
+    link.start()
+    try {
+      await expect(link.request('session/new', {})).rejects.toThrow('Тихое обновление недоступно')
+      expect(onAuthRequired).toHaveBeenCalledTimes(1)
+      expect(methods).toEqual(['session/new'])
+    } finally { await link.close() }
+  })
+
   it('对端 JSON-RPC error 映射为 AGY_AGENT_REFUSED', async () => {
     const pair = fakePair()
     pumpAgent(pair, async (message, reply) => {
@@ -469,6 +486,7 @@ describe('AgentLink 事件与会话', () => {
     expect(caught).toBeInstanceOf(AgentLinkError)
     expect(error.code).toBe(AGY_LINK_ERROR.AGENT_REFUSED)
     expect(error.jsonRpc?.code).toBe(-32000)
+    expect(error.message).toContain('Войти заново')
     await link.close()
   })
 })
@@ -515,12 +533,14 @@ describe('launchAcpAgent', () => {
     const exe = process.platform === 'win32' ? 'D:\\cache\\agy_acp_server.exe' : '/cache/agy_acp_server.exe'
     launchAcpAgent(subprocess as never, { executable: exe, tmpDir: 'D:\\tmp\\agy' })
     expect(specs).toHaveLength(1)
-    const spec = specs[0] as { cwd: string; env: { PATH: string; TEMP: string; TMP: string }; argv: string[] }
+    const spec = specs[0] as { cwd: string; env: { PATH: string; TEMP: string; TMP: string; BROWSER?: string }; argv: string[]; stdio: { stderr: unknown } }
     expect(spec.argv[0]).toBe(exe)
     expect(spec.cwd.toLowerCase()).toBe(process.platform === 'win32' ? 'd:\\cache' : '/cache')
     expect(spec.env.PATH.toLowerCase().startsWith(spec.cwd.toLowerCase())).toBe(true)
     expect(spec.env.TEMP).toBe('D:\\tmp\\agy')
     expect(spec.env.TMP).toBe('D:\\tmp\\agy')
+    expect(spec.env.BROWSER).toBeTruthy()
+    expect(spec.stdio.stderr).toBe('pipe')
   })
 
   it('officialAgentEnv 为 PyInstaller 强制写入可写 TEMP/TMP', () => {
@@ -766,5 +786,26 @@ describe('AgentLink 活跃续期超时（onTimerControl）', () => {
     const first = await reader.read()
     expect(first.done).toBe(false)
     await expect(reader.read()).rejects.toMatchObject({ code: AGY_LINK_ERROR.PROTOCOL_VIOLATION })
+  })
+
+  it('abortForInteractiveAuth немедленно отклоняет висящие и последующие запросы ошибкой авторизации, а не общим закрытием', async () => {
+    const stream: Stream = {
+      writable: new WritableStream<AnyMessage>({ write() { /* keep open */ } }),
+      readable: new ReadableStream<AnyMessage>({ start() { /* silent */ } }),
+    }
+    const onAuthRequired = vi.fn(async (): Promise<never> => {
+      throw new AgentLinkError('AGY_ACCOUNT_AUTH_REQUIRED', 'Нужен повторный вход')
+    })
+    const link = new AgentLink({ stream, onAuthRequired, requestTimeoutMs: 30_000 })
+    link.start()
+    try {
+      const pending = link.request('session/prompt', {})
+      link.abortForInteractiveAuth()
+      await expect(pending).rejects.toMatchObject({ code: 'AGY_ACCOUNT_AUTH_REQUIRED' })
+      await expect(link.request('session/new', {})).rejects.toMatchObject({ code: 'AGY_ACCOUNT_AUTH_REQUIRED' })
+      expect(onAuthRequired).toHaveBeenCalledTimes(1)
+    } finally {
+      await link.close()
+    }
   })
 })

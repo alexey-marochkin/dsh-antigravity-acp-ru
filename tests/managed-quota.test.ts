@@ -98,7 +98,7 @@ describe('HTTP-квота управляемого профиля', () => {
     await put(acpFile, {})
     await put(cliFile, { access_token: 'other-access' })
     const fetchImpl = mockHttp()
-    expect((await fetchManagedQuotaSnapshot(home, { fetchImpl, env })).error?.code).toBe('token-missing')
+    expect((await fetchManagedQuotaSnapshot(home, { fetchImpl, env })).error?.code).toBe('storage')
     expect(fetchImpl).not.toHaveBeenCalled()
   })
 
@@ -106,8 +106,60 @@ describe('HTTP-квота управляемого профиля', () => {
     await put(acpFile, { ...native, token: null, client_secret: null })
     const fetchImpl = mockHttp()
     const result = await fetchManagedQuotaSnapshot(home, { fetchImpl, env })
-    expect(result.error?.code).toBe('refresh-failed')
+    expect(result.error?.code).toBe('storage')
     expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('делит одно тихое обновление между квотой и чатом', async () => {
+    await put(acpFile, { ...native, expiry: '2025-01-01T00:00:00Z' })
+    const http = mockHttp()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
+      if (url === OAUTH_TOKEN_URL) {
+        await gate
+        return Response.json({ access_token: 'fresh', refresh_token: 'rotated' })
+      }
+      return http(url, init)
+    })
+    const quota = fetchManagedQuotaSnapshot(home, { now, fetchImpl })
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1))
+    const chat = ensureAcpCredentials({ homeDir: home, now, fetchImpl })
+    release()
+    expect((await chat).ready).toBe(true)
+    expect(await quota).toMatchObject({ status: 'ok' })
+    expect(fetchImpl.mock.calls.filter(([url]) => url === OAUTH_TOKEN_URL)).toHaveLength(1)
+    expect(JSON.parse(await readFile(acpFile, 'utf8'))).toMatchObject({ refresh_token: 'rotated', token: 'fresh' })
+  })
+
+  it.each([429, 503, 400])('подавляет повторы после HTTP %d и затем пробует снова', async status => {
+    await put(acpFile, { ...native, token: null })
+    let time = now()
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ error: 'temporarily_unavailable', error_description: 'тайный-текст' }, { status })).mockImplementation(mockHttp())
+    const deps = { fetchImpl, now: () => time }
+    const first = await fetchManagedQuotaSnapshot(home, deps)
+    expect(first.error?.code).toBe('transient')
+    expect(first.error?.message).not.toContain('тайный-текст')
+    expect((await ensureAcpCredentials({ homeDir: home, ...deps })).failureKind).toBe('transient')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    time += 5000
+    expect((await ensureAcpCredentials({ homeDir: home, ...deps })).ready).toBe(true)
+  })
+
+  it('после invalid_grant оба пути блокируются и после перезапуска, до ручного входа', async () => {
+    await put(acpFile, { ...native, token: null })
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ error: 'invalid_grant', error_description: 'тайный-текст' }, { status: 400 })).mockImplementation(mockHttp())
+    expect((await fetchManagedQuotaSnapshot(home, { now, fetchImpl })).error?.code).toBe('invalid_grant')
+    vi.resetModules()
+    const { initializeAuthGuard, AUTH_GUARD_REL } = await import('../src/auth/refresh-guard.js')
+    const { ensureAcpCredentials: afterRestart } = await import('../src/auth/token-store.js')
+    const result = await afterRestart({ homeDir: home, now, fetchImpl })
+    expect(result.failureKind).toBe('invalid_grant')
+    expect(result.note).not.toContain('тайный-текст')
+    expect(JSON.parse(await readFile(join(home, AUTH_GUARD_REL), 'utf8'))).toEqual({ blocked: true, generation: 'legacy' })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    initializeAuthGuard(home)
+    expect((await afterRestart({ homeDir: home, now, fetchImpl })).ready).toBe(true)
   })
 
   it('подготовка сессии обновляет устаревший ACP той же парой OAuth и сохраняет официальный URL', async () => {

@@ -30,7 +30,9 @@ import {
   writeCliTokenFile,
 } from '../auth/token-store.js'
 import { redactSensitiveText } from '../runtime/redact.js'
-import { publishRelogin, SETTINGS_REL } from './credential-commit.js'
+import { initializeAuthGuard } from '../auth/refresh-guard.js'
+import type { SessionConfigOption } from '@agentclientprotocol/sdk'
+import { publishNativeRelogin, publishRelogin, SETTINGS_REL } from './credential-commit.js'
 import { accountsFilePath } from './paths.js'
 import { accountDirFor, isContainedDir, isValidAccountId, loadAccountsFile, saveAccountsFile } from './store.js'
 import type { AccountsFile } from './store.js'
@@ -51,8 +53,17 @@ export interface AccountActionResult {
   message: string
 }
 
+export type NativeRelogin = (input: { home: string; terminal: boolean; signal: AbortSignal; onDiagnostic: (event: string) => void; onAuthUrl: (url: string) => void }) => Promise<{
+  accessToken: string
+  files: readonly string[]
+  configOptions: SessionConfigOption[]
+  assertCurrent?: () => void
+}>
+
 export interface AccountsManagerOptions {
   baseDir: string
+  resolveNativeRelogin?: () => Promise<NativeRelogin | undefined>
+  onNativeConfirmed?: (accountId: string, configOptions: SessionConfigOption[]) => void
   now?: () => number
   randomId?: () => string
   fetchImpl?: typeof fetch
@@ -125,6 +136,9 @@ export class AccountsManager {
   private login: ActiveLogin | undefined
   private attempt?: LoginTarget
   private authReset?: ReturnType<typeof setTimeout>
+  private nativeAbort?: AbortController
+  private readonly resolveNativeRelogin: AccountsManagerOptions['resolveNativeRelogin']
+  private readonly onNativeConfirmed: AccountsManagerOptions['onNativeConfirmed']
   private disposed = false
   private lastDiskSig: string | undefined
   private readonly revisions = new Map<string, number>()
@@ -155,6 +169,8 @@ export class AccountsManager {
         ...(tokens.expiresAt === undefined ? {} : { expiry: new Date(tokens.expiresAt).toISOString() }),
       })
     })
+    this.resolveNativeRelogin = options.resolveNativeRelogin
+    this.onNativeConfirmed = options.onNativeConfirmed
     this.openBrowser = options.openBrowser
     this.loginTimeoutMs = options.loginTimeoutMs ?? 300_000
     this.loginPort = options.loginPort
@@ -212,9 +228,33 @@ export class AccountsManager {
     }
   }
 
-  async startLogin(input: { mode: 'add' | 'relogin'; id?: string; alias?: string }): Promise<AccountActionResult> {
+  async startLogin(input: { mode: 'add' | 'relogin'; id?: string; alias?: string; terminal?: boolean }): Promise<AccountActionResult> {
+    if (input.terminal && (input.mode !== 'relogin' || !this.resolveNativeRelogin)) throw new Error('Вход через терминал доступен только для существующей карточки официального CLI.')
     const target = this.beginAttempt(input)
     this.setAuth({ phase: 'preparing', mode: target.kind, message: 'Подготовка процесса авторизации…', accountId: target.id, startedAt: this.now() })
+    if (target.kind === 'relogin' && this.resolveNativeRelogin) {
+      try {
+        const native = await this.resolveNativeRelogin()
+        if (this.disposed || this.attempt !== target) throw new Error('Вход отменён.')
+        if (input.terminal && !native) throw new Error('Вход через терминал требует выбранного официального CLI.')
+        if (native) {
+          if (!target.email) throw new Error('На карточке нет адреса Google для проверки владельца.')
+          const abort = new AbortController()
+          this.nativeAbort = abort
+          const message = input.terminal ? 'Завершите вход в отдельном окне терминала на компьютере с DSH.' : 'Ожидание штатного входа Google через официальный CLI…'
+          this.setAuth({ phase: 'waiting', mode: 'relogin', manualCallback: false, message, accountId: target.id, startedAt: this.auth.startedAt })
+          void this.finishNativeLogin(target, native, abort, input.terminal === true)
+          return { snapshot: this.snapshot(), message }
+        }
+      } catch (error) {
+        const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
+        if (this.attempt === target) {
+          this.attempt = undefined
+          this.setAuth({ phase: 'failed', mode: 'relogin', accountId: target.id, message })
+        }
+        throw new Error(message)
+      }
+    }
     const pkce = generatePkce()
     const state = randomBytes(16).toString('hex')
     const client = this.resolveClient()
@@ -265,6 +305,7 @@ export class AccountsManager {
     this.login = active
 
     void this.finishLogin(active, client, Promise.race([listener.result, manualPromise]))
+    this.log?.info('antigravity-acp: initiator=user-login action=open-oauth-browser')
     const opened = await this.openBrowser?.(authUrl).catch(() => false)
     if (this.login !== active || this.auth.phase !== 'preparing') return { snapshot: this.snapshot(), message: this.auth.message ?? '' }
     this.setAuth({
@@ -339,6 +380,8 @@ export class AccountsManager {
     if (!target) return { snapshot: this.snapshot(), message: 'Сейчас нет активного процесса входа' }
     const active = this.login
     this.attempt = undefined
+    this.nativeAbort?.abort()
+    this.nativeAbort = undefined
     this.login = undefined
     this.setAuth({ phase: 'cancelled', mode: target.kind, message: 'Вход отменён', accountId: target.id })
     active?.cancel()
@@ -378,6 +421,8 @@ export class AccountsManager {
   async dispose(): Promise<void> {
     this.disposed = true
     this.attempt = undefined
+    this.nativeAbort?.abort()
+    this.nativeAbort = undefined
     if (this.authReset) { clearTimeout(this.authReset); this.authReset = undefined }
     const active = this.login
     this.login = undefined
@@ -388,6 +433,63 @@ export class AccountsManager {
   }
 
   /* ── 内部方法 ────────────────────────────────────────────────────── */
+
+  // Запускает CLI только в чистом HOME, проверяет владельца и публикует подтверждённое состояние без выдачи standalone credentials.
+  private async finishNativeLogin(target: LoginTarget, login: NativeRelogin, abort: AbortController, terminal: boolean): Promise<void> {
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(this.loginTimeoutMs)])
+    const active = () => !this.disposed && this.attempt === target && !signal.aborted
+    const verify = () => { if (!active()) throw new Error('Вход отменён или истекло время ожидания.') }
+    const diagnosticLog: string[] = []
+    const started = Date.now()
+    // В журнал попадают только собственные диагностические события, не сырой вывод процесса.
+    const record = (event: string) => {
+      if (this.disposed || this.attempt !== target) return
+      diagnosticLog.push(`+${Date.now() - started} мс  ${event}`.slice(0, 512))
+      if (diagnosticLog.length > 64) diagnosticLog.shift()
+      this.setAuth({ ...this.auth, diagnosticLog: [...diagnosticLog] })
+    }
+    let stage: string | undefined
+    try {
+      record('Подготовка временного профиля официального CLI.')
+      stage = await mkdtemp(join(this.baseDir, '.native-login-'))
+      verify()
+      const result = await login({ home: stage, signal, terminal, onDiagnostic: record, onAuthUrl: url => {
+        if (active()) this.setAuth({ ...this.auth, phase: 'waiting', authUrl: url })
+      } })
+      verify()
+      record('Проверка адреса Google для карточки.')
+      this.setAuth({ phase: 'exchanging', mode: 'relogin', accountId: target.id, diagnosticLog: [...diagnosticLog], message: 'Проверка адреса Google…' })
+      const email = await fetchUserEmail(result.accessToken, (url, init) => this.fetchImpl(url, {
+        ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+      }))
+      verify()
+      this.syncFromDisk()
+      const currentCard = this.file.accounts.find(row => row.id === target.id)
+      if (!currentCard || currentCard.dir !== target.home || currentCard.email?.toLowerCase() !== target.email?.toLowerCase()) {
+        throw new Error('Карточка изменилась. Начните вход заново.')
+      }
+      if (!email) throw new Error('Google не подтвердил адрес аккаунта.')
+      if (email.toLowerCase() !== target.email?.toLowerCase()) throw new Error('Выбран другой аккаунт Google. Войдите с адресом, указанным на карточке.')
+      result.assertCurrent?.()
+      publishNativeRelogin(this.baseDir, target.home, stage, result.files, () => this.persist())
+      this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
+      // Уведомления происходят после фиксации: сбой подписчика не должен выдавать уже состоявшийся вход за отказ.
+      try { this.emitChange({ kind: 'login', accountId: target.id }) }
+      catch { this.log?.warn?.('antigravity-acp: не удалось уведомить о смене профиля CLI') }
+      let message = 'Вход подтверждён официальным CLI; каталог моделей получен.'
+      try { this.onNativeConfirmed?.(target.id, result.configOptions) }
+      catch { message = 'Вход подтверждён официальным CLI. Обновите каталог моделей.' }
+      record('Профиль CLI сохранён.')
+      this.setAuth({ phase: 'done', mode: 'relogin', accountId: target.id, diagnosticLog: [...diagnosticLog], message })
+    } catch (error) {
+      if (!this.disposed && this.attempt === target) this.setAuth({ phase: 'failed', mode: 'relogin', accountId: target.id, diagnosticLog: [...diagnosticLog],
+        message: redactSensitiveText(error instanceof Error ? error.message : 'Не удалось завершить вход CLI.') })
+    } finally {
+      if (this.nativeAbort === abort) this.nativeAbort = undefined
+      if (this.attempt === target) this.attempt = undefined
+      if (stage) await rm(stage, { recursive: true, force: true }).catch(() => undefined)
+    }
+  }
 
   private async finishLogin(
     active: ActiveLogin,
@@ -472,6 +574,7 @@ export class AccountsManager {
       }
       await writeCliTokenFile(stage, tokens)
       await this.writeCredentials({ home: stage, client, tokens })
+      await initializeAuthGuard(stage)
       verify()
       const { id, home } = target
       const before = this.file
@@ -551,7 +654,7 @@ export class AccountsManager {
   }
 
   private tokenExists(home: string): boolean {
-    return [join(home, ...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME), join(home, ...CLI_TOKEN_SUBPATH)]
+    return [join(home, ...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME), join(home, ...CLI_TOKEN_SUBPATH), join(home, '.native-cli', ...CLI_TOKEN_SUBPATH)]
       .some(path => isContainedDir(this.baseDir, path) && existsSync(path))
   }
 

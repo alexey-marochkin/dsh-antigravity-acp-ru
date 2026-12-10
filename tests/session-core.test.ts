@@ -4,7 +4,7 @@
  * 所有涉及真实 ACP 进程、MCP 桥、工具续轮、取消宽限、多账号切换与并发的端到端测试
  * 均在 `tests/real-session-core.test.ts` 中使用本机真实 `agy acp` 与真实凭据运行。
  */
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -22,7 +22,7 @@ import type { ContentBlock, GenerateOptions, RequestMessage, ToolCallBlock, Tool
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import { AntigravityAcpAdapter, classifyTurnOutcome } from '../src/session/adapter.js'
 import { CatalogStore, defaultContextWindowFor } from '../src/session/catalog-store.js'
-import { findModelSelector, findThoughtLevelSelector, normalizeEffort } from '../src/session/model-router.js'
+import { applySessionSelection, findModelSelector, findThoughtLevelSelector, normalizeEffort } from '../src/session/model-router.js'
 import { describePermissionRequest, parsePermissionHandoff } from '../src/session/permission.js'
 import { SessionCoordinator, evaluateRecordContinuity } from '../src/session/session-coordinator.js'
 import {
@@ -329,21 +329,12 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect(await afterRestart.decide({ ...cold, options: { ...opts, messages: [u1, a1, result] } })).toMatchObject({ kind: 'unrecoverable' })
   })
 
-  it('CatalogStore isolates thought_level per model, unions CLI family tiers, ignores non-authoritative currentValue, and omits tierless models', async () => {
+  it('CatalogStore exposes only ACP-declared per-model efforts and ignores non-authoritative currentValue', async () => {
     const cacheDir = mkdtempSync(join(tmpdir(), 'agy-cat-'))
     dirs.push(cacheDir)
 
-    const store = new CatalogStore({
-      cacheDir,
-      acpVersion: '1.4.0',
-      loadCliModels: async () => [
-        { id: 'gemini-4-neon', name: 'Gemini 4 Neon', tiers: ['low', 'medium', 'high', 'xhigh'] },
-        { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', tiers: ['low', 'medium', 'high', 'xhigh'] },
-        { id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', tiers: ['low', 'medium', 'high'] },
-        { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)', tiers: [] },
-      ],
-    })
-    await store.refreshCliModels(true)
+    const store = new CatalogStore({ cacheDir, acpVersion: '1.4.0' })
+    store.selectAccount({ id: 'example' })
 
     // 聊天会话在 Hydrogen 上选了 xhigh
     store.observeConfigOptions(
@@ -363,8 +354,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
 
     // Claude Sonnet 5.5 绝不能被 Hydrogen 的 xhigh 污染！
     const claude = await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')
-    expect(claude.reasoning?.efforts.map((e) => e.id.toString())).toEqual(['low', 'medium', 'high'])
-    expect(claude.reasoning?.defaultEffort?.toString()).toBe('medium')
+    expect(claude.reasoning).toBeUndefined()
 
     // 无档位模型 Orchestrator 必须省略 reasoning
     const orchestrator = await store.resolveModel('antigravity-acp', 'gemini-pro-orchestrator')
@@ -383,9 +373,48 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect((await store.resolveModel('antigravity-acp', 'gemini-4-hydrogen')).reasoning?.defaultEffort?.toString()).toBe('xhigh')
 
     // 从磁盘重新加载缓存后，分模型 thought_level 同样恢复
-    await new Promise((r) => setTimeout(r, 30))
+    await store.flush()
     const reloaded = new CatalogStore({ cacheDir, acpVersion: '1.4.0' })
+    reloaded.selectAccount({ id: 'example' })
     expect((await reloaded.resolveModel('antigravity-acp', 'gemini-4-hydrogen')).reasoning?.defaultEffort?.toString()).toBe('xhigh')
+  })
+
+  it('rejects a retired model or undeclared effort without selecting a replacement', async () => {
+    const input = { configOptions: configOptionsFor('gemini-4-neon', 'medium'), sessionId: 'offline',
+      link: { setConfigOption: () => { throw new Error('unexpected ACP request') } } as unknown as Parameters<typeof applySessionSelection>[0]['link'] }
+    await expect(applySessionSelection({ ...input, model: 'retired' })).rejects.toMatchObject({
+      code: 'AGY_MODEL_SELECTION_MISMATCH', message: expect.stringContaining('другую модель в этом же чате'),
+    })
+    await expect(applySessionSelection({ ...input, model: 'gemini-4-neon', effort: 'xhigh' })).rejects.toMatchObject({ code: 'AGY_EFFORT_UNSUPPORTED' })
+  })
+
+  it('isolates cached snapshots by account and version, ignores stale reads and replaces removed models', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'agy-scope-'))
+    dirs.push(cacheDir)
+    const options = { cacheDir, acpVersion: '1.5.2' }
+    const store = new CatalogStore(options)
+    store.selectAccount({ id: 'a', revision: 1 })
+    const declared = configOptionsFor('gemini-4-neon', 'medium')
+    store.observeConfigOptions(declared)
+    await store.flush()
+    const reader = new CatalogStore(options)
+    reader.selectAccount({ id: 'a', revision: 1 })
+    const pending = reader.listAllModels()
+    reader.selectAccount({ id: 'b' })
+    expect(await pending).toEqual([])
+    expect(await reader.listAllModels()).toEqual([])
+    reader.selectAccount({ id: 'a', revision: 2 })
+    expect((await reader.listAllModels()).map(row => row.id)).toContain('gemini-4-neon')
+    const otherVersion = new CatalogStore({ ...options, acpVersion: '1.6.0' })
+    otherVersion.selectAccount({ id: 'a' })
+    expect(await otherVersion.listAllModels()).toEqual([])
+    reader.observeConfigOptions([{ ...declared[0]!, options: [] } as SessionConfigOption])
+    expect(await reader.listAllModels()).toEqual([])
+    expect(await reader.resolveModel('antigravity-acp', 'gemini-4-neon')).toMatchObject({ id: 'gemini-4-neon', name: 'gemini-4-neon' })
+    await reader.flush()
+    reader.selectAccount(undefined)
+    reader.selectAccount({ id: 'a' })
+    expect(await reader.listAllModels()).toEqual([])
   })
 
   it('CatalogStore returns conservative fallback contextWindow before observation without polluting cache, and prefers observed values', async () => {
@@ -397,6 +426,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect(defaultContextWindowFor('gpt-oss-120b-medium')).toBe(128_000)
 
     const store = new CatalogStore({ cacheDir, acpVersion: '1.4.0' })
+    store.selectAccount({ id: 'example' })
     store.observeConfigOptions(configOptionsFor('gemini-4-neon', 'high'), { authoritative: true })
 
     // 未跑过真实回合前，resolveModel 仍提供家族保守兜底，避免已有会话切模型被 DSH 压缩检查阻断
@@ -405,8 +435,9 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     expect((await store.resolveModel('antigravity-acp', 'gpt-oss-120b-medium')).context?.contextWindow).toBe(128_000)
 
     // 兜底值不得写入 catalog.json 伪装为实测值
-    await new Promise((r) => setTimeout(r, 30))
-    const savedBefore = JSON.parse(readFileSync(join(cacheDir, 'catalog.json'), 'utf8')) as {
+    await store.flush()
+    const [file] = readdirSync(join(cacheDir, 'catalogs'))
+    const savedBefore = JSON.parse(readFileSync(join(cacheDir, 'catalogs', file!), 'utf8')) as {
       models: Array<{ id: string; contextWindow?: number }>
     }
     expect(savedBefore.models.find((m) => m.id === 'claude-sonnet-5-5')?.contextWindow).toBeUndefined()
@@ -414,8 +445,9 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     // 一旦收到上游实测 usage_update.size，立刻覆盖兜底并持久化
     store.noteContextWindow('claude-sonnet-5-5', 1_000_000)
     expect((await store.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(1_000_000)
-    await new Promise((r) => setTimeout(r, 30))
+    await store.flush()
     const reloaded = new CatalogStore({ cacheDir, acpVersion: '1.4.0' })
+    reloaded.selectAccount({ id: 'example' })
     expect((await reloaded.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(1_000_000)
   })
 
@@ -559,7 +591,7 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
       hasPriorHistory: true,
       resumeEnabled: true,
       hasValidBridgeScope: () => true,
-    })).toMatchObject({ kind: 'reset-fresh' })
+    })).toMatchObject({ kind: 'unrecoverable' })
 
     // 4. SessionStore.#ensureLoaded() 不得复活首次加载前已 delete() 的旧键
     const entryKeep = {
@@ -703,15 +735,19 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
 
     // CatalogStore: 预写磁盘缓存含模型 A 窗口，再新建实例在未显式 load 前写入模型 B 窗口，两者应共存不互相覆盖
     const cat1 = new CatalogStore({ cacheDir: dir, acpVersion: '1.4.0' })
+    cat1.selectAccount({ id: 'example' })
     cat1.observeConfigOptions(configOptionsFor('gemini-4-neon', 'high'))
     cat1.noteContextWindow('gemini-4-neon', 500_000)
     await cat1.flush()
 
     const cat2 = new CatalogStore({ cacheDir: dir, acpVersion: '1.4.0' })
+    cat2.selectAccount({ id: 'example' })
+    await cat2.listAllModels()
     cat2.noteContextWindow('claude-sonnet-5-5', 250_000)
     await cat2.flush()
 
     const cat3 = new CatalogStore({ cacheDir: dir, acpVersion: '1.4.0' })
+    cat3.selectAccount({ id: 'example' })
     expect((await cat3.resolveModel('antigravity-acp', 'gemini-4-neon')).context?.contextWindow).toBe(500_000)
     expect((await cat3.resolveModel('antigravity-acp', 'claude-sonnet-5-5')).context?.contextWindow).toBe(250_000)
   })

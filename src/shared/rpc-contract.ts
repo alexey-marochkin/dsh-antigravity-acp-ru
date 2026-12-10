@@ -11,6 +11,12 @@ export const REMOTE_SERVICE_NAME = 'antigravity'
 export const PROVIDER_ID = 'antigravity-acp'
 export const SETTINGS_ENTRY_ID = 'llm-antigravity-acp'
 
+export type AcpBackendOption = 'auto' | 'standalone' | 'cli'
+
+export function normalizeAcpBackend(raw: unknown): AcpBackendOption {
+  return raw === 'standalone' || raw === 'cli' ? raw : 'auto'
+}
+
 export interface SettingsNamespaceLike {
   ns?: string
   patchId?: string
@@ -39,6 +45,9 @@ export type QuotaErrorCode =
   | 'token-expired'
   | 'refresh-unavailable'
   | 'refresh-failed'
+  | 'transient'
+  | 'invalid_grant'
+  | 'storage'
   | 'request-failed'
   | 'bad-response'
 
@@ -104,6 +113,8 @@ export interface AccountAuthView {
   mode?: 'add' | 'relogin'
   message?: string
   authUrl?: string
+  manualCallback?: boolean
+  diagnosticLog?: string[]
   accountId?: string
   startedAt?: number
 }
@@ -113,6 +124,7 @@ export interface AccountsResult {
   activeAccountId: string
   auth: AccountAuthView
   cliInstalled: boolean
+  terminalLoginAvailable?: boolean
   message?: string
 }
 
@@ -147,6 +159,7 @@ export interface ListModelsRequest {
 
 export interface StartLoginRequest {
   mode: 'add' | 'relogin'
+  terminal?: boolean
   id?: string
   alias?: string
 }
@@ -216,12 +229,15 @@ export function parseModelsResult(value: unknown): ModelsResult {
 export function parseStartLoginRequest(value: unknown): StartLoginRequest {
   if (!isRecord(value)) throw new TypeError('Invalid StartLoginRequest')
   if (value.mode !== 'add' && value.mode !== 'relogin') throw new TypeError('Invalid StartLoginRequest.mode')
-  const { id, alias } = value
+  const { id, alias, terminal } = value
+  if (terminal !== undefined && typeof terminal !== 'boolean') throw new TypeError('Invalid StartLoginRequest.terminal')
+  if (terminal && value.mode !== 'relogin') throw new TypeError('Terminal login requires an existing account')
   if (id !== undefined && (typeof id !== 'string' || !id.trim())) throw new TypeError('Invalid StartLoginRequest.id')
   if (alias !== undefined && typeof alias !== 'string') throw new TypeError('Invalid StartLoginRequest.alias')
   if (value.mode === 'relogin' && !id) throw new TypeError('StartLoginRequest.id is required for relogin')
   return {
     mode: value.mode,
+    ...(terminal === undefined ? {} : { terminal }),
     ...(id === undefined ? {} : { id: id.trim() }),
     ...(alias === undefined ? {} : { alias: alias.slice(0, 80) }),
   }
@@ -261,6 +277,9 @@ export function parseAccountsResult(value: unknown): AccountsResult {
   if (!Array.isArray(value.accounts)) throw new TypeError('Invalid AccountsResult.accounts')
   if (typeof value.activeAccountId !== 'string') throw new TypeError('Invalid AccountsResult.activeAccountId')
   if (!isRecord(value.auth) || typeof value.auth.phase !== 'string') throw new TypeError('Invalid AccountsResult.auth')
+  if (value.auth.diagnosticLog !== undefined && (!Array.isArray(value.auth.diagnosticLog) || value.auth.diagnosticLog.length > 64 || !value.auth.diagnosticLog.every(line => typeof line === 'string' && line.length <= 512))) throw new TypeError('Invalid AccountsResult.auth.diagnosticLog')
+  if (value.auth.manualCallback !== undefined && typeof value.auth.manualCallback !== 'boolean') throw new TypeError('Invalid AccountsResult.auth.manualCallback')
+  if (value.terminalLoginAvailable !== undefined && typeof value.terminalLoginAvailable !== 'boolean') throw new TypeError('Invalid AccountsResult.terminalLoginAvailable')
   if (typeof value.cliInstalled !== 'boolean') throw new TypeError('Invalid AccountsResult.cliInstalled')
   return value as unknown as AccountsResult
 }

@@ -6,11 +6,14 @@
  * - 隔离账号的 OAuth token 以 0600 原子写入该账号 HOME；
  * - 所有错误文本经过 `redactSensitiveText`，token 全文绝不进日志或返回值。
  */
+import { existsSync, readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { homedir as osHomedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { writeAtomicJson } from '../storage/atomic-json.js'
+import { assertRefreshAllowed, AuthFailure, checkGeneration, guardedRefresh } from './refresh-guard.js'
+import type { AuthFailureKind } from './refresh-guard.js'
+import { writeAtomicJson, writeAtomicJsonSync } from '../storage/atomic-json.js'
 import { buildSubprocessEnv } from '../runtime/process-env.js'
 import { redactSensitiveText } from '../runtime/redact.js'
 import { OAUTH_TOKEN_URL, refreshAccessToken, resolveOAuthClient } from './oauth-client.js'
@@ -253,6 +256,28 @@ export function createSubprocessKeyringReader(
   }
 }
 
+// Запрашивает общий тихий refresh у клиента, которому принадлежит профиль.
+export function refreshManaged(home: string, generation: string, credentials: ManagedCredentials, options: {
+  env?: Readonly<Record<string, string | undefined>>; fetchImpl?: typeof fetch; now?: () => number; timeoutMs?: number
+}): Promise<TokenSet> {
+  const refreshToken = credentials.state.refreshToken
+  if (!refreshToken) throw new AuthFailure('storage')
+  const client = managedRefreshClient(credentials, options.env)
+  return guardedRefresh(home, generation, options.now ?? Date.now, async () => {
+    const tokens = await refreshAccessToken({ fetchImpl: options.fetchImpl, now: options.now, timeoutMs: options.timeoutMs, client, refreshToken })
+    // При ротации даже проверка квоты обязана сохранить новый ключ до выхода из singleflight.
+    if (tokens.refreshToken && tokens.refreshToken !== refreshToken) {
+      try {
+        await writeAcpCredentialFiles(home, client, {
+          accessToken: tokens.accessToken, refreshToken: tokens.refreshToken,
+          ...(tokens.expiresAt === undefined ? {} : { expiry: new Date(tokens.expiresAt).toISOString() }),
+        }, credentials.projectId, generation)
+      } catch (error) { throw error instanceof AuthFailure ? error : new AuthFailure('storage') }
+    }
+    return tokens
+  })
+}
+
 function hasAnyToken(state: TokenState | undefined): boolean {
   return Boolean(state?.accessToken || state?.refreshToken)
 }
@@ -322,20 +347,26 @@ export async function readCliTokenState(
 // Читает только профиль: ACP имеет приоритет; старый файл CLI допустим лишь при отсутствии ACP.
 export async function readManagedCredentials(
   home: string,
-  readText = (path: string) => readFile(path, 'utf8'),
+  readText = async (path: string) => readFileSync(path, 'utf8'),
 ): Promise<ManagedCredentials | undefined> {
   if (!home || !isAbsolute(home)) return undefined
   let raw: unknown
   try {
     raw = JSON.parse(await readText(join(home, ...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME)))
   } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') return undefined
-    const state = await readCliTokenState(home, readText)
-    return state && { source: 'cli', state }
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw new AuthFailure('storage')
+    try {
+      const state = parseTokenState(JSON.parse(await readText(cliTokenPathFor(home))))
+      if (!hasAnyToken(state)) throw new AuthFailure('storage')
+      return { source: 'cli', state }
+    } catch (legacyError) {
+      if ((legacyError as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined
+      throw new AuthFailure('storage')
+    }
   }
-  if (!isRecord(raw)) return undefined
+  if (!isRecord(raw)) throw new AuthFailure('storage')
   const state = parseTokenState(raw)
-  if (!hasAnyToken(state)) return undefined
+  if (!hasAnyToken(state)) throw new AuthFailure('storage')
   const clientId = nonEmptyString(raw.client_id)
   const clientSecret = nonEmptyString(raw.client_secret)
   return {
@@ -350,7 +381,7 @@ export function managedRefreshClient(
   env?: Readonly<Record<string, string | undefined>>,
 ): OAuthClientMeta {
   if (credentials.source === 'cli') return resolveOAuthClient(env)
-  if (!credentials.client) throw new Error('В данных ACP нет полной пары OAuth-клиента. Войдите в профиль заново.')
+  if (!credentials.client) throw new AuthFailure('storage')
   return credentials.client
 }
 
@@ -399,17 +430,25 @@ export async function writeAcpCredentialFiles(
   client: OAuthClientMeta,
   state: TokenState,
   projectId?: string,
+  generation?: string,
 ): Promise<{ tokenPath: string; settingsPath: string }> {
   const acpDir = join(homeDir, ...ACP_HOME_SUBPATH)
   const tokenPath = join(acpDir, ACP_TOKEN_FILENAME)
   const settingsPath = join(acpDir, ACP_SETTINGS_FILENAME)
-  await writeAtomicJson(tokenPath, buildAcpCredentialDocument({ client, state, ...(projectId ? { projectId } : {}) }), 0o600)
-  let existing: unknown
-  try { existing = JSON.parse(await readFile(settingsPath, 'utf8')) } catch { existing = undefined }
+  const tokenDocument = buildAcpCredentialDocument({ client, state, ...(projectId ? { projectId } : {}) })
+  const existing = readSettings(settingsPath)
   const merged = isRecord(existing)
     ? { ...existing, auth: { ...(isRecord(existing.auth) ? existing.auth : {}), ...buildAcpSettingsDocument().auth } }
     : buildAcpSettingsDocument()
-  await writeAtomicJson(settingsPath, merged, 0o600)
+  if (generation !== undefined) {
+    // Между проверкой поколения и записью ручной вход не должен успеть заменить профиль.
+    checkGeneration(homeDir, generation)
+    writeAtomicJsonSync(tokenPath, tokenDocument)
+    writeAtomicJsonSync(settingsPath, merged)
+  } else {
+    await writeAtomicJson(tokenPath, tokenDocument, 0o600)
+    await writeAtomicJson(settingsPath, merged, 0o600)
+  }
   return { tokenPath, settingsPath }
 }
 
@@ -420,21 +459,27 @@ export interface AcpCredentialResult {
   tokenPath: string
   settingsPath: string
   note?: string
+  failureKind?: AuthFailureKind
 }
 
 export interface EnsureAcpCredentialsDeps {
   homeDir: string
+  forceRefresh?: boolean
   env?: Readonly<Record<string, string | undefined>>
   fetchImpl?: typeof fetch
   now?: () => number
   resolveProjectId?: (accessToken: string) => Promise<string | undefined>
 }
 
-async function readJsonSafe(path: string): Promise<unknown> {
+// Отсутствующие настройки создаём; повреждённые или недоступные не перезаписываем.
+function readSettings(path: string): unknown {
   try {
-    return JSON.parse(await readFile(path, 'utf8')) as unknown
-  } catch {
-    return undefined
+    const value: unknown = JSON.parse(readFileSync(path, 'utf8'))
+    if (!isRecord(value)) throw new AuthFailure('storage')
+    return value
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined
+    throw new AuthFailure('storage')
   }
 }
 
@@ -452,32 +497,53 @@ export async function ensureAcpCredentials(deps: EnsureAcpCredentialsDeps): Prom
   const tokenPath = join(acpDir, ACP_TOKEN_FILENAME)
   const settingsPath = join(acpDir, ACP_SETTINGS_FILENAME)
   const base = { tokenPath, settingsPath }
-  const degrade = (note: string, settingsWritten: boolean): AcpCredentialResult => ({
+  const degrade = (failure: AuthFailure = new AuthFailure('storage')): AcpCredentialResult => ({
     ...base,
     ready: false,
     status: 'unavailable',
-    settingsWritten,
-    note: redactSensitiveText(note).slice(0, 240),
+    settingsWritten: false,
+    note: failure.message,
+    failureKind: failure.kind,
   })
 
-  const credentials = await readManagedCredentials(home)
-  if (!credentials?.state.refreshToken) return degrade('Не найдены данные входа ACP или прежнего CLI в этом профиле.', false)
+  let generation: string, credentials: ManagedCredentials | undefined
+  try {
+    generation = assertRefreshAllowed(home, now())
+    credentials = await readManagedCredentials(home)
+    checkGeneration(home, generation)
+  } catch (error) { return degrade(error instanceof AuthFailure ? error : undefined) }
+  if (!credentials?.state.refreshToken) return degrade()
   const { state, source } = credentials
 
   // Не передаём агенту файл с посторонним token_uri даже при свежем access token.
-  if (source === 'acp' && credentials.trustedTokenUri && isTokenUsable(state, now())) {
+  if (!deps.forceRefresh && source === 'acp' && credentials.trustedTokenUri && isTokenUsable(state, now())) {
     try {
-      const existingSettings = await readJsonSafe(settingsPath)
+      const existingSettings = readSettings(settingsPath)
       const hasAuthType = isRecord(existingSettings) && isRecord(existingSettings.auth) && existingSettings.auth.type === ACP_AUTH_TYPE
       if (!hasAuthType) {
         const merged = isRecord(existingSettings)
           ? { ...existingSettings, auth: { ...(isRecord(existingSettings.auth) ? existingSettings.auth : {}), ...buildAcpSettingsDocument().auth } }
           : buildAcpSettingsDocument()
-        await writeAtomicJson(settingsPath, merged, 0o600)
+        checkGeneration(home, generation)
+        writeAtomicJsonSync(settingsPath, merged, 0o600)
       }
+      // Для единого agy CLI в изолированном профиле создаём отсутствующий файловый токен без перезаписи существующего.
+      const cliTokenFile = cliTokenPathFor(home)
+      if (state.accessToken && !existsSync(cliTokenFile)) {
+        const expiresAt = state.expiry ? Date.parse(state.expiry) : Number.NaN
+        checkGeneration(home, generation)
+        writeAtomicJsonSync(cliTokenFile, {
+          token: {
+            access_token: state.accessToken,
+            refresh_token: state.refreshToken,
+            ...(Number.isFinite(expiresAt) ? { expiry_date: expiresAt, expiry: new Date(expiresAt).toISOString() } : {}),
+          },
+        }, 0o600)
+      }
+      checkGeneration(home, generation)
       return { ...base, ready: true, status: 'existing', settingsWritten: !hasAuthType }
     } catch (error) {
-      return degrade(`Не удалось записать settings.json: ${error instanceof Error ? error.message : String(error)}`, false)
+      return degrade(error instanceof AuthFailure ? error : undefined)
     }
   }
 
@@ -485,9 +551,9 @@ export async function ensureAcpCredentials(deps: EnsureAcpCredentialsDeps): Prom
   let refreshed: TokenSet
   try {
     client = managedRefreshClient(credentials, deps.env)
-    refreshed = await refreshAccessToken({ refreshToken: credentials.state.refreshToken, client, fetchImpl: deps.fetchImpl, now })
+    refreshed = await refreshManaged(home, generation, credentials, deps)
   } catch (error) {
-    return degrade(`Не удалось обновить access token: ${error instanceof Error ? error.message : String(error)}`, false)
+    return degrade(error instanceof AuthFailure ? error : undefined)
   }
 
   let projectId = credentials.projectId
@@ -500,18 +566,30 @@ export async function ensureAcpCredentials(deps: EnsureAcpCredentialsDeps): Prom
   }
 
   try {
+    const nextRefreshToken = refreshed.refreshToken ?? credentials.state.refreshToken
     await writeAcpCredentialFiles(
       home,
       client,
       {
         accessToken: refreshed.accessToken,
-        refreshToken: refreshed.refreshToken ?? credentials.state.refreshToken,
+        refreshToken: nextRefreshToken,
         ...(refreshed.expiresAt === undefined ? {} : { expiry: new Date(refreshed.expiresAt).toISOString() }),
       },
-      projectId,
+      projectId, generation,
     )
+    // При source === 'cli' (импорт) исходный файл CLI строго read-only; при source === 'acp' синхронизируем оба файла профиля.
+    if (source === 'acp') {
+      checkGeneration(home, generation)
+      writeAtomicJsonSync(cliTokenPathFor(home), {
+        token: {
+          access_token: refreshed.accessToken,
+          refresh_token: nextRefreshToken,
+          ...(refreshed.expiresAt === undefined ? {} : { expiry_date: refreshed.expiresAt, expiry: new Date(refreshed.expiresAt).toISOString() }),
+        },
+      }, 0o600)
+    }
     return { ...base, ready: true, status: source === 'acp' ? 'refreshed' : 'imported', settingsWritten: true }
   } catch (error) {
-    return degrade(`Не удалось записать acp_token.json: ${error instanceof Error ? error.message : String(error)}`, false)
+    return degrade(error instanceof AuthFailure ? error : undefined)
   }
 }

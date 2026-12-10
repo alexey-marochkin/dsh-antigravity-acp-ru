@@ -87,11 +87,11 @@ export function selectionNeedsUpdate(
   effort?: { toString(): string },
 ): boolean {
   const modelSelector = findModelSelector(configOptions)
-  if (!modelSelector || modelSelector.currentValue !== model) return true
+  if (!modelSelector || !modelSelector.options.some(opt => opt.value === model) || modelSelector.currentValue !== model) return true
   const requestedEffort = normalizeEffort(effort)
   if (requestedEffort !== undefined) {
     const thoughtSelector = findThoughtLevelSelector(configOptions)
-    if (!thoughtSelector || thoughtSelector.currentValue !== requestedEffort) return true
+    if (!thoughtSelector || !thoughtSelector.options.some(opt => opt.value === requestedEffort) || thoughtSelector.currentValue !== requestedEffort) return true
   }
   return false
 }
@@ -117,6 +117,10 @@ export async function applySessionSelection(input: {
     throw new LlmError('Сессия ACP не объявила селектор конфигурации model — невозможно выбрать модель', AGY_ROUTING_ERROR.NO_MODEL_SELECTOR)
   }
 
+  if (!modelSelector.options.some(opt => opt.value === input.model)) {
+    throw new LlmError(`Модель «${input.model}» недоступна в этой сессии ACP. Выберите другую модель в этом же чате.`, AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH)
+  }
+
   // 1. Выбор модели (пропускаем лишний запрос, если текущее значение уже совпадает).
   if (modelSelector.currentValue !== input.model) {
     const resp = await input.link.setConfigOption(
@@ -128,9 +132,9 @@ export async function applySessionSelection(input: {
       input.onConfigOptions?.(latestOptions)
     }
     const confirmed = findModelSelector(latestOptions)?.currentValue
-    if (confirmed !== undefined && confirmed !== input.model) {
+    if (confirmed !== input.model) {
       throw new LlmError(
-        `Агент ACP не подтвердил выбранную модель (запрошено=${input.model}, фактически=${confirmed})`,
+        `ACP не подтвердил модель «${input.model}». Выберите другую модель в этом же чате.`,
         AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH,
       )
     }
@@ -162,6 +166,9 @@ export async function applySessionSelection(input: {
         latestOptions = resp.configOptions
         input.onConfigOptions?.(latestOptions)
       }
+      if (findThoughtLevelSelector(resp.configOptions)?.currentValue !== requestedEffort) {
+        throw new LlmError(`ACP не подтвердил уровень рассуждений «${requestedEffort}».`, AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED)
+      }
     }
   }
 
@@ -187,6 +194,7 @@ export async function applyAgentMode(input: {
     await input.link.setMode({ sessionId: input.sessionId, modeId: mode }, { signal: input.signal })
     input.log?.info(`antigravity-acp: установлен режим сессии ${mode} session=${input.sessionId}`)
   } catch (error) {
+    if (error instanceof LlmError && error.code === 'AGY_ACCOUNT_AUTH_REQUIRED') throw error
     input.log?.warn(`antigravity-acp: ошибка session/set_mode (mode=${mode})`, error)
   }
 }

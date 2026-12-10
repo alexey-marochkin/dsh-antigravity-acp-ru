@@ -1,16 +1,21 @@
 /**
  * 设置页「连接与高级」标签：可视化编辑全部热更新配置项
- * （proxyUrl、agentMode、agyCliPath、cliQuotaEnabled、resumeSessions、idleRecycleMs、cancelGraceMs）。
+ * （proxyUrl、agentMode、agyCliPath、resumeSessions、idleRecycleMs、cancelGraceMs）。
  */
 import React from 'react'
-import { Field, SwitchRow, TextInput } from 'dsh-provider-ui'
+import { Field, SegmentedControl, SwitchRow, TextInput } from 'dsh-provider-ui'
+import { normalizeAcpBackend } from '../../shared/rpc-contract.js'
+import type { AcpBackendOption } from '../../shared/rpc-contract.js'
 import type { TranslateFn } from '../i18n.js'
 
+export type AcpBackendDraft = AcpBackendOption
+export { normalizeAcpBackend }
+
 export interface AdvancedSettingsDraft {
+  acpBackend: AcpBackendDraft
   proxyUrl: string
   agentMode: string
   agyCliPath: string
-  cliQuotaEnabled: boolean
   resumeSessions: boolean
   idleRecycleMs: string
   cancelGraceMs: string
@@ -24,10 +29,10 @@ export function extractAdvancedSettings(value: Record<string, unknown> | undefin
     ? String(Math.trunc(value.cancelGraceMs))
     : '30000'
   return {
+    acpBackend: normalizeAcpBackend(value?.acpBackend),
     proxyUrl: typeof value?.proxyUrl === 'string' ? value.proxyUrl : '',
     agentMode: typeof value?.agentMode === 'string' ? value.agentMode : '',
     agyCliPath: typeof value?.agyCliPath === 'string' ? value.agyCliPath : '',
-    cliQuotaEnabled: value?.cliQuotaEnabled === true,
     resumeSessions: value?.resumeSessions !== false,
     idleRecycleMs: idleRaw,
     cancelGraceMs: graceRaw,
@@ -36,10 +41,10 @@ export function extractAdvancedSettings(value: Record<string, unknown> | undefin
 
 export function sameAdvancedSettings(a: AdvancedSettingsDraft, b: AdvancedSettingsDraft): boolean {
   return (
-    a.proxyUrl.trim() === b.proxyUrl.trim()
+    a.acpBackend === b.acpBackend
+    && a.proxyUrl.trim() === b.proxyUrl.trim()
     && a.agentMode.trim() === b.agentMode.trim()
     && a.agyCliPath.trim() === b.agyCliPath.trim()
-    && a.cliQuotaEnabled === b.cliQuotaEnabled
     && a.resumeSessions === b.resumeSessions
     && a.idleRecycleMs.trim() === b.idleRecycleMs.trim()
     && a.cancelGraceMs.trim() === b.cancelGraceMs.trim()
@@ -72,6 +77,22 @@ export function AdvancedTab({
     <div style={{ display: 'grid', gap: '12px' }}>
       <span className="dpui-muted">{t('advanced.hint')}</span>
 
+      <Field
+        label={t('advanced.acpBackend.label')}
+        description={t(`advanced.acpBackend.desc.${draft.acpBackend}`)}
+      >
+        <SegmentedControl<AcpBackendDraft>
+          ariaLabel={t('advanced.acpBackend.label')}
+          value={draft.acpBackend}
+          onChange={(acpBackend) => onChange({ ...draft, acpBackend })}
+          options={[
+            { value: 'auto', label: t('advanced.acpBackend.auto'), disabled },
+            { value: 'standalone', label: t('advanced.acpBackend.standalone'), disabled },
+            { value: 'cli', label: t('advanced.acpBackend.cli'), disabled },
+          ]}
+        />
+      </Field>
+
       <Field label={t('advanced.proxyUrl.label')} description={t('advanced.proxyUrl.desc')}>
         <TextInput
           type="text"
@@ -101,14 +122,6 @@ export function AdvancedTab({
           onChange={(e) => onChange({ ...draft, agyCliPath: e.target.value })}
         />
       </Field>
-
-      <SwitchRow
-        label={t('advanced.cliQuotaEnabled.label')}
-        description={t('advanced.cliQuotaEnabled.desc')}
-        checked={draft.cliQuotaEnabled}
-        disabled={disabled}
-        onChange={(checked) => onChange({ ...draft, cliQuotaEnabled: checked })}
-      />
 
       <SwitchRow
         label={t('advanced.resumeSessions.label')}

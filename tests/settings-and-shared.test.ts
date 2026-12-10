@@ -15,6 +15,7 @@ import {
   PACKAGE_NAME,
   REMOTE_SERVICE_NAME,
   matchSettingsNamespace,
+  normalizeAcpBackend,
   parseAccountIdRequest,
   parseImportRefreshTokenRequest,
   parseReadQuotaRequest,
@@ -27,17 +28,22 @@ describe('v1.0 settings schema & shared contracts', () => {
     const parsed = Config({ hiddenModels: ['model-a'], cliQuotaEnabled: false })
     const live = liveHostConfig(parsed)
     expect(live.hiddenModels).toEqual(['model-a'])
-    expect(live.cliQuotaEnabled).toBe(false)
+    expect(live.acpBackend).toBe('auto')
+    expect(live).not.toHaveProperty('cliQuotaEnabled')
     expect(live.resumeSessions).toBe(true)
 
-    const next = Config({ hiddenModels: ['model-b'], cliQuotaEnabled: true })
-    for (const key of ['hiddenModels', 'cliQuotaEnabled'] as const) {
-      if (isVolatile(parsed[key]) && isVolatile(next[key])) {
-        updateVolatile(parsed[key], next[key])
-      }
+    const next = Config({ hiddenModels: ['model-b'], acpBackend: 'cli', cliQuotaEnabled: true })
+    if (isVolatile(parsed.hiddenModels) && isVolatile(next.hiddenModels)) {
+      updateVolatile(parsed.hiddenModels, next.hiddenModels)
+    }
+    if (isVolatile(parsed.acpBackend) && isVolatile(next.acpBackend)) {
+      updateVolatile(parsed.acpBackend, next.acpBackend)
     }
     expect(live.hiddenModels).toEqual(['model-b'])
-    expect(live.cliQuotaEnabled).toBe(true)
+    expect(live.acpBackend).toBe('cli')
+    expect(LIVE_SETTING_KEYS).toContain('acpBackend')
+    expect(liveHostConfig(next)).not.toHaveProperty('cliQuotaEnabled')
+    expect(LIVE_SETTING_KEYS).not.toContain('cliQuotaEnabled')
     expect(LIVE_SETTING_KEYS).not.toContain('proxyBypass')
     expect(LIVE_SETTING_KEYS).not.toContain('modelOverrides')
   })
@@ -170,5 +176,10 @@ describe('v1.0 settings schema & shared contracts', () => {
     expect(matchSettingsNamespace([{ ns: 'include:llm-antigravity-acp', revision: 2 }])?.ns).toBe('include:llm-antigravity-acp')
     expect(matchSettingsNamespace([{ ns: 'llm-antigravity-acp', revision: 1 }])?.ns).toBe('llm-antigravity-acp')
     expect(matchSettingsNamespace([{ ns: 'custom:row', plugin: PACKAGE_NAME, revision: 3 }])?.ns).toBe('custom:row')
+
+    expect(normalizeAcpBackend(undefined)).toBe('auto')
+    expect(normalizeAcpBackend('invalid')).toBe('auto')
+    expect(normalizeAcpBackend('standalone')).toBe('standalone')
+    expect(normalizeAcpBackend('cli')).toBe('cli')
   })
 })

@@ -4,8 +4,8 @@
  * 原则：
  * - 动态发现本机已安装的 `agy` CLI 与已有登录态（仅限插件管理的隔离账号目录）；
  * - 严格只读用户真实凭据与真实账号目录，绝不修改或删除用户的真实文件；
- * - 本机有真实二进制与凭据时默认启用实机测试；无凭据环境（如 GitHub Actions CI）自动 skip，
- *   除非显式设置 `AGY_REAL_ACP=1`（强制运行）。
+ * - Обычный прогон не обнаруживает рабочие аккаунты и не запускает официальный CLI.
+ *   Для живого теста требуется явный AGY_REAL_ACP=1.
  */
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
@@ -41,7 +41,7 @@ export function findRealAgyBin(): string | undefined {
 
 export function discoverRealAccounts(): RealAccountProbe[] {
   const accounts: RealAccountProbe[] = []
-  if (process.env.AGY_REAL_ACP === '0') return accounts
+  if (process.env.AGY_REAL_ACP !== '1') return accounts
   try {
     const file = loadAccountsFile(resolveAccountsDir())
     for (const row of file.accounts) {
@@ -67,15 +67,8 @@ export const REAL_ACCOUNTS = discoverRealAccounts()
 export const REAL_READY_ACCOUNTS = REAL_ACCOUNTS.filter((a) => a.hasCliToken || a.hasAcpToken)
 export const REAL_CLI_TOKEN_ACCOUNTS = REAL_ACCOUNTS.filter((a) => a.hasCliToken)
 
-/**
- * 本机具备真实二进制与真实凭据时默认运行实机测试；
- * CI 环境无凭据自动跳过，`AGY_REAL_ACP=0` 可显式关闭，`AGY_REAL_ACP=1` 强制开启。
- */
-export const REAL_TESTS_ENABLED = process.env.AGY_REAL_ACP === '0'
-  ? false
-  : process.env.AGY_REAL_ACP === '1'
-    ? true
-    : process.env.CI !== 'true' && REAL_AGY_BIN !== undefined && REAL_READY_ACCOUNTS.length > 0
+// Установка CLI или наличие профиля не означают согласия на живой тест.
+export const REAL_TESTS_ENABLED = process.env.AGY_REAL_ACP === '1'
 
 export function createRealProxiedFetch(): ManagedFetch {
   return createLiveProxiedFetch(() => resolveHttpsProxy(undefined))

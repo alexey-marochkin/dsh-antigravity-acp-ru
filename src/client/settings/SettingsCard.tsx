@@ -105,19 +105,23 @@ export function AntigravitySettingsCard({
     }
   }, [remote, t])
 
+  const catalogGeneration = React.useRef(0)
+  const [catalogError, setCatalogError] = React.useState<string>()
   const loadModels = React.useCallback(async (force = false) => {
+    const generation = ++catalogGeneration.current
+    setCatalogError(undefined)
     setRefreshingModels(true)
     try {
       const result = await api.listModels(force)
-      if (!alive.current) return
+      if (!alive.current || catalogGeneration.current !== generation) return
       setModels(result.models)
-      if (result.status === 'error' && result.message) {
-        setStatus({ kind: 'error', text: result.message })
-      }
+      if (result.status === 'error') setCatalogError(result.message)
     } catch (error) {
-      if (alive.current) setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+      if (alive.current && catalogGeneration.current === generation) {
+        setCatalogError(error instanceof Error ? error.message : String(error))
+      }
     } finally {
-      if (alive.current) setRefreshingModels(false)
+      if (alive.current && catalogGeneration.current === generation) setRefreshingModels(false)
     }
   }, [api])
 
@@ -128,6 +132,7 @@ export function AntigravitySettingsCard({
       if (isMatchingNamespaceId(ns, matchedNsRef.current)) void loadSettings()
     })
     const offAccount = api.subscribeAccountChanged(() => {
+      setModels([])
       void loadModels(false)
     })
     return () => {
@@ -186,6 +191,9 @@ export function AntigravitySettingsCard({
   const saveAdvanced = () => {
     if (!advDirty || !advValid || idleParsed === undefined || graceParsed === undefined) return
     const ops: Array<{ op: 'set'; path: string[]; value: unknown }> = []
+    if (advDraft.acpBackend !== advBaseline.acpBackend) {
+      ops.push({ op: 'set', path: ['acpBackend'], value: advDraft.acpBackend })
+    }
     if (advDraft.proxyUrl.trim() !== advBaseline.proxyUrl.trim()) {
       ops.push({ op: 'set', path: ['proxyUrl'], value: advDraft.proxyUrl.trim() })
     }
@@ -194,9 +202,6 @@ export function AntigravitySettingsCard({
     }
     if (advDraft.agyCliPath.trim() !== advBaseline.agyCliPath.trim()) {
       ops.push({ op: 'set', path: ['agyCliPath'], value: advDraft.agyCliPath.trim() })
-    }
-    if (advDraft.cliQuotaEnabled !== advBaseline.cliQuotaEnabled) {
-      ops.push({ op: 'set', path: ['cliQuotaEnabled'], value: advDraft.cliQuotaEnabled })
     }
     if (advDraft.resumeSessions !== advBaseline.resumeSessions) {
       ops.push({ op: 'set', path: ['resumeSessions'], value: advDraft.resumeSessions })
@@ -209,10 +214,10 @@ export function AntigravitySettingsCard({
     }
     if (ops.length === 0) return
     const normalized: AdvancedSettingsDraft = {
+      acpBackend: advDraft.acpBackend,
       proxyUrl: advDraft.proxyUrl.trim(),
       agentMode: advDraft.agentMode.trim(),
       agyCliPath: advDraft.agyCliPath.trim(),
-      cliQuotaEnabled: advDraft.cliQuotaEnabled,
       resumeSessions: advDraft.resumeSessions,
       idleRecycleMs: String(idleParsed),
       cancelGraceMs: String(graceParsed),
@@ -221,9 +226,6 @@ export function AntigravitySettingsCard({
       advBaselineRef.current = normalized
       setAdvBaseline(normalized)
       setAdvDraft(normalized)
-      if (normalized.cliQuotaEnabled !== advBaseline.cliQuotaEnabled) {
-        api.notifyAccountChanged()
-      }
     })
   }
 
@@ -238,7 +240,7 @@ export function AntigravitySettingsCard({
           id: 'account',
           label: t('settings.tab.account'),
           keepMounted: true,
-          content: <AccountsTab api={api} active={tab === 'account'} t={t} localize={localize} />,
+          content: <AccountsTab api={api} backend={advBaseline.acpBackend} active={tab === 'account'} t={t} localize={localize} />,
         },
         {
           id: 'models',
@@ -247,6 +249,7 @@ export function AntigravitySettingsCard({
           content: (
             <>
               {status ? <Notice kind={status.kind}>{localize(status.text)}</Notice> : null}
+              {catalogError ? <Notice kind="error">{localize(catalogError)}</Notice> : null}
               <ModelsTab
                 models={models}
                 hiddenModels={draft}

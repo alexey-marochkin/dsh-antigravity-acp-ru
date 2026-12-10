@@ -33,21 +33,8 @@ const EXACT: Record<string, string> = {
   '官方 CLI 登录态里没有可用 token，请先在 Antigravity 登录':
     'Данные входа этой карточки недействительны. Нажмите «Войти заново».',
 
-  // src/runtime/agy-cli.ts — ошибки CLI-каналов (квота / credits / модели)
-  'agy models 输出里没有模型': 'В выводе agy models нет моделей',
-  'agy /usage 未返回成功的本地额度报告': 'agy /usage не вернул успешный локальный отчёт о квоте',
-  'agy /usage 输出不是合法 JSON': 'Вывод agy /usage не является корректным JSON',
-  'agy /credits 未返回成功的本地余额报告': 'agy /credits не вернул успешный локальный отчёт о балансе',
-  'agy /credits 缺少有效的 remaining_credits 非负整数':
-    'agy /credits не вернул корректное неотрицательное целое remaining_credits',
-  '官方 CLI 未提供此账户的 AI Credits 信息': 'Официальный CLI не предоставил сведения об AI Credits для этого аккаунта',
-  '当前官方 CLI 不支持无头 /credits 查询': 'Текущий официальный CLI не поддерживает headless-запрос /credits',
-  'agy /credits 输出不是合法 JSON': 'Вывод agy /credits не является корректным JSON',
-
   // src/remote/service.ts — RPC-слой квоты
   '账号不存在或已删除': 'Аккаунт не существует или был удалён',
-  '已开启 cliQuotaEnabled 但找不到 agy CLI：请配置 agyCliPath 或关闭该开关（不回落 HTTP）':
-    'Включён cliQuotaEnabled, но agy CLI не найден: укажите agyCliPath или отключите переключатель (без запасного HTTP-пути)',
 
   // src/accounts/manager.ts — состояния входа / импорта / аккаунтов
   '请输入有效的 refresh_token': 'Введите корректный refresh_token',
@@ -139,20 +126,6 @@ const PATTERNS: TemplateRule[] = [
   { re: /^(.+?) 请求在完成前被中止$/, render: (m) => `Запрос ${m[1]} был прерван до завершения` },
   { re: /^(.+?) 失败（HTTP (\d+)）$/, render: (m) => `${m[1]} не удался (HTTP ${m[2]})` },
 
-  // src/runtime/agy-cli.ts
-  { re: /^agy models 退出码 (\d+)：(.*)$/, render: (m) => `agy models завершился с кодом ${m[1]}: ${m[2]}` },
-  { re: /^agy \/usage 退出码 (\d+)：(.*)$/, render: (m) => `agy /usage завершился с кодом ${m[1]}: ${m[2]}` },
-  { re: /^agy \/usage 退出码 (\d+)$/, render: (m) => `agy /usage завершился с кодом ${m[1]}` },
-  { re: /^agy \/credits 退出码 (\d+)：(.*)$/, render: (m) => `agy /credits завершился с кодом ${m[1]}: ${m[2]}` },
-  { re: /^agy \/credits 退出码 (\d+)$/, render: (m) => `agy /credits завершился с кодом ${m[1]}` },
-  {
-    re: /^官方 agy CLI 无法完成登录态刷新（等待登录超时）：登录已失效，或当前网络\/代理无法访问 Google；请先检查出网代理，再重新登录 Antigravity 账号$/,
-    render: () => 'Официальный agy CLI не смог обновить сессию (таймаут ожидания входа): сессия недействительна, либо сеть/прокси не может связаться с Google; проверьте исходящий прокси и войдите в Antigravity заново',
-  },
-  {
-    re: /^官方 agy CLI 无法完成登录态刷新（退出码 (\d+)）：登录已失效，或当前网络\/代理无法访问 Google；请先检查出网代理，再重新登录 Antigravity 账号$/,
-    render: (m) => `Официальный agy CLI не смог обновить сессию (код выхода ${m[1]}): сессия недействительна, либо сеть/прокси не может связаться с Google; проверьте исходящий прокси и войдите в Antigravity заново`,
-  },
 
   // src/accounts/manager.ts
   { re: /^无法启动本机授权回调监听：(.*)$/, render: (m) => `Не удалось запустить локальный слушатель обратного вызова OAuth: ${m[1]}` },

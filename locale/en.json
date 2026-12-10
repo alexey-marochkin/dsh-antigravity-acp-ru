@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Antigravity ACP",
-    "description": "Connects Google's official Antigravity ACP agent to DeepSeek Harness with shared per-account processes, concurrent MCP tool bridging, native thought-level selection, multi-account management, and live quota views."
+    "description": "Connects Google's official Antigravity ACP agent to DeepSeek Harness with shared per-account processes, concurrent MCP tool bridging, an ACP model catalog, native thought-level selection, multi-account management, and Cloud Code Assist quota views."
   }
 }

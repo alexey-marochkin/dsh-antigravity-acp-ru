@@ -18,8 +18,6 @@ describe('host-message localizer', () => {
   })
 
   it('сохраняет динамические детали в шаблонах', () => {
-    expect(localizeHostMessage('agy /usage 退出码 1：some stderr tail', 'ru'))
-      .toBe('agy /usage завершился с кодом 1: some stderr tail')
     expect(localizeHostMessage('已删除账号「Work」', 'ru')).toBe('Аккаунт «Work» удалён')
   })
 

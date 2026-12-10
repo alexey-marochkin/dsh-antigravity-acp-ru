@@ -23,8 +23,6 @@ import {
 import type { ContentBlock, GenerateOptions, RequestMessage, ToolCallBlock, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { ResolvedAccount } from '../src/accounts/types.js'
 import { AcpRuntimeManager } from '../src/runtime/acp-runtime.js'
-import { createSubprocessCliRun, fetchAgyModels } from '../src/runtime/agy-cli.js'
-import { resolveHttpsProxy } from '../src/runtime/proxy.js'
 import { AntigravityAcpAdapter } from '../src/session/adapter.js'
 import { CatalogStore } from '../src/session/catalog-store.js'
 import { createFileSessionStore, readSessionMap } from '../src/session/session-store.js'
@@ -62,7 +60,6 @@ async function createRealStack(initialAccount: ResolvedAccount, cancelGraceMs = 
   dirs.push(cacheDir)
   const { runtime: subprocess, killAll } = createRealSubprocessRuntime()
   const realFetch = createRealProxiedFetch()
-  const cliRun = createSubprocessCliRun(subprocess, () => resolveHttpsProxy(undefined))
   const logs: string[] = []
   const log = {
     info: (m: string) => { logs.push(m) },
@@ -75,8 +72,8 @@ async function createRealStack(initialAccount: ResolvedAccount, cancelGraceMs = 
   const catalog = new CatalogStore({
     cacheDir,
     acpVersion: '1.4.0',
-    loadCliModels: () => fetchAgyModels(cliRun, REAL_AGY_BIN!, currentAccount.dir),
   })
+  catalog.selectAccount(currentAccount)
   const sessionStore = createFileSessionStore(cacheDir)
   const runtime = new AcpRuntimeManager({
     subprocess,
@@ -122,6 +119,7 @@ async function createRealStack(initialAccount: ResolvedAccount, cancelGraceMs = 
     logs,
     async setAccount(next: ResolvedAccount) {
       currentAccount = next
+      catalog.selectAccount(next)
       await runtime.retireIfAccountChanged()
     },
   }
@@ -175,15 +173,7 @@ describe.skipIf(!REAL_TESTS_ENABLED || REAL_READY_ACCOUNTS.length === 0)('v1.0 r
 
   it('isolates per-model thought_level, prevents defaultEffort pollution, and hot-switches effort in-place on reuse & resume without replay', async () => {
     const stack = await createRealStack(toResolvedAccount(REAL_READY_ACCOUNTS[0]!))
-    await stack.catalog.refreshCliModels(true)
-
-    // 实机 CLI 目录：Neon 含 xhigh，Claude Sonnet 5.5 不含 xhigh，Orchestrator 无档位
-    const neonMeta = await stack.catalog.resolveModel('antigravity-acp', 'gemini-4-neon')
-    const claudeMeta = await stack.catalog.resolveModel('antigravity-acp', 'claude-sonnet-5-5')
-    const orchMeta = await stack.catalog.resolveModel('antigravity-acp', 'gemini-pro-orchestrator')
-    expect(neonMeta.reasoning?.efforts.map((e) => e.id.toString())).toContain('xhigh')
-    expect(claudeMeta.reasoning?.efforts.map((e) => e.id.toString())).not.toContain('xhigh')
-    expect(orchMeta.reasoning).toBeUndefined()
+    expect((await stack.adapter.discoverModels()).map(row => row.id)).toContain(MODEL)
 
     const sid = `real-effort-${Date.now()}` as GenerateOptions['sessionId']
     const u1 = createUserMessage({ content: [{ type: 'text', text: '记住暗号 ALPHA-99，只回两个字：记住' }], source: { kind: 'user' } })

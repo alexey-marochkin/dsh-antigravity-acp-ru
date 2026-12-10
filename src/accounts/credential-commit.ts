@@ -1,11 +1,66 @@
-import { copyFileSync, existsSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { ACP_HOME_SUBPATH, ACP_SETTINGS_FILENAME, ACP_TOKEN_FILENAME, CLI_TOKEN_SUBPATH } from '../auth/token-store.js'
+import { AUTH_GUARD_REL } from '../auth/refresh-guard.js'
 import { renameSyncWithRetry } from '../storage/atomic-json.js'
 import { isContainedDir } from './store.js'
 
 export const SETTINGS_REL = join(...ACP_HOME_SUBPATH, ACP_SETTINGS_FILENAME)
-const credentials = [SETTINGS_REL, join(...CLI_TOKEN_SUBPATH), join(...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME)]
+const nativeToken = join(...CLI_TOKEN_SUBPATH)
+const nativeSettings = join(dirname(nativeToken), 'settings.json')
+
+// Неполная или подменённая область CLI не считается пригодной для выбора аккаунта.
+export function resolveNativeCliHome(accountHome: string): string | undefined {
+  const home = join(accountHome, '.native-cli')
+  const token = join(home, nativeToken)
+  if (!isContainedDir(accountHome, token) || !isContainedDir(accountHome, join(home, nativeSettings))) {
+    throw new Error('Недопустимый путь профиля CLI.')
+  }
+  try { if (lstatSync(token).isFile()) return home }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error }
+  throw new Error('Некорректный файл входа CLI.')
+}
+
+// Транзакция включает только подтверждённые файлы авторизации. Не переносим probes, журнал, историю или standalone OAuth.
+export function publishNativeRelogin(base: string, accountHome: string, stage: string, files: readonly string[], commit: () => void): void {
+  const home = join(accountHome, '.native-cli')
+  const allowed = [nativeToken, nativeSettings]
+  const selected = new Set(files.map(rel => rel.replace(/[\\/]/g, '/')))
+  if (!selected.has(nativeToken.replace(/\\/g, '/')) || [...selected].some(rel => !allowed.some(x => x.replace(/\\/g, '/') === rel))) {
+    throw new Error('CLI не подтвердил известный формат файлов авторизации.')
+  }
+  if (!isContainedDir(base, stage) || !isContainedDir(base, home)) throw new Error('Недопустимый путь профиля CLI.')
+  const backupDir = mkdtempSync(join(base, '.native-backup-'))
+  const undo: Array<() => void> = []
+  let clean = true
+  try {
+    for (const [i, rel] of allowed.entries()) {
+      const from = join(stage, rel), to = join(home, rel), backup = join(backupDir, String(i))
+      if (!isContainedDir(base, to) || !isContainedDir(stage, from)) throw new Error('Недопустимый путь файла авторизации CLI.')
+      const hasNew = selected.has(rel.replace(/\\/g, '/'))
+      if (hasNew && (!lstatSync(from).isFile() || lstatSync(from).nlink !== 1)) throw new Error('Некорректный файл авторизации CLI.')
+      const hasOld = existsSync(to)
+      if (hasOld) {
+        if (!lstatSync(to).isFile()) throw new Error('Некорректный файл профиля CLI.')
+        copyFileSync(to, backup)
+      }
+      if (hasNew) {
+        mkdirSync(dirname(to), { recursive: true, mode: 0o700 })
+        chmodSync(from, 0o600)
+        renameSyncWithRetry(from, to)
+      } else if (hasOld) unlinkSync(to)
+      else continue
+      undo.push(() => { if (hasOld) renameSyncWithRetry(backup, to); else unlinkSync(to) })
+    }
+    commit()
+  } catch (error) {
+    for (const restore of undo.reverse()) { try { restore() } catch { clean = false } }
+    if (!clean) throw new Error('Не удалось полностью отменить замену профиля CLI. Резервные копии сохранены.')
+    throw error
+  } finally { if (clean) rmSync(backupDir, { recursive: true, force: true }) }
+}
+
+const credentials = [SETTINGS_REL, join(...CLI_TOKEN_SUBPATH), join(...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME), AUTH_GUARD_REL]
 
 // Заменяет только файлы входа. Если запись или обновление реестра не удастся, возвращает прежние файлы.
 export function publishRelogin(base: string, home: string, stage: string, commitRegistry: () => void): void {

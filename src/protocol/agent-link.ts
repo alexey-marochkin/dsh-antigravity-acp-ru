@@ -114,6 +114,8 @@ export interface AgentLinkHandlers {
 }
 
 export interface AgentLinkOptions {
+  /** Обрабатывает отказ авторизации без интерактивного входа и без повтора исходного RPC. */
+  onAuthRequired?: () => Promise<never>
   /** 已连接的 JSON-RPC 双向流（可来自子进程 stdio 或测试 fake）。 */
   stream: Stream
   /** initialize 时上报的客户端信息。 */
@@ -203,11 +205,14 @@ export class AgentLink {
   #requestTimeoutMs: number
   #handshakeTimeoutMs: number
   #authTimeoutMs: number
+  #onAuthRequired: AgentLinkOptions['onAuthRequired']
   #handlers: AgentLinkHandlers
   #closeTimeoutMs: number
   /** 无法路由的畸形帧只留痕并丢弃，不据此关闭链路（见 #route）。 */
   #onProtocolViolation: ((detail: string) => void) | undefined
   #closePromise?: Promise<void>
+  // Зафиксированная ошибка авторизации при перехвате интерактивного OAuth-потока сервера.
+  #interactiveAuthFailure?: Promise<never>
 
   #pending = new Map<JsonRpcId, PendingEntry>()
   #nextId = 1
@@ -228,6 +233,7 @@ export class AgentLink {
     this.#handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS
     this.#authTimeoutMs = options.authTimeoutMs ?? DEFAULT_AUTH_TIMEOUT_MS
     this.#handlers = options.handlers ?? {}
+    this.#onAuthRequired = options.onAuthRequired
     this.#closeTimeoutMs = options.closeTimeoutMs ?? 250
     this.#onProtocolViolation = options.handlers?.onProtocolViolation
   }
@@ -400,8 +406,14 @@ export class AgentLink {
     clearTimeout(entry.timer)
     const failure = (response as { error?: { code: number; message: string; data?: unknown } }).error
     if (failure) {
+      if (failure.code === -32000 && this.#onAuthRequired) {
+        void Promise.resolve().then(this.#onAuthRequired).catch(entry.reject)
+        return
+      }
       entry.reject(
-        new AgentLinkError(AGY_LINK_ERROR.AGENT_REFUSED, `Запрос ACP отклонён (${entry.method}): ${failure.message}`, {
+        new AgentLinkError(AGY_LINK_ERROR.AGENT_REFUSED, failure.code === -32000
+          ? 'ACP требует входа. Откройте Настройки → Antigravity ACP → Аккаунты → Войти заново. История чата сохранена.'
+          : `Запрос ACP отклонён (${entry.method}): ${failure.message}`, {
           jsonRpc: { code: failure.code, message: failure.message, data: failure.data },
         }),
       )
@@ -429,6 +441,9 @@ export class AgentLink {
 
   /** 发出一次请求并等待关联响应；超时同时发出协作式取消通知。 */
   async request<Response = unknown>(method: string, params: unknown, options: AgentLinkRequestOptions = {}): Promise<Response> {
+    if (this.#interactiveAuthFailure) {
+      return await this.#interactiveAuthFailure
+    }
     if (this.#closed) {
       throw new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, `Соединение ACP закрыто, невозможно отправить запрос ${method}`)
     }
@@ -713,6 +728,28 @@ export class AgentLink {
     return this.#closePromise
   }
 
+  // Немедленно прерывает запросы и закрывает ссылку при попытке ACP-сервера открыть браузерный OAuth.
+  abortForInteractiveAuth(): void {
+    if (this.#interactiveAuthFailure) return
+    this.#closed = true
+    const failure = this.#onAuthRequired
+      ? Promise.resolve().then(this.#onAuthRequired)
+      : Promise.reject(new AgentLinkError(
+        AGY_LINK_ERROR.AGENT_REFUSED,
+        'ACP требует входа. Откройте Настройки → Antigravity ACP → Аккаунты → Войти заново. История чата сохранена.',
+        { jsonRpc: { code: -32000, message: 'Authentication required' } },
+      ))
+    void failure.catch(() => undefined)
+    this.#interactiveAuthFailure = failure
+    const entries = [...this.#pending.values()]
+    this.#pending.clear()
+    for (const entry of entries) {
+      clearTimeout(entry.timer)
+      void failure.catch(entry.reject)
+    }
+    void this.close()
+  }
+
   async #closeBounded(): Promise<void> {
     this.#closed = true
     this.#rejectAllPending(new AgentLinkError(AGY_LINK_ERROR.LINK_CLOSED, 'Соединение ACP закрыто'))
@@ -792,7 +829,7 @@ export function officialAgentEnv(options: {
   homeDir?: string
   parent?: NodeJS.ProcessEnv
 }): NodeJS.ProcessEnv {
-  return buildSubprocessEnv(options)
+  return buildSubprocessEnv({ ...options, disableBrowser: true })
 }
 
 /** 经 ctx.subprocess 启动官方 ACP server（本文件不触碰 child_process）。 */
@@ -806,6 +843,7 @@ export function launchAcpAgent(
     proxy?: ProxySettings | undefined
     /** 隔离账号的 HOME；系统账号省略。 */
     homeDir?: string
+    nativeCliLogin?: boolean
     signal?: AbortSignal
   },
 ): SubprocessHandle {
@@ -817,8 +855,8 @@ export function launchAcpAgent(
   return subprocess.spawn({
     argv: [executable, ...(options.extraArgs ?? [])],
     cwd,
-    env: officialAgentEnv({ binaryDir, tmpDir: options.tmpDir, proxy: options.proxy, ...(options.homeDir ? { homeDir: options.homeDir } : {}) }),
-    stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 64 * 1024 } },
+    env: { ...officialAgentEnv({ binaryDir, tmpDir: options.tmpDir, proxy: options.proxy, ...(options.homeDir ? { homeDir: options.homeDir } : {}) }), ...(options.nativeCliLogin ? { AGY_UNIFIED_LOGIN: 'false' } : {}) },
+    stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
     graceMs: 5_000,
     signal: options.signal,
   })

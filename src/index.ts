@@ -21,9 +21,10 @@ import { OAUTH_AUTHORIZE_URL } from './auth/oauth-client.js'
 import { AntigravityRemoteService, registerAntigravityRemote } from './remote/service.js'
 import { AcpRuntimeManager } from './runtime/acp-runtime.js'
 import { installAgyCli } from './runtime/agy-cli-install.js'
-import { agyCliCandidates, createSubprocessCliRun, fetchAgyModels } from './runtime/agy-cli.js'
-import { DEFAULT_ACP_SERVER_VERSION, resolveCacheDir } from './runtime/binary.js'
-import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js'
+import { agyCliCandidates } from './runtime/agy-cli.js'
+import { DEFAULT_ACP_SERVER_VERSION, ensureAgentBinary, isAgyCliExecutable, resolveCacheDir } from './runtime/binary.js'
+import { runNativeRelogin } from './runtime/native-relogin.js'
+import { createLiveProxiedFetch, resolveHttpsProxy, resolveProxy } from './runtime/proxy.js'
 import { redactSensitiveText } from './runtime/redact.js'
 import { AntigravityAcpAdapter, AGY_PROVIDER_ID } from './session/adapter.js'
 import { CatalogStore } from './session/catalog-store.js'
@@ -88,11 +89,6 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   const findCli = (): string | undefined =>
     agyCliCandidates(process.env, homedir(), config.agyCliPath).find((candidate) => existsSync(candidate))
 
-  const cliRun = createSubprocessCliRun(
-    ctx.subprocess,
-    () => (config.proxyUrl ? { url: config.proxyUrl } : undefined),
-  )
-
   const notifyCatalogChanged = (): void => {
     try {
       (ctx as unknown as { emit(event: string, ...args: unknown[]): void }).emit('llm/models-updated', AGY_PROVIDER_ID)
@@ -105,12 +101,33 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   let catalogRef: CatalogStore | undefined
   let adapterRef: AntigravityAcpAdapter | undefined
 
+  // Не смешиваем модели и идентификаторы сессий явно выбранного CLI со standalone.
+  const scopedAccount = (account: { id: string; revision: number } | undefined) => account &&
+    ({ ...account, id: config.acpBackend === 'cli' ? `${account.id}::cli` : account.id })
+
   const accounts = new AccountsManager({
     baseDir: resolveAccountsDir(),
     fetchImpl: pluginFetch,
     openBrowser: (url) => openOAuthBrowser(ctx.subprocess, url),
+    resolveNativeRelogin: async () => {
+      const selection = () => JSON.stringify([config.acpBackend, config.binaryPath, config.agyCliPath, config.acpVersion, config.proxyUrl])
+      const initial = selection()
+      const assertCurrent = () => { if (selection() !== initial) throw new Error('Вариант запуска ACP изменился во время входа. Повторите вход для выбранного варианта.') }
+      const binary = await ensureAgentBinary({ backend: config.acpBackend, binaryPath: config.binaryPath, cliPath: config.agyCliPath, version: acpVersion })
+      assertCurrent()
+      if (!isAgyCliExecutable(binary.executablePath)) return undefined
+      return async ({ home, terminal, signal, onAuthUrl, onDiagnostic }) => {
+        assertCurrent()
+        const result = await runNativeRelogin({ executable: binary.executablePath, stageHome: home, subprocess: ctx.subprocess, terminal, signal, onAuthUrl, onDiagnostic,
+          proxy: resolveProxy(config.proxyUrl ? { url: config.proxyUrl } : undefined) })
+        return { ...result, assertCurrent }
+      }
+    },
+    onNativeConfirmed: (id, configOptions) => {
+      if (accounts.active()?.id === id) catalogRef?.observeConfigOptions(configOptions, { authoritative: false })
+    },
     onChange: () => {
-      catalogRef?.clearCliModels()
+      catalogRef?.selectAccount(scopedAccount(accounts.active()))
       notifyCatalogChanged()
       void runtimeRef?.retireIfAccountChanged().catch(() => undefined)
     },
@@ -124,17 +141,15 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     acpVersion,
     readHiddenModels: () => config.hiddenModels,
     canReadImages: () => attachmentStore !== undefined,
-    loadCliModels: async () => {
-      const cliPath = findCli()
-      if (!cliPath) return []
-      const account = accounts.active()
-      if (!account?.dir) return []
-      const rows = await fetchAgyModels(cliRun, cliPath, account.dir)
-      const latest = accounts.active()
-      return latest?.id === account.id && latest.revision === account.revision ? rows : []
-    },
     onCatalogChanged: notifyCatalogChanged,
   })
+  // Учитываем и смену активного аккаунта на диске другим экземпляром плагина.
+  const activeAccount = () => {
+    const account = accounts.active()
+    catalog.selectAccount(scopedAccount(account))
+    return account
+  }
+  activeAccount()
   catalogRef = catalog
 
   const sessionStore = createFileSessionStore(cacheDir, () => {
@@ -144,7 +159,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   const runtime = new AcpRuntimeManager({
     subprocess: ctx.subprocess,
     readConfig: () => config,
-    resolveAccount: () => accounts.active(),
+    resolveAccount: activeAccount,
     isLinkBusy: (link) => adapterRef?.isLinkBusy(link) ?? false,
     fetchImpl: pluginFetch,
     log,
@@ -155,7 +170,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     catalog,
     getLink: (handlers, signal) => runtime.getLink(handlers, signal),
     recycleLink: (link) => runtime.recycle(link),
-    resolveAccount: () => accounts.active(),
+    resolveAccount: () => scopedAccount(activeAccount()),
     isSeededSession: (dshSessionId) => {
       const sessions = ctx.get('sessions') as { get?(id: string): { header?: { isSeeded?: boolean } } | undefined } | undefined
       return sessions?.get?.(dshSessionId)?.header?.isSeeded === true
@@ -194,12 +209,13 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     })
   })
 
-  // 响应隐藏模型、代理地址与空闲回收时长等即时设置变更。
+  // 响应隐藏模型、ACP 后端类型、代理地址与空闲回收时长等即时设置变更。
   ctx.on('loader/volatile-update', (paths) => {
-    if (paths.some((path) => path[0] === 'hiddenModels')) {
+    if (paths.some((path) => path[0] === 'acpBackend')) activeAccount()
+    if (paths.some((path) => path[0] === 'hiddenModels' || path[0] === 'acpBackend')) {
       notifyCatalogChanged()
     }
-    if (paths.some((path) => path[0] === 'proxyUrl')) {
+    if (paths.some((path) => path[0] === 'proxyUrl' || path[0] === 'acpBackend' || path[0] === 'agyCliPath')) {
       void runtime.retireIfProxyChanged().catch(() => undefined)
     }
     if (paths.some((path) => path[0] === 'idleRecycleMs')) {
@@ -224,18 +240,21 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   ctx.plugin(AntigravityRemoteService, {
     accounts,
     deps: { fetchImpl: pluginFetch },
-    cliQuotaEnabled: () => config.cliQuotaEnabled === true,
-    resolveCli: () => {
-      const cliPath = findCli()
-      return cliPath ? { run: cliRun, cliPath } : undefined
+    isCliInstalled: () => Boolean(findCli()),
+    isTerminalLoginAvailable: () => {
+      if (process.platform !== 'win32' || config.acpBackend !== 'cli' || process.env.SESSIONNAME?.toLowerCase() === 'services') return false
+      const override = config.binaryPath?.trim()
+      const envPath = process.env.AGY_ACP_BIN?.trim()
+      const cli = override || (envPath && isAgyCliExecutable(envPath) ? envPath : findCli())
+      return Boolean(cli && isAgyCliExecutable(cli) && existsSync(cli))
     },
     listModels: async (force) => {
-      if (!accounts.active()) return { status: 'ok', models: [] }
+      if (!activeAccount()) return { status: 'ok', models: [] }
       try {
-        // При ручном обновлении запрашиваем сам ACP: каталог CLI может быть уже.
+        const generation = catalog.generation
         if (force) await adapter.discoverModels()
-        if (findCli()) await catalog.refreshCliModels(force)
         const models = await catalog.listAllModels(AGY_PROVIDER_ID)
+        if (generation !== catalog.generation) return { status: 'ok', models: [] }
         return {
           status: 'ok',
           models: models.map(({ id, name: modelName, inputModalities }) => ({
@@ -245,10 +264,12 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
           })),
         }
       } catch (error) {
+        const cached = await catalog.listAllModels(AGY_PROVIDER_ID)
+        const reason = redactSensitiveText(error instanceof Error ? error.message : String(error))
         return {
           status: 'error',
-          models: [],
-          message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+          models: cached.map(({ id, name, inputModalities }) => ({ id, name, ...(inputModalities ? { inputModalities } : {}) })),
+          message: cached.length ? `Показан последний каталог ACP. Обновить список не удалось: ${reason}` : reason,
         }
       }
     },

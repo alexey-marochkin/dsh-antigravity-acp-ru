@@ -20,7 +20,6 @@ import {
 import type {
   AccountIdRequest,
   AccountsResult,
-  CreditsSnapshot,
   ImportRefreshTokenRequest,
   InstallCliResult,
   ListModelsRequest,
@@ -32,8 +31,6 @@ import type {
 } from '../shared/rpc-contract.js'
 import { fetchManagedQuotaSnapshot, QUOTA_CACHE_MS, QuotaError } from '../auth/code-assist.js'
 import type { CodeAssistDeps } from '../auth/code-assist.js'
-import { fetchAgyCredits, fetchAgyUsage } from '../runtime/agy-cli.js'
-import type { CliRun } from '../runtime/agy-cli.js'
 import { redactSensitiveText } from '../runtime/redact.js'
 import type { AccountsManager } from '../accounts/manager.js'
 
@@ -84,8 +81,8 @@ export interface AntigravityRemoteOptions {
   listModels: (force: boolean) => Promise<ModelsResult>
   installCli: () => Promise<InstallCliResult>
   deps?: CodeAssistDeps
-  cliQuotaEnabled?: () => boolean
-  resolveCli?: () => { run: CliRun; cliPath: string } | undefined
+  isCliInstalled?: () => boolean
+  isTerminalLoginAvailable?: () => boolean
   log?: { info(message: string): void; warn(message: string, error?: unknown): void }
 }
 
@@ -93,8 +90,6 @@ interface QuotaCacheEntry {
   revision?: number
   quota?: QuotaSnapshot
   quotaAt?: number
-  credits?: CreditsSnapshot
-  creditsAt?: number
   inflight?: Promise<QuotaSnapshot>
   inflightForced?: boolean
 }
@@ -120,8 +115,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
       this._entries.clear()
       return
     }
-    this._entries.delete(`${accountId}:http`)
-    this._entries.delete(`${accountId}:cli`)
+    this._entries.delete(accountId)
   }
 
   /* ── 账号管理 RPC ────────────────────────────────────────────────── */
@@ -132,38 +126,39 @@ export class AntigravityRemoteService extends TypertRemoteService {
 
   async startAccountLogin(request?: StartLoginRequest): Promise<AccountsResult> {
     const parsed = parseStartLoginRequest(request)
+    if (parsed.terminal && !this._options.isTerminalLoginAvailable?.()) throw new Error('Вход через терминал недоступен. Выберите официальный CLI на хосте Windows с доступной интерактивной консолью.')
     const outcome = await this._options.accounts.startLogin(parsed)
-    return { ...outcome.snapshot, cliInstalled: this.hasCli(), message: outcome.message }
+    return { ...outcome.snapshot, ...this.loginCapabilities(), message: outcome.message }
   }
 
   async importAccountRefreshToken(request?: ImportRefreshTokenRequest): Promise<AccountsResult> {
     const parsed = parseImportRefreshTokenRequest(request)
     const outcome = await this._options.accounts.importRefreshToken(parsed)
-    return { ...outcome.snapshot, cliInstalled: this.hasCli(), message: outcome.message }
+    return { ...outcome.snapshot, ...this.loginCapabilities(), message: outcome.message }
   }
 
   async submitAccountCallback(request?: SubmitCallbackRequest): Promise<AccountsResult> {
     const parsed = parseSubmitCallbackRequest(request)
     const outcome = this._options.accounts.submitCallback(parsed.callbackUrl)
-    return { ...outcome.snapshot, cliInstalled: this.hasCli(), message: outcome.message }
+    return { ...outcome.snapshot, ...this.loginCapabilities(), message: outcome.message }
   }
 
   async cancelAccountLogin(): Promise<AccountsResult> {
     const outcome = await this._options.accounts.cancelLogin()
-    return { ...outcome.snapshot, cliInstalled: this.hasCli(), message: outcome.message }
+    return { ...outcome.snapshot, ...this.loginCapabilities(), message: outcome.message }
   }
 
   async activateAccount(request?: AccountIdRequest): Promise<AccountsResult> {
     const parsed = parseAccountIdRequest(request)
     const outcome = this._options.accounts.activate(parsed.id)
-    return { ...outcome.snapshot, cliInstalled: this.hasCli(), message: outcome.message }
+    return { ...outcome.snapshot, ...this.loginCapabilities(), message: outcome.message }
   }
 
   async removeAccount(request?: AccountIdRequest): Promise<AccountsResult> {
     const parsed = parseAccountIdRequest(request)
     const outcome = await this._options.accounts.remove(parsed.id)
     this.invalidateQuotaCache(parsed.id)
-    return { ...outcome.snapshot, cliInstalled: this.hasCli(), message: outcome.message }
+    return { ...outcome.snapshot, ...this.loginCapabilities(), message: outcome.message }
   }
 
   /* ── 模型与 CLI 安装 RPC ─────────────────────────────────────────── */
@@ -187,10 +182,8 @@ export class AntigravityRemoteService extends TypertRemoteService {
       status: 'error', updatedAt: new Date().toISOString(), groups: [],
       error: { code: 'token-missing', message: requestedId ? 'Аккаунт не найден.' : 'Добавьте аккаунт на вкладке «Аккаунты».' },
     }
-    const cliOn = this._options.cliQuotaEnabled?.() === true
     const force = parsed?.force === true
-    const key = `${account.id}:${cliOn ? 'cli' : 'http'}`
-    const entry = this.entryFor(key)
+    const entry = this.entryFor(account.id)
 
     while (entry.inflight) {
       const existing = entry.inflight
@@ -201,12 +194,9 @@ export class AntigravityRemoteService extends TypertRemoteService {
       await existing.catch(() => undefined)
     }
 
-    if (force) {
-      delete entry.quotaAt
-      delete entry.creditsAt
-    }
+    if (force) delete entry.quotaAt
 
-    const run = this.fetchQuotaForAccount(account, cliOn, entry, force)
+    const run = this.fetchQuotaForAccount(account, entry, force)
     entry.inflight = run
     entry.inflightForced = force
     try {
@@ -224,11 +214,14 @@ export class AntigravityRemoteService extends TypertRemoteService {
 
   private buildAccountsResult(message?: string): AccountsResult {
     const snap = this._options.accounts.snapshot()
-    return { ...snap, cliInstalled: this.hasCli(), ...(message ? { message } : {}) }
+    return { ...snap, ...this.loginCapabilities(), ...(message ? { message } : {}) }
   }
 
-  private hasCli(): boolean {
-    return this._options.resolveCli?.() !== undefined
+  private loginCapabilities() {
+    return {
+      cliInstalled: this._options.isCliInstalled?.() === true,
+      terminalLoginAvailable: this._options.isTerminalLoginAvailable?.() === true,
+    }
   }
 
   private entryFor(key: string): QuotaCacheEntry {
@@ -256,56 +249,22 @@ export class AntigravityRemoteService extends TypertRemoteService {
 
   private async fetchQuotaForAccount(
     account: { id: string; home: string; revision: number },
-    cliOn: boolean,
     entry: QuotaCacheEntry,
     force: boolean,
   ): Promise<QuotaSnapshot> {
-    const cli = cliOn ? this._options.resolveCli?.() : undefined
-    this._options.log?.info(
-      `antigravity-acp: запрос квоты (аккаунт=${account.id}, force=${force}, способ=${cliOn ? (cli ? 'cli' : 'cli-missing') : 'http'})`,
-    )
+    this._options.log?.info(`antigravity-acp: запрос квоты по HTTP (аккаунт=${account.id}, force=${force})`)
     try {
-      if (cliOn && !cli) {
-        throw new Error('Параметр cliQuotaEnabled включён, но agy CLI не найден: укажите agyCliPath или выключите этот параметр (перехода на HTTP нет)')
-      }
       const now = Date.now()
-      const sameRevision = entry.revision === account.revision
-      const quotaCached = !force && sameRevision && entry.quota !== undefined && entry.quotaAt !== undefined
-        && now - entry.quotaAt < QUOTA_CACHE_MS && entry.quota.status === 'ok'
-      const creditsCached = !force && sameRevision && entry.credits !== undefined && entry.creditsAt !== undefined
-        && now - entry.creditsAt < QUOTA_CACHE_MS && entry.credits.status !== 'error'
+      if (!force && entry.revision === account.revision && entry.quota?.status === 'ok'
+        && entry.quotaAt !== undefined && now - entry.quotaAt < QUOTA_CACHE_MS) return entry.quota
 
-      if (quotaCached && creditsCached) {
-        return { ...entry.quota!, credits: entry.credits }
-      }
-
-      const [freshQuota, freshCredits] = await Promise.all([
-        quotaCached
-          ? Promise.resolve(entry.quota!)
-          : cli
-            ? fetchAgyUsage(cli.run, cli.cliPath, account.home)
-            : fetchManagedQuotaSnapshot(account.home, this._options.deps),
-        creditsCached
-          ? Promise.resolve(entry.credits!)
-          : cli
-            ? fetchAgyCredits(cli.run, cli.cliPath, account.home)
-            : Promise.resolve<CreditsSnapshot>({
-                status: 'unavailable',
-                updatedAt: new Date(now).toISOString(),
-                error: { code: 'cli-disabled', message: 'Параметр cliQuotaEnabled выключен, AI Credits не запрашиваются' },
-              }),
-      ])
-
+      const quota = await fetchManagedQuotaSnapshot(account.home, this._options.deps)
       entry.revision = account.revision
-      entry.quota = freshQuota
-      if (freshQuota.status === 'error') delete entry.quotaAt
-      else if (!quotaCached) entry.quotaAt = now
-
-      entry.credits = freshCredits
-      if (freshCredits.status === 'error') delete entry.creditsAt
-      else if (!creditsCached) entry.creditsAt = now
-
-      return { ...freshQuota, credits: freshCredits }
+      entry.quota = { ...quota, credits: { status: 'unavailable', updatedAt: quota.updatedAt,
+        error: { code: 'cli-disabled', message: 'Баланс AI Credits недоступен: фоновый CLI не запускается.' } } }
+      if (quota.status === 'ok') entry.quotaAt = now
+      else delete entry.quotaAt
+      return entry.quota
     } catch (error) {
       const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
       this._options.log?.warn(`antigravity-acp: ошибка получения квоты (аккаунт=${account.id}): ${message}`)

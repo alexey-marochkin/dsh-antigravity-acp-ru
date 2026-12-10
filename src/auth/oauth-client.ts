@@ -11,6 +11,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import { ANTIGRAVITY_CLIENT_ID, ANTIGRAVITY_CLIENT_SECRET } from '@cortexkit/antigravity-auth-core'
+import { AuthFailure } from './refresh-guard.js'
 import { redactSensitiveText } from '../runtime/redact.js'
 
 export const OAUTH_AUTHORIZE_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
@@ -94,15 +95,9 @@ interface TokenPayload {
   error_description?: unknown
 }
 
-function describeTokenError(payload: TokenPayload, status: number): string {
-  const code = typeof payload.error === 'string'
-    ? payload.error
-    : payload.error && typeof payload.error === 'object' && 'status' in payload.error
-      ? String((payload.error as { status?: unknown }).status)
-      : undefined
-  const detail = typeof payload.error_description === 'string' ? payload.error_description : undefined
-  const parts = [code, detail].filter(Boolean).join(': ')
-  return redactSensitiveText(parts ? `Ошибка OAuth token endpoint (HTTP ${status}, ${parts})` : `Ошибка OAuth token endpoint (HTTP ${status})`)
+// Блокируем профиль только по структурированному отказу OAuth, а не по произвольному тексту.
+function tokenFailure(payload: TokenPayload | null, status: number): AuthFailure {
+  return new AuthFailure((status === 400 || status === 401) && payload?.error === 'invalid_grant' ? 'invalid_grant' : 'transient')
 }
 
 async function postTokenEndpoint(
@@ -121,21 +116,18 @@ async function postTokenEndpoint(
       body: body.toString(),
       signal: AbortSignal.timeout(timeoutMs),
     })
-  } catch (error) {
-    const message = error instanceof Error && error.name === 'TimeoutError'
-      ? `OAuth-запрос не завершился за ${Math.round(timeoutMs / 1000)} с; проверьте сеть или настройки прокси`
-      : redactSensitiveText(error instanceof Error ? error.message : String(error))
-    throw new Error(message)
+  } catch {
+    throw new AuthFailure('transient')
   }
   let payload: TokenPayload
   try {
     payload = (await response.json()) as TokenPayload
   } catch {
-    throw new Error(`Ответ OAuth token endpoint не является корректным JSON (HTTP ${response.status})`)
+    throw new AuthFailure('transient')
   }
-  if (!response.ok) throw new Error(describeTokenError(payload, response.status))
-  const accessToken = typeof payload.access_token === 'string' ? payload.access_token.trim() : ''
-  if (!accessToken) throw new Error('OAuth token endpoint не вернул access_token')
+  if (!response.ok) throw tokenFailure(payload, response.status)
+  const accessToken = typeof payload?.access_token === 'string' ? payload.access_token.trim() : ''
+  if (!accessToken) throw new AuthFailure('transient')
   const refreshToken = typeof payload.refresh_token === 'string' && payload.refresh_token.trim()
     ? payload.refresh_token.trim()
     : undefined

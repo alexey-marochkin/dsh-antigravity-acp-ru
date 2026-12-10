@@ -1,8 +1,3 @@
-/**
- * runtime/proxy、process-env、binary、agy-cli 测试：零 mock fetch / 零 mock undici。
- * 代理路由用真实本地 HTTP 服务器 + 真实 undici ProxyAgent 验证；
- * `agy models` 解析除离线断言外，实机环境也直跑真实 `agy models`。
- */
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
@@ -19,7 +14,7 @@ import {
   normalizeProxyUrl,
   resolveHttpsProxy,
 } from '../src/runtime/proxy.js'
-import { buildSubprocessEnv, isolatedHomeEnv } from '../src/runtime/process-env.js'
+import { buildSubprocessEnv, isolatedHomeEnv, resolveNoopBrowserCommand } from '../src/runtime/process-env.js'
 import {
   AGY_BINARY_ERROR,
   assertValidVersion,
@@ -31,16 +26,7 @@ import {
   resolveInstallRoot,
   versionCachePaths,
 } from '../src/runtime/binary.js'
-import {
-  agyCliCandidates,
-  createSubprocessCliRun,
-  fetchAgyModels,
-  foldCliModelFamilies,
-  parseAgyCredits,
-  parseAgyModels,
-  parseAgyUsage,
-} from '../src/runtime/agy-cli.js'
-import { createRealSubprocessRuntime, REAL_AGY_BIN, REAL_READY_ACCOUNTS, REAL_TESTS_ENABLED } from './helpers/real-env.js'
+import { agyCliCandidates } from '../src/runtime/agy-cli.js'
 
 const tempDirs: string[] = []
 afterEach(() => {
@@ -110,6 +96,9 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
   it('builds minimal scrubbed subprocess env with isolated home and proxy precedence', () => {
     const winHome = isolatedHomeEnv('C:\\Users\\alice', 'win32')
     expect(winHome.USERPROFILE).toBe('C:\\Users\\alice')
+    expect(winHome.GEMINI_HOME).toBe(join('C:\\Users\\alice', '.gemini'))
+    expect(winHome.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('true')
+    expect(winHome.AGY_ACP_FORCE_FILE_STORAGE).toBe('1')
     expect(winHome.HOMEDRIVE).toBe('C:')
     expect(winHome.HOMEPATH).toBe('\\Users\\alice')
     expect(winHome.APPDATA).toBe(join(winHome.USERPROFILE!, 'AppData', 'Roaming'))
@@ -128,10 +117,26 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
       parent: { PATH: parentPath, DSH_SECRET: 'must-not-leak', HTTPS_PROXY: 'http://old:8080' },
     })
     expect(env.DSH_SECRET).toBeUndefined()
+    expect(env.BROWSER).toBeUndefined()
     expect(env.HOME).toBe(homeDir)
     expect(env.TMPDIR).toBe(tmpDir)
     expect(env.PATH).toBe([binaryDir, parentPath].join(delimiter))
     expect(env.HTTPS_PROXY).toBe('http://127.0.0.1:7890')
+
+    const noBrowserWin = buildSubprocessEnv({
+      disableBrowser: true,
+      platform: 'win32',
+      parent: { SystemRoot: 'C:\\Windows', BROWSER: 'C:\\Program Files\\Chrome\\chrome.exe' },
+    })
+    expect(noBrowserWin.BROWSER).toBe(resolveNoopBrowserCommand('win32', 'C:\\Windows'))
+    expect(noBrowserWin.BROWSER?.toLowerCase()).toMatch(/\\system32\\(systray|rundll32)\.exe$/)
+
+    const noBrowserLinux = buildSubprocessEnv({
+      disableBrowser: true,
+      platform: 'linux',
+      parent: { BROWSER: 'xdg-open' },
+    })
+    expect(noBrowserLinux.BROWSER).toMatch(/^\/(?:usr\/)?bin\/true$/)
   })
 
   it('locates ACP binary from config, env, versioned cache, and local agy CLI fallback without downloading', async () => {
@@ -210,6 +215,46 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     })
     expect(fromEnvAgy).toEqual({ executablePath: localAgy, source: 'env' })
 
+    // Режим backend='cli' выбирает официальный agy CLI даже при наличии кэша standalone 1.5.0
+    const forcedCli = await ensureAgentBinary({
+      backend: 'cli',
+      cacheDir: dir,
+      version: '1.5.0',
+      platform: 'linux',
+      arch: 'x64',
+      env: {},
+      home: dir,
+    })
+    expect(forcedCli).toEqual({ executablePath: localAgy, source: 'cli' })
+
+    // Режим backend='standalone' не откатывается на agy CLI при отсутствии кэша и игнорирует AGY_ACP_BIN, указывающий на agy
+    await expect(
+      ensureAgentBinary({
+        backend: 'standalone',
+        cacheDir: dir,
+        version: '9.9.9',
+        platform: 'linux',
+        arch: 'x64',
+        env: { AGY_ACP_BIN: localAgy },
+        home: dir,
+      }),
+    ).rejects.toMatchObject({ code: AGY_BINARY_ERROR.BINARY_MISSING })
+
+    // Режим backend='cli' выдаёт ошибку при отсутствии agy CLI, даже если кэш standalone 1.5.0 присутствует
+    const noCliHome = mkdtempSync(join(tmpdir(), 'agy-nocli-'))
+    tempDirs.push(noCliHome)
+    await expect(
+      ensureAgentBinary({
+        backend: 'cli',
+        cacheDir: dir,
+        version: '1.5.0',
+        platform: 'linux',
+        arch: 'x64',
+        env: { PATH: '' },
+        home: noCliHome,
+      }),
+    ).rejects.toMatchObject({ code: AGY_BINARY_ERROR.BINARY_MISSING })
+
     // 统一 agy CLI 与旧版独立 agy_acp_server 的参数区分
     expect(isAgyCliExecutable('/Users/alice/.local/bin/agy')).toBe(true)
     expect(isAgyCliExecutable('C:\\Users\\alice\\AppData\\Local\\agy\\bin\\agy.exe')).toBe(true)
@@ -226,64 +271,7 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
     expect(resolveAgentArgs('/opt/agy/agy_acp_server.par', ['--foo'], 'darwin')).toEqual(['--foo'])
   })
 
-  it('parses agy CLI models with per-family tiers, usage, and credits cleanly', () => {
+  it('ищет CLI в PATH без запуска', () => {
     expect(agyCliCandidates({ PATH: '/usr/local/bin' }, '/home/u', undefined, 'linux')[0]).toBe('/usr/local/bin/agy')
-
-    const rawModels = parseAgyModels([
-      'claude-opus-5-5-high\tClaude Opus 5.5 (High)',
-      'claude-opus-5-5-low\tClaude Opus 5.5 (Low)',
-      'claude-opus-5-5-max\tClaude Opus 5.5 (Max)',
-      'gpt-oss-120b\tGPT OSS',
-      'gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)',
-      'gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)',
-      'gemini-pro-orchestrator\tOrchestrator (Carbon)',
-    ].join('\n'))
-    expect(foldCliModelFamilies(rawModels)).toEqual([
-      { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', tiers: ['low', 'high', 'max'] },
-      { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', tiers: ['high', 'xhigh'] },
-      { id: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)', tiers: [] },
-    ])
-
-    const usage = parseAgyUsage({
-      status: 'SUCCESS',
-      command: {
-        name: 'usage',
-        data: {
-          plan_name: 'Google AI Pro',
-          groups: [{
-            group_id: 'grp_gemini',
-            display_name: 'Gemini Models',
-            models: ['gemini-4-neon'],
-            buckets: [{ window: '5h', remaining_fraction: 0.75, disabled: false }],
-          }],
-        },
-      },
-    })
-    expect(usage.plan).toBe('Google AI Pro')
-    expect(usage.groups[0]?.id).toBe('grp_gemini')
-    expect(usage.groups[0]?.models).toEqual(['gemini-4-neon'])
-    expect(usage.groups[0]?.buckets[0]?.remainingPct).toBe(75)
-
-    const credits = parseAgyCredits({
-      status: 'SUCCESS',
-      command: { name: 'credits', data: { remaining_credits: 4200, plan_name: 'Pro' } },
-    })
-    expect(credits).toEqual({ remainingCredits: 4200, planName: 'Pro' })
   })
-
-  it.skipIf(!REAL_TESTS_ENABLED || !REAL_AGY_BIN || !REAL_READY_ACCOUNTS[0]?.hasCliToken)('runs real `agy models` and folds real per-family tiers', async () => {
-    const { runtime, killAll } = createRealSubprocessRuntime()
-    const cliRun = createSubprocessCliRun(runtime, () => resolveHttpsProxy(undefined))
-    try {
-      const families = await fetchAgyModels(cliRun, REAL_AGY_BIN!, REAL_READY_ACCOUNTS[0]!.dir)
-      expect(families.length).toBeGreaterThan(3)
-      const neon = families.find((f) => f.id === 'gemini-4-neon')
-      const claude = families.find((f) => f.id === 'claude-sonnet-5-5')
-      expect(neon?.tiers).toEqual(expect.arrayContaining(['low', 'medium', 'high', 'xhigh']))
-      expect(claude?.tiers).toEqual(expect.arrayContaining(['low', 'medium', 'high']))
-      expect(claude?.tiers).not.toContain('xhigh')
-    } finally {
-      killAll()
-    }
-  }, 60_000)
 })

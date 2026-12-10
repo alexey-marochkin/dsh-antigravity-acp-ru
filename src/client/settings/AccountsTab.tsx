@@ -109,11 +109,13 @@ function AccountQuotaBlock({
 
 export function AccountsTab({
   api,
+  backend,
   active = true,
   t = DEFAULT_T,
   localize = DEFAULT_HOST_LOCALIZE,
 }: {
   api: AntigravityClientApi
+  backend: 'auto' | 'cli' | 'standalone'
   active?: boolean
   t?: TranslateFn
   localize?: HostMessageLocalizer
@@ -314,6 +316,11 @@ export function AccountsTab({
         </Notice>
       ) : null}
 
+      {auth?.diagnosticLog?.length ? <details key={auth.startedAt ?? auth.accountId}>
+        <summary>{t('accounts.loginJournal')}</summary>
+        <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{auth.diagnosticLog.join('\n')}</pre>
+      </details> : null}
+
       <div className="dpui-row">
         <TextInput
           type="text"
@@ -426,7 +433,7 @@ export function AccountsTab({
                 </a>
               </div>
               <CodeBlock>{auth.authUrl}</CodeBlock>
-              <div className="dpui-row">
+              {auth.manualCallback !== false && <div className="dpui-row">
                 <TextInput
                   type="text"
                   style={{ flex: '1 1 200px', width: 'auto' }}
@@ -441,7 +448,7 @@ export function AccountsTab({
                 >
                   {t('accounts.submitCallback')}
                 </Button>
-              </div>
+              </div>}
             </div>
           ) : null}
         </Card>
@@ -468,7 +475,7 @@ export function AccountsTab({
                     {t('accounts.useAccount')}
                   </Button>
                 ) : null}
-                <Button
+                {backend === 'standalone' && <Button
                   disabled={locked}
                   aria-label={`${t('accounts.relogin')}: ${targetLabel(account, accounts, t)}`}
                   onClick={() => {
@@ -477,7 +484,15 @@ export function AccountsTab({
                   }}
                 >
                   {t('accounts.relogin')}
-                </Button>
+                </Button>}
+                {backend === 'cli' && state?.terminalLoginAvailable === true && <Button
+                  disabled={locked}
+                  aria-label={`${t('accounts.terminalLogin')}: ${targetLabel(account, accounts, t)}`}
+                  onClick={() => {
+                    const target = { mode: 'relogin' as const, id: account.id }
+                    void runAction(() => api.startAccountLogin({ ...target, terminal: true }), { ...target, alias: targetLabel(account, accounts, t) })
+                  }}
+                >{t('accounts.terminalLogin')}</Button>}
                 <ConfirmButton
                   label={t('accounts.delete')}
                   confirmLabel={t('accounts.confirmDelete')}

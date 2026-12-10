@@ -91,11 +91,15 @@ export function evaluateRecordContinuity(
   cwd: string,
   currentAccountId?: string,
 ): { ok: true; needsConfigUpdate: boolean } | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; deleteReason: SessionDeleteReason; reason: string } {
+  if (record.inFlight === true) {
+    const last = options.messages.findLastIndex(message => message.role === 'assistant' || message.role === 'tool' || (message.role === 'user' && message.source?.kind === 'user'))
+    const newRequest = !options.purpose && last >= record.sentCount && options.messages[last]?.role === 'user'
+      && prefixMatches(options.messages, record.sentCount, record.sentHash)
+    return { ok: false, kind: newRequest ? 'reset-fresh' : 'unrecoverable', deleteReason: DROP.inFlight,
+      reason: newRequest ? 'Предыдущий ход прервался; начинаем новый запрос с историей DSH' : 'Результат предыдущего хода неизвестен. Чтобы не повторить инструмент, отправьте новое сообщение.' }
+  }
   if (record.outputHash === executorJsonNoticeHash) {
     return { ok: false, kind: 'reset-fresh', deleteReason: DROP.executorNotice, reason: 'Предыдущий ход завершился ошибкой ACP. Создаём сессию заново с историей DSH.' }
-  }
-  if (record.inFlight === true) {
-    return { ok: false, kind: 'reset-fresh', deleteReason: DROP.inFlight, reason: 'Предыдущий ход прервался до завершения; продолжаем в новой сессии (с сохранением истории)' }
   }
   if (record.cwd !== cwd) {
     return { ok: false, kind: 'reset-fresh', deleteReason: DROP.cwdChanged, reason: 'Рабочий каталог сессии изменился; продолжаем в новой сессии (с сохранением истории)' }
@@ -245,6 +249,13 @@ export class SessionCoordinator {
       this.#live.delete(key)
     }
 
+    // Даже у первого запроса без assistant-истории могла оборваться доставка.
+    const entry = await this.#store?.get(key)
+    if (entry?.inFlight) {
+      const check = evaluateRecordContinuity(entry, options, this.#cwd, currentAccountId)
+      if (!check.ok) return { kind: check.kind, reason: check.reason }
+    }
+
     // 2. Новый диалог без истории сразу открывает новую сессию
     if (!hasPriorHistory) {
       this.#recoverableFreshResets.delete(key)
@@ -258,14 +269,12 @@ export class SessionCoordinator {
 
     // 3. Есть история: пытаемся восстановить по записи на диске
     if (!resumeEnabled) {
-      const existing = await this.#store?.get(key)
-      if (isSeededSession && !existing) {
+      if (isSeededSession && !entry) {
         return { kind: 'reset-fresh', reason: 'Первое подключение разветвлённой сессии к ACP; запускаем новую сессию (с сохранением истории)' }
       }
       this.#store?.delete(key, DROP.resumeDisabled)
       return { kind: 'unrecoverable', reason: 'Опция resumeSessions отключена' }
     }
-    const entry = await this.#store?.get(key)
     if (!entry) {
       if (isSeededSession) {
         return { kind: 'reset-fresh', reason: 'Первое подключение разветвлённой сессии к ACP; запускаем новую сессию (с сохранением истории)' }
@@ -388,13 +397,13 @@ export class SessionCoordinator {
    * 相比直接删条目：既保证进程崩溃/重启或取消宽限超时后绝不复用在途脏会话，
    * 又保留「该会话确实存在过且是在途中断」的证据，下一轮可安全 `reset-fresh` 而不是误报无映射。
    */
-  async markInFlightBeforePrompt(live: LiveSession): Promise<void> {
+  async markInFlightBeforePrompt(live: LiveSession, messages?: GenerateOptions['messages']): Promise<void> {
     if (!this.#store) return
-    this.#store.set(live.key, {
+    await this.#store.setCritical(live.key, {
       sessionId: live.sessionId,
       cwd: live.cwd,
-      sentCount: live.sentCount,
-      sentHash: live.sentHash,
+      sentCount: messages?.length ?? live.sentCount,
+      sentHash: messages ? prefixHash(messages) : live.sentHash,
       outputHash: live.outputHash ?? outputHash([]),
       route: live.route,
       ...(live.routeBase === undefined ? {} : { routeBase: live.routeBase }),
@@ -405,7 +414,6 @@ export class SessionCoordinator {
       ...(live.cancelled === true ? { cancelled: true } : {}),
       inFlight: true,
     })
-    await this.#store.flush()
   }
 
   /** 回合完成、取消或干净失败后推进已发送游标并落盘；异常/不可复用失败时丢弃映射。 */
@@ -417,12 +425,12 @@ export class SessionCoordinator {
     outcome: TurnDeliveryOutcome,
     advanceOptions?: { allowFreshRetry?: boolean },
   ): void {
+    if (this.#live.get(live.key) !== live) return
     if (outcome === 'failed') {
       const reason = !promptSettled ? DROP.unsettledError : (live.consecutiveErrors ?? 0) > 0 ? DROP.repeatedError : DROP.firstError
       this.drop(live.key, reason, { allowFreshRetry: advanceOptions?.allowFreshRetry })
       return
     }
-    if (this.#live.get(live.key) !== live) return
     live.sentCount = options.messages.length
     live.sentHash = prefixHash(options.messages)
     live.outputHash = outputHash(emitted)

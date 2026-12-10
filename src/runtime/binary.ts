@@ -36,6 +36,8 @@ export class AgyBinaryError extends Error {
 export type AcpPlatform = 'windows' | 'darwin' | 'linux'
 export type AcpArch = 'x86_64' | 'aarch64'
 export type ExecutableFlavor = 'windows' | 'posix'
+export const ACP_BACKEND_MODES = ['auto', 'standalone', 'cli'] as const
+export type AcpBackendMode = (typeof ACP_BACKEND_MODES)[number]
 
 export const ACP_DISTRIBUTIONS = {
   windows: { directory: 'windows', executable: 'agy_acp_server.exe', defaultArgs: [] },
@@ -171,6 +173,7 @@ export interface AgentBinaryResolution {
 }
 
 export interface AgentBinaryOptions {
+  backend?: AcpBackendMode
   binaryPath?: string
   cliPath?: string
   version?: string
@@ -216,6 +219,9 @@ export async function ensureAgentBinary(options: AgentBinaryOptions = {}): Promi
   const version = options.version ?? DEFAULT_ACP_SERVER_VERSION
   const platform = options.platform ?? process.platform
   const installRoot = options.cacheDir ?? resolveInstallRoot(env, platform, home)
+  const backend: AcpBackendMode = options.backend === 'standalone' || options.backend === 'cli'
+    ? options.backend
+    : 'auto'
 
   if (options.binaryPath && options.binaryPath.trim().length > 0) {
     const candidate = options.binaryPath.trim()
@@ -227,25 +233,46 @@ export async function ensureAgentBinary(options: AgentBinaryOptions = {}): Promi
 
   const envPath = env.AGY_ACP_BIN?.trim()
   if (envPath) {
-    if (!(await fileExists(envPath))) {
-      throw new AgyBinaryError(AGY_BINARY_ERROR.BINARY_MISSING, `Файл, указанный в переменной среды AGY_ACP_BIN, не существует: ${envPath}`)
+    const envIsCli = isAgyCliExecutable(envPath)
+    const acceptsEnv = backend === 'auto'
+      || (backend === 'cli' && envIsCli)
+      || (backend === 'standalone' && !envIsCli)
+    if (acceptsEnv) {
+      if (!(await fileExists(envPath))) {
+        throw new AgyBinaryError(AGY_BINARY_ERROR.BINARY_MISSING, `Файл, указанный в переменной среды AGY_ACP_BIN, не существует: ${envPath}`)
+      }
+      return { executablePath: resolve(envPath), source: 'env' }
     }
-    return { executablePath: resolve(envPath), source: 'env' }
   }
 
-  const mapped = mapNodePlatform(platform, options.arch ?? process.arch)
-  const flavor: ExecutableFlavor = mapped.platform === 'windows' ? 'windows' : 'posix'
-  const { extractDir } = versionCachePaths(installRoot, version)
-  const cached = await findExtractedExecutable(extractDir, flavor)
-  if (cached) {
-    if (flavor === 'posix') await chmod(cached, 0o755).catch(() => undefined)
-    return { executablePath: cached, source: 'cache', version }
+  if (backend !== 'cli') {
+    const mapped = mapNodePlatform(platform, options.arch ?? process.arch)
+    const flavor: ExecutableFlavor = mapped.platform === 'windows' ? 'windows' : 'posix'
+    const { extractDir } = versionCachePaths(installRoot, version)
+    const cached = await findExtractedExecutable(extractDir, flavor)
+    if (cached) {
+      if (flavor === 'posix') await chmod(cached, 0o755).catch(() => undefined)
+      return { executablePath: cached, source: 'cache', version }
+    }
+    if (backend === 'standalone') {
+      throw new AgyBinaryError(
+        AGY_BINARY_ERROR.BINARY_MISSING,
+        `Отдельный ACP-сервер (agy_acp_server ${version}) не найден в кэше ${extractDir}. Установите его или переключите вариант запуска ACP на «Авто» / «Официальный CLI (agy acp)».`,
+      )
+    }
   }
 
   for (const candidate of agyCliCandidates(env, home, options.cliPath, platform)) {
     if (await fileExists(candidate)) {
       return { executablePath: resolve(candidate), source: 'cli' }
     }
+  }
+
+  if (backend === 'cli') {
+    throw new AgyBinaryError(
+      AGY_BINARY_ERROR.BINARY_MISSING,
+      'Официальный agy CLI не найден (выбран режим «Официальный CLI (agy acp)»). Установите agy CLI или укажите путь к нему в настройках.',
+    )
   }
 
   throw new AgyBinaryError(

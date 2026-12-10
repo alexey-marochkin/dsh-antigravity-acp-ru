@@ -1,7 +1,3 @@
-/**
- * Host `AntigravityRemoteService` 与插件装配根测试：零 mock fetch、零假模型。
- * 使用本机真实凭据、真实 Cloud Code Assist HTTP 端点与真实官方 `agy` CLI。
- */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -12,9 +8,6 @@ import { resolveAccountsDir } from '../src/accounts/paths.js'
 import { saveAccountsFile } from '../src/accounts/store.js'
 import { AcpRuntimeManager } from '../src/runtime/acp-runtime.js'
 import { AntigravityRemoteService, registerAntigravityRemote } from '../src/remote/service.js'
-import { createSubprocessCliRun, fetchAgyModels } from '../src/runtime/agy-cli.js'
-import { resolveHttpsProxy } from '../src/runtime/proxy.js'
-import { CatalogStore } from '../src/session/catalog-store.js'
 import { ROUTE_FINGERPRINT_VERSION, outputHash, prefixHash, routeBaseFingerprint, routeFingerprint } from '../src/session/session-reuse.js'
 import { readSessionMap, writeSessionMap } from '../src/session/session-store.js'
 import { apply } from '../src/index.js'
@@ -23,8 +16,6 @@ import { Config } from '../src/settings.js'
 import { ANTIGRAVITY_REMOTE_INVOCATIONS, PACKAGE_NAME, REMOTE_SERVICE_NAME } from '../src/shared/rpc-contract.js'
 import {
   createRealProxiedFetch,
-  createRealSubprocessRuntime,
-  REAL_AGY_BIN,
   REAL_CLI_TOKEN_ACCOUNTS,
   REAL_TESTS_ENABLED,
 } from './helpers/real-env.js'
@@ -35,6 +26,26 @@ afterEach(() => {
 })
 
 describe('AntigravityRemoteService & plugin composition root', () => {
+  it('сверяет доступность терминала на хосте перед каждым запуском и передаёт флаг менеджеру', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-terminal-rpc-')); dirs.push(baseDir)
+    const accounts = new AccountsManager({ baseDir })
+    const start = vi.spyOn(accounts, 'startLogin').mockResolvedValue({ snapshot: accounts.snapshot(), message: 'ok' })
+    let enabled = false
+    const service = new AntigravityRemoteService(new Context(), { accounts, listModels: vi.fn(), installCli: vi.fn(), isTerminalLoginAvailable: () => enabled })
+    const request = { mode: 'relogin' as const, id: 'existing', terminal: true }
+    try {
+      expect((await service.listAccounts()).terminalLoginAvailable).toBe(false)
+      enabled = true
+      expect((await service.startAccountLogin(request)).terminalLoginAvailable).toBe(true)
+      expect(start).toHaveBeenCalledWith(request)
+      enabled = false
+      await expect(service.startAccountLogin(request)).rejects.toThrow('недоступен')
+      await expect(service.startAccountLogin({ ...request, mode: 'add' })).rejects.toThrow(TypeError)
+      await expect(service.startAccountLogin({ ...request, terminal: 'true' as unknown as boolean })).rejects.toThrow(TypeError)
+      expect(start).toHaveBeenCalledTimes(1)
+    } finally { await accounts.dispose() }
+  })
+
   it('не запускает ACP, не читает авторизацию и не запрашивает квоту без профиля', async () => {
     const baseDir = mkdtempSync(join(tmpdir(), 'agy-empty-'))
     dirs.push(baseDir)
@@ -43,7 +54,7 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     const runtime = new AcpRuntimeManager({ resolveAccount: () => accounts.active(), readConfig: () => ({}),
       subprocess: { spawn } as unknown as Context['subprocess'], prepareCredentials })
     const svc = new AntigravityRemoteService(new Context(), { accounts, listModels: vi.fn(), installCli: vi.fn(),
-      deps: { fetchImpl, readFileImpl }, resolveCli: vi.fn() })
+      deps: { fetchImpl, readFileImpl }, isCliInstalled: vi.fn() })
     try {
       expect(await svc.listAccounts()).toMatchObject({ accounts: [], activeAccountId: '' })
       for (const request of [undefined, { accountId: 'primary' }, { accountId: 'missing' }]) {
@@ -54,24 +65,26 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     } finally { await runtime.dispose(); await accounts.dispose() }
   })
 
-  it('передаёт в запросы квоты и credits каталог запрошенной карточки, а не активной', async () => {
-    const baseDir = mkdtempSync(join(tmpdir(), 'agy-cli-scope-'))
+  it('читает HTTP-квоту выбранной карточки и не вызывает даже старый CLI resolver', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-http-scope-'))
     dirs.push(baseDir)
     saveAccountsFile(baseDir, { version: 1, activeAccountId: 'cardA', accounts: ['cardA', 'cardB'].map(id => ({
       id, alias: id, dir: join(baseDir, id), createdAt: 1,
     })) })
     const accounts = new AccountsManager({ baseDir })
-    const run = vi.fn(async () => ({ exitCode: 1, stdout: '', stderr: 'fixture' }))
+    const legacy = { cliQuotaEnabled: () => true, resolveCli: vi.fn() }
+    const readFileImpl = vi.fn(async (_file: string) => JSON.stringify({ token: 'fixture', expiry: '2099-01-01T00:00:00Z' }))
+    const fetchImpl = vi.fn<typeof fetch>(async url => Response.json(String(url).endsWith(':loadCodeAssist')
+      ? { cloudaicompanionProject: 'fixture' } : { groups: [] }))
     const svc = new AntigravityRemoteService(new Context(), { accounts, listModels: vi.fn(), installCli: vi.fn(),
-      resolveCli: () => ({ cliPath: 'fixture-cli', run }), cliQuotaEnabled: () => true })
+      deps: { fetchImpl, readFileImpl }, ...legacy })
     try {
-      await svc.readQuota({ accountId: 'cardB' })
-      for (const command of ['/usage', '/credits']) expect(run).toHaveBeenCalledWith(expect.objectContaining({
-        homeDir: join(baseDir, 'cardB'), argv: expect.arrayContaining([command]),
-      }))
-      expect(run).toHaveBeenCalledTimes(2)
-      await svc.readQuota({ accountId: 'primary' })
-      expect(run).toHaveBeenCalledTimes(2)
+      for (const force of [false, false, true]) {
+        expect(await svc.readQuota({ accountId: 'cardB', force })).toMatchObject({ status: 'ok', credits: { status: 'unavailable' } })
+      }
+      expect(fetchImpl).toHaveBeenCalledTimes(4)
+      for (const [file] of readFileImpl.mock.calls) expect(file).toContain(join(baseDir, 'cardB'))
+      expect(legacy.resolveCli).not.toHaveBeenCalled()
       expect(accounts.active()?.id).toBe('cardA')
     } finally { await accounts.dispose() }
   })
@@ -205,48 +218,14 @@ describe('AntigravityRemoteService & plugin composition root', () => {
   })
 
   it.skipIf(!REAL_TESTS_ENABLED || REAL_CLI_TOKEN_ACCOUNTS.length === 0)(
-    'drives real HTTP quota, strict cliQuotaEnabled, real agy CLI usage/models, and caching',
-    async () => {
-      const cacheDir = mkdtempSync(join(tmpdir(), 'agy-rem-cache-'))
-      dirs.push(cacheDir)
+    'читает и кеширует реальную HTTP-квоту без CLI', async () => {
       const accounts = new AccountsManager({ baseDir: resolveAccountsDir() })
       const realAccount = accounts.resolve(REAL_CLI_TOKEN_ACCOUNTS[0]!.id)!
-      expect(realAccount.dir).toBeTruthy()
       const realFetch = createRealProxiedFetch()
-      const { runtime, killAll } = createRealSubprocessRuntime()
-      const cliRun = createSubprocessCliRun(runtime, () => resolveHttpsProxy(undefined))
-
-      let cliEnabled = true
-      let exposeCli = false
-
-      const catalog = new CatalogStore({
-        cacheDir,
-        acpVersion: '1.4.0',
-        loadCliModels: () => fetchAgyModels(cliRun, REAL_AGY_BIN!, realAccount.dir),
-      })
-
-      const readForAccount = (force = false) => svc.readQuota({ model: 'gemini-4-neon', accountId: realAccount.id, force })
-      const svc = new AntigravityRemoteService(new Context(), {
-        accounts,
-        deps: { fetchImpl: realFetch },
-        cliQuotaEnabled: () => cliEnabled,
-        resolveCli: () => (exposeCli && REAL_AGY_BIN ? { run: cliRun, cliPath: REAL_AGY_BIN } : undefined),
-        listModels: async (force) => {
-          await catalog.refreshCliModels(force)
-          const models = await catalog.listAllModels('antigravity-acp')
-          return { status: 'ok', models: models.map(({ id, name }) => ({ id, name })) }
-        },
-        installCli: async () => ({ installed: false, message: `官方 CLI 已存在：${REAL_AGY_BIN}` }),
-      })
-
+      const svc = new AntigravityRemoteService(new Context(), { accounts, deps: { fetchImpl: realFetch },
+        listModels: vi.fn(), installCli: vi.fn() })
+      const readForAccount = () => svc.readQuota({ model: 'gemini-4-neon', accountId: realAccount.id })
       try {
-        // 1. cliQuotaEnabled=true 且找不到 CLI → 必须显式报错，绝不回落 HTTP
-        const failed = await readForAccount()
-        expect(failed.status).toBe('error')
-        expect(failed.error?.message).toContain('cliQuotaEnabled')
-
-        // 2. 关闭 cliQuotaEnabled → 走真实 Cloud Code Assist HTTP 并缓存
-        cliEnabled = false
         const ok1 = await readForAccount()
         expect(ok1.status, `真实 HTTP 额度读取失败: ${ok1.error?.message ?? ''}`).toBe('ok')
         expect(ok1.requestedModel).toBe('gemini-4-neon')
@@ -257,32 +236,7 @@ describe('AntigravityRemoteService & plugin composition root', () => {
         expect(ok2.status).toBe('ok')
         expect(ok2.updatedAt).toBe(ok1.updatedAt) // 命中内存缓存
 
-        // 3. 开启 cliQuotaEnabled + 真实 agy CLI → 走真实 `agy -p /usage` 与 `/credits`
-        cliEnabled = true
-        exposeCli = true
-        const cliQuota = await readForAccount(true)
-        expect(cliQuota.status, `真实 agy /usage 失败: ${cliQuota.error?.message ?? ''}`).toBe('ok')
-        expect(cliQuota.groups.length).toBeGreaterThan(0)
-
-        // 4. listModels 走真实 `agy models`，且按模型暴露精确档位
-        const modelsRes = await svc.listModels({ force: true })
-        expect(modelsRes.status).toBe('ok')
-        expect(modelsRes.models.some((m) => m.id === 'gemini-4-neon')).toBe(true)
-
-        const neon = await catalog.resolveModel('antigravity-acp', 'gemini-4-neon')
-        const claude = await catalog.resolveModel('antigravity-acp', 'claude-sonnet-5-5')
-        const orchestrator = await catalog.resolveModel('antigravity-acp', 'gemini-pro-orchestrator')
-        expect(neon.reasoning?.efforts.map((e) => e.id.toString())).toContain('xhigh')
-        expect(claude.reasoning?.efforts.map((e) => e.id.toString())).not.toContain('xhigh')
-        expect(orchestrator.reasoning).toBeUndefined()
-
-        // 5. listAccounts 无参返回真实账号与 cliInstalled=true
-        const listed = await svc.listAccounts()
-        expect(listed.cliInstalled).toBe(true)
-        expect(listed.accounts.some((account) => account.system)).toBe(false)
-        expect(listed.accounts.some((account) => account.id === realAccount.id)).toBe(true)
       } finally {
-        killAll()
         await accounts.dispose()
         await realFetch.close()
       }

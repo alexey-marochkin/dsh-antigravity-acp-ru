@@ -9,15 +9,18 @@
  *   旧链路空闲后自动回收；同时为新账号立即冷启动独立进程；
  * - 负责 Windows Low 完整性诊断、凭据自动导入、进程异常回收与卸载清理闭环。
  */
+import { StringDecoder } from 'node:string_decoder'
 import type { ClientCapabilities } from '@agentclientprotocol/sdk'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
+import { assertRefreshAllowed, AuthFailure } from '../auth/refresh-guard.js'
 import { ensureAcpCredentials } from '../auth/token-store.js'
 import { AgentLink, agentStreamFromSubprocess, AGY_CLIENT_INFO, AGY_LINK_ERROR, launchAcpAgent } from '../protocol/agent-link.js'
 import type { AgentLinkHandlers } from '../protocol/agent-link.js'
 import { withAbort } from './abort.js'
 import {
   AGY_BINARY_ERROR,
+  AgyBinaryError,
   createRuntimeDirectory,
   DEFAULT_ACP_SERVER_VERSION,
   ensureAgentBinary,
@@ -27,9 +30,11 @@ import {
 import type { RuntimeDirectory } from './binary.js'
 import { describeLowIntegrity, isLowIntegrityTarget } from './integrity.js'
 import { ProxyConfigError, resolveProxy } from './proxy.js'
-import { redactSensitiveText } from './redact.js'
+import { isInteractiveAuthStderr, redactSensitiveText } from './redact.js'
 import type { AntigravityHostConfig } from '../settings.js'
 import type { ResolvedAccount } from '../accounts/types.js'
+import { resolveNativeCliHome } from '../accounts/credential-commit.js'
+import { isAgyCliExecutable } from './binary.js'
 
 /** 向官方 agent 声明的 client 能力：一律关闭，工具全走私有 MCP 桥回到 DSH。 */
 export const AGY_CLIENT_CAPABILITIES: ClientCapabilities = {
@@ -62,6 +67,7 @@ interface ManagedRuntime {
   readonly directory: RuntimeDirectory
   readonly accountId: string
   readonly accountRevision: number
+  readonly nativeLogin: boolean
   readonly proxyKey: string
 }
 
@@ -72,6 +78,12 @@ interface InflightLaunch {
   readonly abort: AbortController
   readonly promise: Promise<ManagedRuntime>
   waiters: number
+}
+
+// Стабильный код сообщает вызывающей стороне, нужен ли повтор, ручной вход или проверка файлов.
+function credentialError(kind: AuthFailure['kind'] = 'storage'): LlmError {
+  return new LlmError(new AuthFailure(kind).message, kind === 'invalid_grant' ? 'AGY_ACCOUNT_AUTH_REQUIRED'
+    : kind === 'transient' ? 'AGY_ACCOUNT_AUTH_TRANSIENT' : 'AGY_ACCOUNT_STORAGE')
 }
 
 export class AcpRuntimeManager {
@@ -100,6 +112,11 @@ export class AcpRuntimeManager {
 
     const account = this.#options.resolveAccount()
     if (!account?.dir || account.system) throw new LlmError('Добавьте аккаунт в настройках Antigravity ACP.', 'AGY_ACCOUNT_REQUIRED')
+    // Квота могла обнаружить отказ, пока общий процесс чата оставался запущенным.
+    try { if (this.#current && !this.#current.nativeLogin && this.#current.accountId === account.id && this.#current.proxyKey === this.#currentProxyKey()) assertRefreshAllowed(account.dir, Date.now()) } catch (error) {
+      if (error instanceof AuthFailure) throw credentialError(error.kind)
+      throw error
+    }
     const proxyKey = this.#currentProxyKey()
 
     // 1. 当前链路与账号、代理均一致且存活：直接复用并补齐调用方回调。
@@ -184,7 +201,7 @@ export class AcpRuntimeManager {
     }
   }
 
-  /** 热修改 `proxyUrl` 后调用：将携带旧代理环境变量的共享进程优雅排空，新回合按新代理冷启动。 */
+  /** 热修改 `proxyUrl` / `acpBackend` / `agyCliPath` 后调用：将旧启动参数的共享进程优雅排空，新回合按新配置冷启动。 */
   async retireIfProxyChanged(): Promise<void> {
     if (!this.#current) return
     const proxyKey = this.#currentProxyKey()
@@ -303,10 +320,13 @@ export class AcpRuntimeManager {
     let directory: RuntimeDirectory | undefined
     let handle: SubprocessHandle | undefined
     let link: AgentLink | undefined
+    // Скользящий хвост stderr для диагностики запуска и перехвата интерактивного OAuth.
+    let stderrTail = ''
 
     try {
       const proxy = this.#resolveProxyOrThrow(config)
       const binary = await ensureAgentBinary({
+        backend: config.acpBackend,
         binaryPath: config.binaryPath,
         cliPath: config.agyCliPath,
         version: config.acpVersion ?? DEFAULT_ACP_SERVER_VERSION,
@@ -320,10 +340,11 @@ export class AcpRuntimeManager {
       }
 
       const prepareCreds = this.#options.prepareCredentials ?? ensureAcpCredentials
-      const cred = await prepareCreds({ homeDir: account.dir, fetchImpl: this.#options.fetchImpl })
-      if (!cred.ready) {
-        throw new LlmError('Данные входа профиля недоступны. Нажмите «Войти заново» на его карточке. '
-          + redactSensitiveText(cred.note ?? ''), 'AGY_ACCOUNT_AUTH_REQUIRED')
+      const cli = isAgyCliExecutable(binary.executablePath)
+      const nativeHome = cli ? resolveNativeCliHome(account.dir) : undefined
+      if (!nativeHome) {
+        const cred = await prepareCreds({ homeDir: account.dir, fetchImpl: this.#options.fetchImpl })
+        if (!cred.ready) throw credentialError(cred.failureKind)
       }
 
       launchSignal.throwIfAborted()
@@ -334,11 +355,29 @@ export class AcpRuntimeManager {
         extraArgs,
         tmpDir: directory.tmpDir,
         proxy,
-        homeDir: account.dir,
+        homeDir: nativeHome ?? account.dir,
+        nativeCliLogin: Boolean(nativeHome),
         signal: launchSignal,
       })
 
+      let recovery: Promise<never> | undefined
+      // Отказавший процесс не повторяет prompt: следующая операция возьмёт новую ссылку.
+      const recover = async (): Promise<never> => {
+        const latest = this.#options.resolveAccount()
+        if (latest?.id !== account.id || latest.revision !== account.revision) {
+          throw new LlmError('Аккаунт изменился. Повторите запрос.', 'AGY_ACCOUNT_CHANGED')
+        }
+        try {
+          if (cli) throw new LlmError('Официальный CLI не подтвердил вход. В настройках этой карточки нажмите «Войти заново». Запрос не повторялся.', 'AGY_ACCOUNT_AUTH_REQUIRED')
+          const result = await prepareCreds({ homeDir: account.dir!, fetchImpl: this.#options.fetchImpl, forceRefresh: true })
+          if (!result.ready) throw credentialError(result.failureKind)
+          throw new LlmError('Данные входа обновлены. Предыдущий запрос не повторялся; отправьте его ещё раз.', 'AGY_ACCOUNT_AUTH_REFRESHED')
+        } finally {
+          if (this.#current?.link === link && this.#current) this.#retireCurrent()
+        }
+      }
       link = new AgentLink({
+        onAuthRequired: () => recovery ??= recover(),
         stream: agentStreamFromSubprocess(handle),
         clientInfo: AGY_CLIENT_INFO,
         requestTimeoutMs: config.requestTimeoutMs ?? 30_000,
@@ -346,6 +385,21 @@ export class AcpRuntimeManager {
         authTimeoutMs: config.authTimeoutMs ?? 300_000,
         handlers,
       })
+      if (handle.stderr) {
+        const decoder = new StringDecoder('utf8')
+        let authAborted = false
+        handle.stderr.on('data', (chunk: Buffer | string) => {
+          const piece = typeof chunk === 'string' ? chunk : decoder.write(chunk)
+          stderrTail = (stderrTail + piece).slice(-16_384)
+          if (!authAborted && isInteractiveAuthStderr(stderrTail)) {
+            authAborted = true
+            this.#options.log?.warn('antigravity-acp: перехвачен запуск интерактивного OAuth в stderr, процесс ACP завершён')
+            link?.abortForInteractiveAuth?.()
+            handle?.terminate()
+          }
+        })
+        handle.stderr.on('error', () => undefined)
+      }
       link.start()
 
       await link.initialize({ clientCapabilities: AGY_CLIENT_CAPABILITIES }, { signal: launchSignal })
@@ -360,6 +414,7 @@ export class AcpRuntimeManager {
         directory,
         accountId: account.id,
         accountRevision: account.revision,
+        nativeLogin: Boolean(nativeHome),
         proxyKey,
       }
     } catch (error) {
@@ -371,7 +426,8 @@ export class AcpRuntimeManager {
         }
       }
       if (error instanceof LlmError) throw error
-      const stderr = handle?.collected.stderr?.readFrom(0).text ?? ''
+      if (error instanceof AgyBinaryError) throw new LlmError(error.message, error.code)
+      const stderr = stderrTail || (handle?.collected?.stderr?.readFrom(0).text ?? '')
       const detail = redactSensitiveText(error instanceof Error ? error.message : String(error))
       const tail = stderr.trim() ? ` (stderr: ${redactSensitiveText(stderr.trim().slice(-240))})` : ''
       throw new LlmError(`Не удалось запустить Antigravity ACP: ${detail}${tail}`, AGY_LINK_ERROR.LAUNCH_FAILED)
@@ -379,7 +435,11 @@ export class AcpRuntimeManager {
   }
 
   #currentProxyKey(): string {
-    return (this.#options.readConfig().proxyUrl ?? '').trim()
+    const config = this.#options.readConfig()
+    const proxy = (config.proxyUrl ?? '').trim()
+    const backend = config.acpBackend === 'standalone' || config.acpBackend === 'cli' ? config.acpBackend : 'auto'
+    const cliPath = (config.agyCliPath ?? '').trim()
+    return JSON.stringify([proxy, backend, cliPath])
   }
 
   #resolveProxyOrThrow(config: AntigravityHostConfig) {

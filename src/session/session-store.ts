@@ -136,6 +136,24 @@ export class SessionStore {
     this.#enqueue({ kind: 'set', key })
   }
 
+  // В отличие от фонового set, возвращает результат именно этой записи, а не всей очереди.
+  async setCritical(key: string, entry: SessionMapEntry): Promise<void> {
+    await this.#ensureLoaded()
+    const previous = this.#entries[key]
+    const marker = { ...entry }
+    this.#entries[key] = marker
+    this.#deleted.delete(key)
+    try {
+      await this.#enqueue({ kind: 'set', key })
+    } catch {
+      if (this.#entries[key] === marker) {
+        if (previous) this.#entries[key] = previous
+        else delete this.#entries[key]
+      }
+      throw new Error('Не удалось сохранить маркер незавершённого хода ACP. Запрос не отправлен.')
+    }
+  }
+
   delete(key: string, reason?: string): void {
     delete this.#entries[key]
     this.#deleted.set(key, ++this.#deleteSeq)
@@ -165,20 +183,20 @@ export class SessionStore {
     await this.#ready
   }
 
-  #enqueue(mutation: Mutation): void {
+  #enqueue(mutation: Mutation): Promise<void> {
     const snapshot = this.backend.read ? (mutation.kind === 'set' ? { [mutation.key]: { ...this.#entries[mutation.key]! } } : {}) : structuredClone(this.#entries)
     const deletedSnapshot = new Map(this.#deleted)
     const deletedKeys = deletedSnapshot.size > 0 ? new Set(deletedSnapshot.keys()) : undefined
-    this.#writes = this.#writes.then(async () => {
+    const write = this.#writes.then(async () => {
       await this.#ensureLoaded()
       await this.backend.save(snapshot, deletedKeys, mutation)
       for (const [key, seq] of deletedSnapshot) {
         if (this.#deleted.get(key) === seq) this.#deleted.delete(key)
       }
       this.#errorReported = false
-    }).catch(() => {
-      this.#reportError()
     })
+    this.#writes = write.catch(() => { this.#reportError() })
+    return write
   }
 
   #reportError(): void {
@@ -207,7 +225,10 @@ export function createFileSessionStore(
         } else {
           const result = await files.set(key, entries[key]!)
           if (result === 'write') await journal(cacheDir, 'write', key)
-          else await journal(cacheDir, 'skip', key, result)
+          else {
+            await journal(cacheDir, 'skip', key, result)
+            if (entries[key]?.inFlight) throw new Error('Маркер незавершённого хода ACP не записан')
+          }
         }
       } catch (error) {
         await journal(cacheDir, 'write-error', key, 'write-io')

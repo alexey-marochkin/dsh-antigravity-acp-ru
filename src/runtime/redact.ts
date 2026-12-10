@@ -84,3 +84,9 @@ export function describeAuthWait(text: string | undefined | null): string | unde
   if (!/launching browser login flow/i.test(body)) return undefined
   return 'Официальный процесс открыл страницу входа Google. Завершите авторизацию в браузере — после этого запрос продолжится автоматически.'
 }
+
+// Распознаёт переход ACP-сервера во встроенный интерактивный OAuth-поток по выводу stderr.
+export function isInteractiveAuthStderr(text: string | undefined | null): boolean {
+  if (!text) return false
+  return /(?:Open the following link to authenticate the ACP server:\s*https?:\/\/|Credentials missing or invalid\.\s*Launching browser login flow)/i.test(text)
+}

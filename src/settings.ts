@@ -4,15 +4,17 @@
  * 移除了历史兼容字段（`proxyBypass`、`modelOverrides.{name,target}`）：
  * - 模型列表只管理显示/隐藏（`hiddenModels`）；
  * - 思考强度属于模型元数据，由 ACP 1.5+ `thought_level` 驱动；
- * - 额度开关如实描述：`cliQuotaEnabled` 打开后仅走 `agy` CLI，找不到 CLI 时明确报错。
  */
 import Schema from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cordis'
-import { DEFAULT_ACP_SERVER_VERSION } from './runtime/binary.js'
+import { ACP_BACKEND_MODES, DEFAULT_ACP_SERVER_VERSION } from './runtime/binary.js'
+import type { AcpBackendMode } from './runtime/binary.js'
 
 export interface AntigravityHostConfig {
   /** 隐藏的模型 ID 列表（不出现在 DSH 模型选择器中；进行中的会话不受影响）。 */
   hiddenModels?: string[]
+  /** Вариант запуска ACP: auto (кэш 1.5.2, затем agy CLI), standalone (agy_acp_server) или cli (agy acp). */
+  acpBackend?: AcpBackendMode
   /** 会话模式（agent 声明的 mode id，如 plan / auto / accept-edits）；留空沿用默认。 */
   agentMode?: string
   /** 官方 agy CLI 路径；留空依次查 AGY_CLI_BIN、PATH 和默认安装目录。 */
@@ -41,24 +43,25 @@ export interface AntigravityHostConfig {
   cancelGraceMs?: number
   /** 空闲 ACP 进程保留时长（毫秒）；超时回收，下次按 `session/resume` 接回。0 表示不回收。 */
   idleRecycleMs?: number
-  /** 允许额度取数调用本机 agy CLI（默认关闭）。开启后仅走 `agy -p /usage` 与 `/credits`，未找到 CLI 时明确报错。 */
-  cliQuotaEnabled?: boolean
 }
 
 export const LIVE_SETTING_KEYS = [
   'hiddenModels',
+  'acpBackend',
   'agentMode',
   'agyCliPath',
   'proxyUrl',
   'resumeSessions',
   'cancelGraceMs',
   'idleRecycleMs',
-  'cliQuotaEnabled',
 ] as const
 
 export type LiveSettingKey = (typeof LIVE_SETTING_KEYS)[number]
 
 export type AntigravityPluginConfig = Omit<AntigravityHostConfig, LiveSettingKey> & {
+  /** Старые конфиги могут содержать этот ключ; он не влияет на получение квоты. */
+  cliQuotaEnabled?: boolean
+} & {
   [K in LiveSettingKey]?: AntigravityHostConfig[K] | Volatile<AntigravityHostConfig[K]>
 }
 
@@ -71,21 +74,23 @@ function readSetting<T>(value: T | Volatile<T>): T {
 
 /** 把含 Volatile 的插件配置包装为每次读取都取最新值的普通只读视图。 */
 export function liveHostConfig(config: AntigravityPluginConfig): AntigravityHostConfig {
+  const { cliQuotaEnabled: _legacyQuota, ...current } = config
   return {
-    ...config,
+    ...current,
     get hiddenModels() { return readSetting(config.hiddenModels) },
+    get acpBackend() { return readSetting(config.acpBackend) },
     get agentMode() { return readSetting(config.agentMode) },
     get agyCliPath() { return readSetting(config.agyCliPath) },
     get proxyUrl() { return readSetting(config.proxyUrl) },
     get resumeSessions() { return readSetting(config.resumeSessions) },
     get cancelGraceMs() { return readSetting(config.cancelGraceMs) },
     get idleRecycleMs() { return readSetting(config.idleRecycleMs) },
-    get cliQuotaEnabled() { return readSetting(config.cliQuotaEnabled) },
   }
 }
 
 export const Config = Schema.object({
   hiddenModels: Schema.array(Schema.string()).default([]).volatile().description('Список ID моделей, скрытых из селектора моделей DSH'),
+  acpBackend: Schema.union(ACP_BACKEND_MODES).default('auto').volatile().description('Вариант запуска ACP: auto (отдельный сервер из кэша, иначе agy CLI), standalone (только отдельный agy_acp_server) или cli (единый agy acp)'),
   agentMode: Schema.string().volatile().description('Режим сессии (mode id, объявленный агентом, например plan); если пусто — используется режим по умолчанию, влияет только на новые и восстановленные сессии'),
   agyCliPath: Schema.string().volatile().description('Путь к официальному agy CLI; если пусто — поиск по AGY_CLI_BIN, PATH и каталогам установки по умолчанию'),
   binaryPath: Schema.string().description('Путь к официальному ACP server или agy CLI; если пусто — поиск по AGY_ACP_BIN → кэш → локальный agy CLI (agyCliPath / AGY_CLI_BIN / PATH / каталог по умолчанию)'),
@@ -100,5 +105,5 @@ export const Config = Schema.object({
   resumeSessions: Schema.boolean().default(true).volatile().description('Восстанавливать прежнюю сессию ACP через session/resume после перезапуска'),
   cancelGraceMs: Schema.natural().max(60_000).default(30_000).volatile().description('Таймаут ожидания подтверждения остановки агента после отмены (мс); 0 — немедленный сброс процесса'),
   idleRecycleMs: Schema.natural().max(3_600_000).default(900_000).volatile().description('Время удержания простаивающего процесса ACP (мс); по умолчанию 15 минут, 0 — не завершать'),
-  cliQuotaEnabled: Schema.boolean().default(false).volatile().description('Разрешить получение квоты через локальный agy CLI (по умолчанию выключено). При включении запускает agy -p /usage и /credits, при отсутствии CLI возвращает ошибку'),
+  cliQuotaEnabled: Schema.boolean().hidden(),
 })

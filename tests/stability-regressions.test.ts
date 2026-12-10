@@ -10,6 +10,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { PassThrough } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -559,6 +560,69 @@ describe('стабильность McpToolBridge, AcpRuntimeManager и describeU
       writeFileSync(srcS, 'sync-rename')
       renameSyncWithRetry(srcS, dstS)
       expect(readFileSync(dstS, 'utf8')).toBe('sync-rename')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('AcpRuntimeManager при интерактивном OAuth в stderr немедленно гасит процесс и возвращает ошибку авторизации', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-rt-stderr-oauth-'))
+    try {
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      const stderr = new PassThrough()
+      let terminated = false
+      let spawnedBrowserEnv: string | undefined
+
+      stdin.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString('utf8').split('\n').filter(Boolean)) {
+          const msg = JSON.parse(line) as { id?: number; method?: string }
+          if (msg.method === 'initialize') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: PROTOCOL_VERSION } })}\n`)
+          } else if (msg.method === 'session/new') {
+            // Имитируем зависание standalone 1.5.2 на интерактивном входе с разрывом строки по чанкам
+            stderr.write('Open the following link to ')
+            stderr.write('authenticate the ACP server: https://accounts.google.com/o/oauth2/v2/auth?state=SECRET\n')
+          }
+        }
+      })
+
+      const manager = new AcpRuntimeManager({
+        subprocess: {
+          spawn: (spec: { env?: Record<string, string> }) => {
+            spawnedBrowserEnv = spec.env?.BROWSER
+            return {
+              stdin,
+              stdout,
+              stderr,
+              control: undefined,
+              collected: {},
+              done: new Promise(() => {}),
+              terminate: () => {
+                terminated = true
+                stdout.end()
+                stderr.end()
+              },
+              waitForExit: async () => true,
+            }
+          },
+        } as never,
+        readConfig: () => ({ binaryPath: process.execPath, requestTimeoutMs: 30_000 }),
+        resolveAccount: () => ({ id: 'acc-1', alias: 'A', system: false, home: dir, dir, revision: 1 }),
+        checkLowIntegrity: async () => false,
+        prepareCredentials: async (deps) => deps.forceRefresh
+          ? { ready: false, status: 'unavailable', failureKind: 'invalid_grant', settingsWritten: false, tokenPath: '', settingsPath: '' }
+          : { ready: true, status: 'existing', settingsWritten: false, tokenPath: '', settingsPath: '' },
+      })
+
+      const link = await manager.getLink({})
+      expect(spawnedBrowserEnv).toBeTruthy()
+      await expect(link.newSession({ cwd: dir, mcpServers: [] })).rejects.toMatchObject({
+        code: 'AGY_ACCOUNT_AUTH_REQUIRED',
+      })
+      expect(terminated).toBe(true)
+      expect(manager.currentLink).toBeUndefined()
+      await manager.dispose()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

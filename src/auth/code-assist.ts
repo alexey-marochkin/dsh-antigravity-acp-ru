@@ -1,14 +1,15 @@
 /**
  * Cloud Code Assist HTTP 套餐额度取数（`loadCodeAssist` → `retrieveUserQuotaSummary`）。
  *
- * Квота профиля берётся по его ACP credentials; refresh выполняется в памяти без записи токенов.
+ * Квота профиля использует его ACP credentials; при ротации refresh_token сохраняется новый ключ.
  * 线身份头复用 `@cortexkit/antigravity-auth-core` 的 `buildAntigravityHarnessBootstrapHeaders`。
  */
 import { buildAntigravityHarnessBootstrapHeaders } from '@cortexkit/antigravity-auth-core'
 import type { QuotaErrorCode, QuotaGroup, QuotaSnapshot } from '../shared/rpc-contract.js'
 import { redactSensitiveText } from '../runtime/redact.js'
 import { refreshAccessToken } from './oauth-client.js'
-import { isTokenUsable, managedRefreshClient, readCliTokenDetail, readManagedCredentials } from './token-store.js'
+import { assertRefreshAllowed, AuthFailure, checkGeneration } from './refresh-guard.js'
+import { isTokenUsable, managedRefreshClient, readCliTokenDetail, readManagedCredentials, refreshManaged } from './token-store.js'
 import type { KeyringReader, ManagedCredentials } from './token-store.js'
 
 export const CODE_ASSIST_BASE_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal'
@@ -205,7 +206,13 @@ async function queryQuotaWithToken(accessToken: string, updatedAt: string, deps:
 
 // Читает квоту переданного профиля; системные HOME и keyring не входят в поиск.
 export function fetchManagedQuotaSnapshot(home: string, deps: CodeAssistDeps = {}): Promise<QuotaSnapshot> {
-  return quotaSnapshot(deps, () => readManagedCredentials(home, deps.readFileImpl))
+  let generation: string
+  return quotaSnapshot(deps, async () => {
+    generation = assertRefreshAllowed(home, (deps.now ?? Date.now)())
+    const credentials = await readManagedCredentials(home, deps.readFileImpl)
+    checkGeneration(home, generation)
+    return credentials
+  }, async credentials => (await refreshManaged(home, generation, credentials, { ...deps, timeoutMs: effectiveTimeoutMs(deps) })).accessToken)
 }
 
 // Старый интерфейс чтения CLI; изолированные профили его не вызывают.
@@ -225,6 +232,7 @@ export function fetchQuotaSnapshot(deps: CodeAssistDeps = {}): Promise<QuotaSnap
 async function quotaSnapshot(
   deps: CodeAssistDeps,
   readCredentials: () => Promise<ManagedCredentials | undefined>,
+  refresh = (credentials: ManagedCredentials) => refreshInMemory(credentials, deps),
 ): Promise<QuotaSnapshot> {
   const now = deps.now ?? Date.now
   const updatedAt = new Date(now()).toISOString()
@@ -236,19 +244,19 @@ async function quotaSnapshot(
     const { state } = credentials
     const accessToken = isTokenUsable(state, now())
       ? (state.accessToken as string)
-      : await refreshInMemory(credentials, deps)
+      : await refresh(credentials)
 
     try {
       return await queryQuotaWithToken(accessToken, updatedAt, deps)
     } catch (error) {
       if (error instanceof QuotaError && error.code === 'request-failed' && (error.status === 401 || error.status === 403)) {
-        const freshToken = await refreshInMemory(credentials, deps)
+        const freshToken = await refresh(credentials)
         return await queryQuotaWithToken(freshToken, updatedAt, deps)
       }
       throw error
     }
   } catch (error) {
-    const code: QuotaErrorCode = error instanceof QuotaError ? error.code : 'request-failed'
+    const code: QuotaErrorCode = error instanceof AuthFailure ? error.kind : error instanceof QuotaError ? error.code : 'request-failed'
     const message = error instanceof Error ? error.message : String(error)
     return failure(updatedAt, code, message)
   }

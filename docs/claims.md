@@ -4,6 +4,10 @@
 背景：2026-11-18 的排查里发现，若干“设计依据”其实是推断而非实测（最典型的是把
 429 归因于并发），而推断写进代码后会被当成事实继续引用。
 
+### Штатный вход CLI по кнопке (Desktop)
+
+🟡 `agy acp --login` — штатная команда; совместимость расположения и формата файлов с установленным CLI проверяется при каждом входе отдельным `session/new`, а не предполагается по успешному выходу процесса. Положительный вход Google проверяет пользователь; автоматические тесты используют синтетические данные. Ошибка чтения профиля, несовпадение Google-адреса или отсутствие каталога не считаются успехом.
+
 ## 证据等级
 
 - ✅ **真机实测**：有日志、探针或真机运行记录；改动前必须重跑对应验证。
@@ -53,6 +57,16 @@
 | 36 | 已存在的 ACP 会话在 live 复用（`reuse`）与跨进程恢复（`session/resume`）时，均支持原位调用 `session/set_config_option` 热切 `thought_level`（如 `low → high → medium → xhigh`）与 `model`（含跨家族 `gemini-4-neon ↔ claude-opus-5-5` 与 `gemini-4-neon ↔ gemini-4-hydrogen`），无需重开会话或全量重放历史，上下文完整保留 | `src/session/session-coordinator.ts`、`src/session/model-router.ts`、`src/session/adapter.ts` | ✅ | 2026-11-29 真机 `agy 1.5.18` 探针 + `tests/real-session-core.test.ts`：同一 `sessionId` 连续跨档位、跨模型（Gemini↔Claude）及跨进程 `resume` 后切换档位/模型均记住第 1 轮暗号，transcript 实测按目标模型与档位执行 |
 | 37 | `agy acp` 单次 `session/prompt` 的 `USER_INPUT` 存在 ~178–180 KB 硬截断上限；超过时从尾部静默截断（`<truncated N bytes>`），导致冷重放长历史时截断最近几轮和 `<dsh-current-request>` | `src/session/session-coordinator.ts`、`src/session/adapter.ts`（消除非必要冷重放）；`src/session/transcript.ts`（冷重放 150 KB UTF-8 字节预算：先省略旧工具结果、再省略最早消息，均显式标记，当前请求必达；issue #6） | ✅ | 2026-11-29 实机取证：`session-3ff02019` 对应 ACP `5c7685e5` step 0 `USER_INPUT` 截断在 178,448 字符并附 `<truncated 148197 bytes>` |
 | 38 | Antigravity ACP Server 1.5.2 на Windows в одном рабочем чате восемь раз завершил следующий запрос в существующей сессии ошибкой JSON в `AugmentToolDefinitionWithField` / `NewExecutor`, без шага генерации в этом ходе. Первые восемь ходов в новых ACP-сессиях были успешны. Конкретный инструмент и внутренний источник входного JSON не установлены. | `src/session/turn-runner.ts`, `src/session/adapter.ts` | ✅ Наблюдение по локальным журналам 02.12.2026; 🟡 автоповтор проверен офлайн | Сверка журнала DSH с `steps` Antigravity; исходный каталог из 54 инструментов был одинаковым на успешных и сбойных ходах. `tests/executor-json-retry.test.ts` проверяет обход, но не воспроизводит дефект агента. |
+
+## Исследование фонового входа ACP (2026-12-10)
+
+Ниже — результаты исследования и ограничения экспериментального кандидата `1.2.5-ru.2`. Полный запрет запуска не является политикой рабочего выпуска: в нём сохранён штатный ACP с постоянным HOME аккаунта. Динамическая проверка вкладок отложена.
+
+- **Подтверждено статически, не живым OAuth:** Windows standalone 1.5.2, SHA-256 `722d5677f5547e49e2f4796d21ae1d638e0186ec0ecd49b69b12ed6a2de81e54`. В байткоде PyInstaller `AgyAdapter._assert_authenticated` вызывает `_ensure_oauth_logged_in`. `OAuthCredentialManager.get_access_token` после `_cached_or_refreshed_token_locked()` с результатом `None` безусловно переходит в `_interactive_login_and_store()` (строки 590, 598–601); `_run_redirect_server` открывает loopback-сервер и вызывает `webbrowser.open`. Свежесть токена до запуска не исключает последующий отзыв.
+- **Недостаточно доказательств для допуска:** [документация unified ACP](https://antigravity.google/docs/ide/extensions/acp/#authentication) описывает `Authentication required` без credentials и отдельный интерактивный `--login`, но не фиксирует релиз и все ошибки refresh. В подписанном Google Windows `agy.exe`, SHA-256 `d9ed57ca40f41b2df6b063c47691c0bad0957f95b1cd8c633be6e463e90f6cd4`, таблица функций Go показывает отдельные ветви `EnsureAuthenticated → trySilentAuthCommitted` и `authenticateOAuthPersonal → waitForBrowser`. Это не доказывает поведение всей динамической цепочки backend при отзыве токена. `-p` — режим вывода CLI, не флаг запрета входа ACP. Наличие `BROWSER`, pipes или изолированного HOME также не является такой гарантией.
+- **Двухслойный перехват в рабочем плагине (`1.2.5-ru.4`):** окружение дочернего ACP всегда получает системную команду-заглушку `BROWSER` с кодом выхода `0` (`%SystemRoot%\System32\systray.exe` / `rundll32.exe` на Windows, `/usr/bin/true` или `/bin/true` на POSIX), которая в Python `webbrowser` ставится в начало `_tryorder` перед `WindowsDefault` (`os.startfile`). Поток `stderr` читается в реальном времени: при обнаружении `Launching browser login flow` или `Open the following link to authenticate the ACP server:` процесс ACP немедленно завершается без ожидания таймаута, а активные запросы переводятся в штатный путь проверки/ошибки авторизации (`onAuthRequired`).
+
+- **Дополнительная статическая проверка unified (тот же SHA-256):** `Manager.EnsureAuthenticated` читает settings, для personal восстанавливает CLI provider и вызывает `trySilentAuthCommitted`; интерактивный `waitForBrowser` находится в отдельном пути явного `authenticate`. `forceFileFromEnv` читает `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`; `ActiveCLITokenFilePath` различает старый файловый путь и слоты по `AGY_UNIFIED_LOGIN`. Подготовленный launcher разрешает только `acp` и выделяет временный HOME с файловой копией одного access token без refresh. Приёмочный запуск с фиктивным токеном в Windows Job не был разрешён хостом: такой Job не изолирует существующую оболочку Windows. Отрицательный динамический результат **не получен**, список допущенных хешей пуст. В standalone `_auth_state_from_settings` не имеет отдельной ветви external-access-token.
 
 ## 优先补验顺序（剩余未实机验证项）
 
