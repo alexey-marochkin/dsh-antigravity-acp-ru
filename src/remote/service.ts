@@ -83,6 +83,7 @@ export interface AntigravityRemoteOptions {
   deps?: CodeAssistDeps
   isCliInstalled?: () => boolean
   isTerminalLoginAvailable?: () => boolean
+  isNoBrowserLoginAvailable?: () => boolean
   log?: { info(message: string): void; warn(message: string, error?: unknown): void }
 }
 
@@ -127,6 +128,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
   async startAccountLogin(request?: StartLoginRequest): Promise<AccountsResult> {
     const parsed = parseStartLoginRequest(request)
     if (parsed.terminal && !this._options.isTerminalLoginAvailable?.()) throw new Error('Вход через терминал недоступен. Выберите официальный CLI на хосте Windows с доступной интерактивной консолью.')
+    if (parsed.noBrowser && !this._options.isNoBrowserLoginAvailable?.()) throw new Error('Вход по коду CLI недоступен. Выберите официальный CLI (agy) и убедитесь, что он установлен.')
     const outcome = await this._options.accounts.startLogin(parsed)
     return { ...outcome.snapshot, ...this.loginCapabilities(), message: outcome.message }
   }
@@ -221,6 +223,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
     return {
       cliInstalled: this._options.isCliInstalled?.() === true,
       terminalLoginAvailable: this._options.isTerminalLoginAvailable?.() === true,
+      noBrowserLoginAvailable: this._options.isNoBrowserLoginAvailable?.() === true,
     }
   }
 

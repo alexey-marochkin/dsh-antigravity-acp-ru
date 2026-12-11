@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import type { SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import { afterEach, expect, it, vi } from 'vitest'
-import { NATIVE_CLI_AUTH_FILES, runNativeRelogin } from '../src/runtime/native-relogin.js'
+import { NATIVE_CLI_AUTH_FILES, runNativeRelogin, sanitizeCliAuthCode } from '../src/runtime/native-relogin.js'
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
@@ -105,4 +105,113 @@ it.skipIf(process.platform !== 'win32')('отмена видимого вход�
 
 it('отказывается запускать CLI в непустом HOME',async()=>{
   const f=fixture('ok'); writeFileSync(join(f.stage,'preserve'),'old'); await expect(f.run()).rejects.toThrow('изолированный каталог'); expect(f.specs).toHaveLength(0)
+})
+
+it('режим noBrowser запускает agy login --no-browser, передаёт код в stdin и подтверждает профиль холодной пробой', async () => {
+  const stage = mkdtempSync(join(tmpdir(), 'native-nobrowser-')); roots.push(stage)
+  const exe = join(stage, '..', 'fake-agy')
+  const noBrowserUrl = 'https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=test&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=st123'
+  const specs: SubprocessSpawnSpec[] = []; const events: string[] = []; const receivedStdin: string[] = []
+  let submitFn: ((raw: string) => void) | undefined
+  const onAuthUrl = vi.fn()
+  const subprocess = { spawn(spec: SubprocessSpawnSpec) {
+    specs.push(spec)
+    const home = spec.env!.HOME!
+    const isLogin = spec.argv[1] === 'login'
+    const stdout = new PassThrough(); const stderr = new PassThrough()
+    let done!: (value: { exitCode: number | null; signal?: string }) => void
+    const pending = new Promise<{ exitCode: number | null; signal?: string }>(r => { done = r })
+    const stdin = new Writable({ write(chunk, _, cb) {
+      const text = String(chunk)
+      if (isLogin) {
+        receivedStdin.push(text)
+        mkdirSync(dirname(join(home, tokenFile)), { recursive: true })
+        writeFileSync(join(home, tokenFile), initial)
+        done({ exitCode: 0 })
+        cb(); return
+      }
+      const req = JSON.parse(text)
+      if (req.method === 'session/new') writeFileSync(join(home, tokenFile), initial.replace('first', 'confirmed'))
+      const reply = req.method === 'initialize'
+        ? { result: { protocolVersion: 1 } }
+        : { result: { sessionId: 'native-nb', configOptions: [{ type: 'select', category: 'model', id: 'm', options: [{ value: 'gemini', name: 'Model' }] }] } }
+      stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, ...reply }) + '\n'); cb()
+    } })
+    if (isLogin) queueMicrotask(() => {
+      stdout.write(`Open this URL in a browser to sign in with Google:\n\n  ${noBrowserUrl}\n\nPaste the authorization code (or full callback URL) and press Enter:\n`)
+    })
+    return { stdin, stdout, stderr, done: pending, terminate() { done({ exitCode: 1 }); stdout.end(); stderr.end() }, waitForExit: async () => true }
+  } }
+
+  const promise = runNativeRelogin({
+    noBrowser: true, subprocess: subprocess as never, executable: exe, stageHome: stage,
+    loginTimeoutMs: 2000, probeTimeoutMs: 2000,
+    onCodePrompt: fn => { submitFn = fn },
+    onAuthUrl: u => { onAuthUrl(u); submitFn?.('  4/0SecretAuthCode123  ') },
+    onDiagnostic: e => { events.push(e) },
+  })
+  const result = await promise
+  expect(specs.map(s => s.argv)).toEqual([[exe, 'login', '--no-browser'], [exe, 'acp']])
+  expect(specs[0]!.stdio).toEqual({ stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
+  expect(specs[0]!.env).toMatchObject({ AGY_CLI_FORCE_FILE_TOKEN_STORAGE: 'true', AGY_UNIFIED_LOGIN: 'false', BROWSER: expect.any(String) })
+  expect(onAuthUrl.mock.calls).toEqual([[noBrowserUrl]])
+  expect(receivedStdin).toEqual(['4/0SecretAuthCode123\n'])
+  expect(result.accessToken).toBe('confirmed')
+  expect(events).toContain('login.spawn argv=agy login --no-browser stdin=pipe')
+  expect(events).toContain('login.code.submitted')
+  expect(events.join('\n')).not.toMatch(/4\/0SecretAuthCode123|https:|st123/)
+})
+
+it('режим noBrowser сообщает о неподдерживаемой версии CLI и об отклонённом коде, не раскрывая сырой вывод', async () => {
+  for (const scenario of ['unsupported', 'invalid_grant'] as const) {
+    const stage = mkdtempSync(join(tmpdir(), `native-nb-${scenario}-`)); roots.push(stage)
+    const exe = join(stage, '..', 'fake-agy')
+    const events: string[] = []
+    let submitFn: ((raw: string) => void) | undefined
+    const noBrowserUrl = 'https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=st1'
+    const subprocess = { spawn() {
+      const stdout = new PassThrough(); const stderr = new PassThrough()
+      let done!: (value: { exitCode: number | null }) => void
+      const pending = new Promise<{ exitCode: number | null }>(r => { done = r })
+      const stdin = new Writable({ write(_chunk, _, cb) {
+        if (scenario === 'invalid_grant') {
+          stderr.write('Error: token exchange failed: oauth2: "invalid_grant" "Malformed auth code." raw-secret\n')
+          done({ exitCode: 1 })
+        }
+        cb()
+      } })
+      queueMicrotask(() => {
+        if (scenario === 'unsupported') {
+          stderr.write('Error: unexpected argument "login". raw-secret\n')
+          done({ exitCode: 2 })
+        } else {
+          stdout.write(`  ${noBrowserUrl}\n`)
+        }
+      })
+      return { stdin, stdout, stderr, done: pending, terminate() { done({ exitCode: 1 }); stdout.end(); stderr.end() }, waitForExit: async () => true }
+    } }
+
+    const err = await runNativeRelogin({
+      noBrowser: true, subprocess: subprocess as never, executable: exe, stageHome: stage,
+      onCodePrompt: fn => { submitFn = fn },
+      onAuthUrl: () => { submitFn?.('bad-code') },
+      onDiagnostic: e => { events.push(e) },
+    }).then(() => undefined, e => e as Error)
+
+    expect(err).toBeInstanceOf(Error)
+    expect(err!.message).toContain(scenario === 'unsupported' ? 'не поддерживает вход через agy login --no-browser' : 'Код авторизации отклонён Google')
+    expect(err!.message).not.toContain('raw-secret')
+    expect(events).toContain(`login.stderr reason=${scenario}`)
+    expect(events.join('\n')).not.toMatch(/raw-secret|bad-code/)
+  }
+})
+
+it('sanitizeCliAuthCode принимает чистый код и callback URL, отклоняет пробелы, переносы строк и URL без code', () => {
+  expect(sanitizeCliAuthCode(' 4/0Abc_123-xyz ')).toBe('4/0Abc_123-xyz')
+  expect(sanitizeCliAuthCode('https://antigravity.google/oauth-callback?state=s&code=4/0Abc')).toBe('https://antigravity.google/oauth-callback?state=s&code=4/0Abc')
+  expect(() => sanitizeCliAuthCode('   ')).toThrow('Вставьте код')
+  expect(() => sanitizeCliAuthCode('code1\ncode2')).toThrow('пробелов и переносов')
+  expect(() => sanitizeCliAuthCode('code1 code2')).toThrow('пробелов и переносов')
+  expect(() => sanitizeCliAuthCode('https://antigravity.google/oauth-callback?state=s')).toThrow('отсутствует параметр code')
+  expect(() => sanitizeCliAuthCode('https://antigravity.google/oauth-callback?error=access_denied')).toThrow('access_denied')
 })

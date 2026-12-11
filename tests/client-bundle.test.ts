@@ -254,6 +254,45 @@ describe('dist/client.js bundled TSX client', () => {
     } finally { await act(async () => tree?.unmount()) }
   })
 
+  it('режим cli с noBrowserLoginAvailable показывает «Войти по коду CLI» и форму ввода кода авторизации', async () => {
+    const testCard = { id: 'existing', alias: 'Серверный профиль', active: true, ready: true, system: false, createdAt: 1 }
+    const cliAuthUrl = 'https://accounts.google.com/o/oauth2/auth?client_id=c&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=s1'
+    let state: AccountsResult = {
+      accounts: [testCard], activeAccountId: testCard.id, cliInstalled: true,
+      terminalLoginAvailable: false, noBrowserLoginAvailable: true, auth: { phase: 'idle' },
+    }
+    const start = vi.fn(async (_: StartLoginRequest) => {
+      state = { ...state, auth: { phase: 'waiting', mode: 'relogin', accountId: testCard.id, manualCallback: true, authUrl: cliAuthUrl, message: 'Вставьте код' } }
+      return state
+    })
+    const submit = vi.fn(async (_: { callbackUrl: string }) => {
+      state = { ...state, auth: { phase: 'exchanging', mode: 'relogin', accountId: testCard.id, message: 'Проверка CLI…' } }
+      return state
+    })
+    const { slots } = loadClientBundleWithService({
+      listAccounts: async () => state, startAccountLogin: start, submitAccountCallback: submit,
+      listModels: async () => ({ status: 'ok', models: [] }), readQuota: async () => ({ status: 'ok', updatedAt: 'test', groups: [] }),
+    }, 'cli')
+    const slot = slots.get('antigravity-acp')!
+    let tree!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => { tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } })) })
+      expect(tree.root.findAllByType('button').some(b => b.children.includes('Войти через терминал'))).toBe(false)
+      const cliBtn = tree.root.findAllByType('button').find(b => b.children.includes('Войти по коду CLI'))!
+      expect(cliBtn).toBeDefined()
+      await act(async () => { cliBtn.props.onClick() })
+      expect(start.mock.calls).toEqual([[{ mode: 'relogin', id: 'existing', noBrowser: true }]])
+      const codeInput = tree.root.findAllByType('input').find(i => String(i.props.placeholder || '').includes('antigravity.google/oauth-callback'))!
+      expect(codeInput).toBeDefined()
+      await act(async () => { codeInput.props.onChange({ target: { value: '4/0CliCodeValue' } }) })
+      const submitBtn = tree.root.findAllByType('button').find(b => b.children.includes('Подтвердить код'))!
+      expect(submitBtn).toBeDefined()
+      await act(async () => { submitBtn.props.onClick() })
+      expect(submit.mock.calls).toEqual([[{ callbackUrl: '4/0CliCodeValue' }]])
+      expect(JSON.stringify(tree.toJSON())).toContain('Проверка CLI…')
+    } finally { await act(async () => tree?.unmount()) }
+  })
+
   it.each([true, false])('повторный вход обновляет именно выбранную карточку (успех: %s)', async success => {
     vi.useFakeTimers()
     const testCard = { id: 'existing', alias: '账号 2', active: true, ready: true, system: false, createdAt: 1 }

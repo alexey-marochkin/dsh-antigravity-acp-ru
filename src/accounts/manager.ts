@@ -53,7 +53,15 @@ export interface AccountActionResult {
   message: string
 }
 
-export type NativeRelogin = (input: { home: string; terminal: boolean; signal: AbortSignal; onDiagnostic: (event: string) => void; onAuthUrl: (url: string) => void }) => Promise<{
+export type NativeRelogin = (input: {
+  home: string
+  terminal: boolean
+  noBrowser?: boolean
+  signal: AbortSignal
+  onDiagnostic: (event: string) => void
+  onAuthUrl: (url: string) => void
+  onCodePrompt?: (submit: (codeOrUrl: string) => void) => void
+}) => Promise<{
   accessToken: string
   files: readonly string[]
   configOptions: SessionConfigOption[]
@@ -137,6 +145,7 @@ export class AccountsManager {
   private attempt?: LoginTarget
   private authReset?: ReturnType<typeof setTimeout>
   private nativeAbort?: AbortController
+  private nativeSubmit?: (codeOrUrl: string) => void
   private readonly resolveNativeRelogin: AccountsManagerOptions['resolveNativeRelogin']
   private readonly onNativeConfirmed: AccountsManagerOptions['onNativeConfirmed']
   private disposed = false
@@ -228,8 +237,13 @@ export class AccountsManager {
     }
   }
 
-  async startLogin(input: { mode: 'add' | 'relogin'; id?: string; alias?: string; terminal?: boolean }): Promise<AccountActionResult> {
-    if (input.terminal && (input.mode !== 'relogin' || !this.resolveNativeRelogin)) throw new Error('Вход через терминал доступен только для существующей карточки официального CLI.')
+  async startLogin(input: { mode: 'add' | 'relogin'; id?: string; alias?: string; terminal?: boolean; noBrowser?: boolean }): Promise<AccountActionResult> {
+    if (input.terminal && input.noBrowser) throw new Error('Нельзя одновременно выбрать вход через терминал и по коду CLI.')
+    if ((input.terminal || input.noBrowser) && (input.mode !== 'relogin' || !this.resolveNativeRelogin)) {
+      throw new Error(input.noBrowser
+        ? 'Вход по коду CLI доступен только для существующей карточки официального CLI.'
+        : 'Вход через терминал доступен только для существующей карточки официального CLI.')
+    }
     const target = this.beginAttempt(input)
     this.setAuth({ phase: 'preparing', mode: target.kind, message: 'Подготовка процесса авторизации…', accountId: target.id, startedAt: this.now() })
     if (target.kind === 'relogin' && this.resolveNativeRelogin) {
@@ -237,13 +251,20 @@ export class AccountsManager {
         const native = await this.resolveNativeRelogin()
         if (this.disposed || this.attempt !== target) throw new Error('Вход отменён.')
         if (input.terminal && !native) throw new Error('Вход через терминал требует выбранного официального CLI.')
+        if (input.noBrowser && !native) throw new Error('Вход по коду CLI требует выбранного официального CLI.')
         if (native) {
           if (!target.email) throw new Error('На карточке нет адреса Google для проверки владельца.')
           const abort = new AbortController()
           this.nativeAbort = abort
-          const message = input.terminal ? 'Завершите вход в отдельном окне терминала на компьютере с DSH.' : 'Ожидание штатного входа Google через официальный CLI…'
-          this.setAuth({ phase: 'waiting', mode: 'relogin', manualCallback: false, message, accountId: target.id, startedAt: this.auth.startedAt })
-          void this.finishNativeLogin(target, native, abort, input.terminal === true)
+          this.nativeSubmit = undefined
+          const noBrowser = input.noBrowser === true
+          const message = input.terminal
+            ? 'Завершите вход в отдельном окне терминала на компьютере с DSH.'
+            : noBrowser
+              ? 'Подготовка ссылки авторизации официального CLI…'
+              : 'Ожидание штатного входа Google через официальный CLI…'
+          this.setAuth({ phase: 'waiting', mode: 'relogin', manualCallback: noBrowser, message, accountId: target.id, startedAt: this.auth.startedAt })
+          void this.finishNativeLogin(target, native, abort, input.terminal === true, noBrowser)
           return { snapshot: this.snapshot(), message }
         }
       } catch (error) {
@@ -325,6 +346,21 @@ export class AccountsManager {
   }
 
   submitCallback(callbackUrl: string): AccountActionResult {
+    if (this.nativeSubmit) {
+      const submit = this.nativeSubmit
+      submit(callbackUrl)
+      this.nativeSubmit = undefined
+      this.setAuth({
+        phase: 'exchanging',
+        mode: 'relogin',
+        accountId: this.auth.accountId,
+        startedAt: this.auth.startedAt,
+        ...(this.auth.diagnosticLog ? { diagnosticLog: this.auth.diagnosticLog } : {}),
+        message: 'Код получен, выполняется обмен токенов и проверка официального CLI…',
+      })
+      return { snapshot: this.snapshot(), message: 'Код получен, выполняется проверка официального CLI…' }
+    }
+    if (this.nativeAbort) throw new Error('Официальный CLI сейчас не ожидает ввод кода авторизации')
     if (!this.login) throw new Error('Сейчас нет ожидающего завершения входа')
     this.login.submit(callbackUrl)
     return { snapshot: this.snapshot(), message: 'URL обратного вызова получен, завершается вход…' }
@@ -380,6 +416,7 @@ export class AccountsManager {
     if (!target) return { snapshot: this.snapshot(), message: 'Сейчас нет активного процесса входа' }
     const active = this.login
     this.attempt = undefined
+    this.nativeSubmit = undefined
     this.nativeAbort?.abort()
     this.nativeAbort = undefined
     this.login = undefined
@@ -421,6 +458,7 @@ export class AccountsManager {
   async dispose(): Promise<void> {
     this.disposed = true
     this.attempt = undefined
+    this.nativeSubmit = undefined
     this.nativeAbort?.abort()
     this.nativeAbort = undefined
     if (this.authReset) { clearTimeout(this.authReset); this.authReset = undefined }
@@ -435,7 +473,7 @@ export class AccountsManager {
   /* ── 内部方法 ────────────────────────────────────────────────────── */
 
   // Запускает CLI только в чистом HOME, проверяет владельца и публикует подтверждённое состояние без выдачи standalone credentials.
-  private async finishNativeLogin(target: LoginTarget, login: NativeRelogin, abort: AbortController, terminal: boolean): Promise<void> {
+  private async finishNativeLogin(target: LoginTarget, login: NativeRelogin, abort: AbortController, terminal: boolean, noBrowser: boolean): Promise<void> {
     const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(this.loginTimeoutMs)])
     const active = () => !this.disposed && this.attempt === target && !signal.aborted
     const verify = () => { if (!active()) throw new Error('Вход отменён или истекло время ожидания.') }
@@ -453,10 +491,30 @@ export class AccountsManager {
       record('Подготовка временного профиля официального CLI.')
       stage = await mkdtemp(join(this.baseDir, '.native-login-'))
       verify()
-      const result = await login({ home: stage, signal, terminal, onDiagnostic: record, onAuthUrl: url => {
-        if (active()) this.setAuth({ ...this.auth, phase: 'waiting', authUrl: url })
-      } })
+      const result = await login({
+        home: stage,
+        signal,
+        terminal,
+        noBrowser,
+        onDiagnostic: record,
+        onCodePrompt: submit => {
+          if (active()) this.nativeSubmit = submit
+        },
+        onAuthUrl: url => {
+          if (!active()) return
+          this.setAuth({
+            ...this.auth,
+            phase: 'waiting',
+            authUrl: url,
+            ...(noBrowser ? {
+              manualCallback: true,
+              message: 'Откройте ссылку в браузере, войдите в Google и вставьте полученный код авторизации или URL обратного вызова.',
+            } : {}),
+          })
+        },
+      })
       verify()
+      this.nativeSubmit = undefined
       record('Проверка адреса Google для карточки.')
       this.setAuth({ phase: 'exchanging', mode: 'relogin', accountId: target.id, diagnosticLog: [...diagnosticLog], message: 'Проверка адреса Google…' })
       const email = await fetchUserEmail(result.accessToken, (url, init) => this.fetchImpl(url, {
@@ -485,7 +543,10 @@ export class AccountsManager {
       if (!this.disposed && this.attempt === target) this.setAuth({ phase: 'failed', mode: 'relogin', accountId: target.id, diagnosticLog: [...diagnosticLog],
         message: redactSensitiveText(error instanceof Error ? error.message : 'Не удалось завершить вход CLI.') })
     } finally {
-      if (this.nativeAbort === abort) this.nativeAbort = undefined
+      if (this.nativeAbort === abort) {
+        this.nativeAbort = undefined
+        this.nativeSubmit = undefined
+      }
       if (this.attempt === target) this.attempt = undefined
       if (stage) await rm(stage, { recursive: true, force: true }).catch(() => undefined)
     }

@@ -116,9 +116,9 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       const binary = await ensureAgentBinary({ backend: config.acpBackend, binaryPath: config.binaryPath, cliPath: config.agyCliPath, version: acpVersion })
       assertCurrent()
       if (!isAgyCliExecutable(binary.executablePath)) return undefined
-      return async ({ home, terminal, signal, onAuthUrl, onDiagnostic }) => {
+      return async ({ home, terminal, noBrowser, signal, onAuthUrl, onCodePrompt, onDiagnostic }) => {
         assertCurrent()
-        const result = await runNativeRelogin({ executable: binary.executablePath, stageHome: home, subprocess: ctx.subprocess, terminal, signal, onAuthUrl, onDiagnostic,
+        const result = await runNativeRelogin({ executable: binary.executablePath, stageHome: home, subprocess: ctx.subprocess, terminal, noBrowser, signal, onAuthUrl, onCodePrompt, onDiagnostic,
           proxy: resolveProxy(config.proxyUrl ? { url: config.proxyUrl } : undefined) })
         return { ...result, assertCurrent }
       }
@@ -235,19 +235,26 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   const unregisterAdapter = ctx.llm.registerAdapter([AGY_PROVIDER_ID], adapter)
 
+  const resolveConfiguredCli = (): string | undefined => {
+    if (config.acpBackend !== 'cli') return undefined
+    const override = config.binaryPath?.trim()
+    const envPath = process.env.AGY_ACP_BIN?.trim()
+    const cli = override || (envPath && isAgyCliExecutable(envPath) ? envPath : findCli())
+    return cli && isAgyCliExecutable(cli) && existsSync(cli) ? cli : undefined
+  }
+
   // 注册唯一 RPC 网关：`remote.antigravity`。
   registerAntigravityRemote(ctx)
   ctx.plugin(AntigravityRemoteService, {
     accounts,
     deps: { fetchImpl: pluginFetch },
     isCliInstalled: () => Boolean(findCli()),
-    isTerminalLoginAvailable: () => {
-      if (process.platform !== 'win32' || config.acpBackend !== 'cli' || process.env.SESSIONNAME?.toLowerCase() === 'services') return false
-      const override = config.binaryPath?.trim()
-      const envPath = process.env.AGY_ACP_BIN?.trim()
-      const cli = override || (envPath && isAgyCliExecutable(envPath) ? envPath : findCli())
-      return Boolean(cli && isAgyCliExecutable(cli) && existsSync(cli))
-    },
+    isTerminalLoginAvailable: () => (
+      process.platform === 'win32'
+      && process.env.SESSIONNAME?.toLowerCase() !== 'services'
+      && Boolean(resolveConfiguredCli())
+    ),
+    isNoBrowserLoginAvailable: () => Boolean(resolveConfiguredCli()),
     listModels: async (force) => {
       if (!activeAccount()) return { status: 'ok', models: [] }
       try {

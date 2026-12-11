@@ -46,6 +46,27 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     } finally { await accounts.dispose() }
   })
 
+  it('сверяет доступность входа по коду CLI (noBrowser) и запрещает несовместимые флаги', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-nobrowser-rpc-')); dirs.push(baseDir)
+    const accounts = new AccountsManager({ baseDir })
+    const start = vi.spyOn(accounts, 'startLogin').mockResolvedValue({ snapshot: accounts.snapshot(), message: 'ok' })
+    let enabled = false
+    const service = new AntigravityRemoteService(new Context(), { accounts, listModels: vi.fn(), installCli: vi.fn(), isNoBrowserLoginAvailable: () => enabled })
+    const request = { mode: 'relogin' as const, id: 'existing', noBrowser: true }
+    try {
+      expect((await service.listAccounts()).noBrowserLoginAvailable).toBe(false)
+      enabled = true
+      expect((await service.startAccountLogin(request)).noBrowserLoginAvailable).toBe(true)
+      expect(start).toHaveBeenCalledWith(request)
+      enabled = false
+      await expect(service.startAccountLogin(request)).rejects.toThrow('недоступен')
+      await expect(service.startAccountLogin({ ...request, mode: 'add' })).rejects.toThrow(TypeError)
+      await expect(service.startAccountLogin({ ...request, terminal: true })).rejects.toThrow(TypeError)
+      await expect(service.startAccountLogin({ ...request, noBrowser: 'true' as unknown as boolean })).rejects.toThrow(TypeError)
+      expect(start).toHaveBeenCalledTimes(1)
+    } finally { await accounts.dispose() }
+  })
+
   it('не запускает ACP, не читает авторизацию и не запрашивает квоту без профиля', async () => {
     const baseDir = mkdtempSync(join(tmpdir(), 'agy-empty-'))
     dirs.push(baseDir)

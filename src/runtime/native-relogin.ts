@@ -24,10 +24,14 @@ export interface NativeReloginOptions {
   signal?: AbortSignal
   /** Только явная кнопка Windows Desktop, не применяется к проверочному ACP. */
   terminal?: boolean
+  /** Режим `agy login --no-browser` с передачей кода/callback URL через stdin. */
+  noBrowser?: boolean
   proxy?: ProxySettings
   loginTimeoutMs?: number
   probeTimeoutMs?: number
   onAuthUrl?: (url: string) => void
+  /** Регистрирует одноразовый приёмник кода/URL обратного вызова для `noBrowser`. */
+  onCodePrompt?: (submit: (codeOrUrl: string) => void) => void
   /** Только нормализованные этапы и коды; без вывода CLI, путей и URL. */
   onDiagnostic?: (event: string) => void
 }
@@ -39,15 +43,33 @@ export interface NativeReloginResult {
   files: readonly string[]
 }
 
-// Из вывода CLI передаём в UI только полную ссылку Google OAuth с локальным callback.
-function loginUrl(line: string): string | undefined {
+// Проверяет код авторизации или callback URL перед записью одной строкой в stdin CLI.
+export function sanitizeCliAuthCode(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) throw new Error('Вставьте код авторизации или полный URL обратного вызова.')
+  if (trimmed.length > 4096) throw new Error('Введённая строка слишком длинная.')
+  if (/[\s\0]/.test(trimmed)) throw new Error('Код авторизации или URL не должны содержать пробелов и переносов строк.')
+  if (/^https?:\/\//i.test(trimmed)) {
+    let parsed: URL
+    try { parsed = new URL(trimmed) } catch { throw new Error('Некорректный URL обратного вызова.') }
+    const oauthError = parsed.searchParams.get('error')
+    if (oauthError) throw new Error(`Google вернул ошибку авторизации (${oauthError.replace(/[^\w.-]/g, '').slice(0, 64) || 'error'}).`)
+    if (!parsed.searchParams.get('code')?.trim()) throw new Error('В URL обратного вызова отсутствует параметр code.')
+  }
+  return trimmed
+}
+
+// Из вывода CLI передаём в UI только полную ссылку Google OAuth с допустимым callback.
+function loginUrl(line: string, allowNoBrowserCallback = false): string | undefined {
   for (const match of line.matchAll(/https:\/\/[^\s"'<>\x1b]+/g)) {
     try {
       const u = new URL(match[0])
       if (u.origin !== 'https://accounts.google.com' || u.username || u.password || u.hash || !['/o/oauth2/auth', '/o/oauth2/v2/auth'].includes(u.pathname)) continue
       if (u.searchParams.get('response_type') !== 'code' || !u.searchParams.get('state') || !u.searchParams.get('client_id')) continue
       const redirect = new URL(u.searchParams.get('redirect_uri') ?? '')
-      if (redirect.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(redirect.hostname) && !redirect.username && !redirect.password && !redirect.hash) return u.href
+      if (redirect.username || redirect.password || redirect.hash) continue
+      if (redirect.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(redirect.hostname)) return u.href
+      if (allowNoBrowserCallback && redirect.origin === 'https://antigravity.google' && redirect.pathname === '/oauth-callback') return u.href
     } catch { /* Частичные и посторонние ссылки отбрасываются. */ }
   }
   return undefined
@@ -56,6 +78,8 @@ function loginUrl(line: string): string | undefined {
 // Сопоставляем лишь известные признаки. В журнал никогда не передаётся исходная строка или код исключения.
 function reason(value: unknown): string {
   const text = value instanceof Error ? `${(value as NodeJS.ErrnoException).code ?? ''} ${value.message}` : typeof value === 'string' ? value : ''
+  if (/unexpected argument\s+"?login"?|unknown (?:sub)?command|flag provided but not defined:.*no-browser/i.test(text)) return 'unsupported'
+  if (/\binvalid_grant\b|malformed auth code/i.test(text)) return 'invalid_grant'
   if (/\b(?:tty|enotty)\b|(?:not (?:a |an )?|requires? (?:an? )?)interactive terminal|not a terminal|inappropriate ioctl/i.test(text)) return 'tty'
   if (/\b(?:proxyconnect|proxy|407)\b/i.test(text)) return 'proxy'
   if (/address already in use|\beaddrinuse\b|\bbind(?:ing)?\b|listen tcp/i.test(text)) return 'bind'
@@ -89,7 +113,7 @@ function watchOutput(stream: Readable | undefined, receive: (line: string) => vo
 // Исключаем унаследованные AGY_*, облачные токены, XDG и пути пользовательского профиля.
 function spawnNative(o: NativeReloginOptions, home: string, tmp: string, login: boolean, signal: AbortSignal) {
   signal.throwIfAborted()
-  const env = buildSubprocessEnv({ homeDir: home, binaryDir: dirname(o.executable), tmpDir: tmp, proxy: o.proxy, disableBrowser: !login })
+  const env = buildSubprocessEnv({ homeDir: home, binaryDir: dirname(o.executable), tmpDir: tmp, proxy: o.proxy, disableBrowser: !login || o.noBrowser === true })
   const isolated = { ...Object.fromEntries(Object.keys(process.env).map(k => [k, undefined])), ...env, AGY_UNIFIED_LOGIN: 'false' }
   if (login && o.terminal) {
     if (process.platform !== 'win32' || !/\.exe$/i.test(o.executable)) throw new Error('Видимый терминал доступен только для Windows CLI (.exe).')
@@ -98,6 +122,11 @@ function spawnNative(o: NativeReloginOptions, home: string, tmp: string, login: 
     const command = "$ErrorActionPreference='Stop'; $p=Start-Process -FilePath $env:AGY_LOGIN_EXECUTABLE -ArgumentList 'acp','--login' -WorkingDirectory $env:HOME -WindowStyle Normal -PassThru; $p.WaitForExit(); exit $p.ExitCode"
     return o.subprocess.spawn({ argv: [powershell, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command], cwd: home,
       env: { ...isolated, AGY_LOGIN_EXECUTABLE: o.executable }, stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' }, graceMs: 2000, signal })
+  }
+  if (login && o.noBrowser) {
+    return o.subprocess.spawn({ argv: [o.executable, 'login', '--no-browser'], cwd: home,
+      env: isolated,
+      stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' }, graceMs: 2000, signal })
   }
   return o.subprocess.spawn({ argv: [o.executable, 'acp', ...(login ? ['--login'] : [])], cwd: home,
     env: isolated,
@@ -143,6 +172,7 @@ export async function runNativeRelogin(o: NativeReloginOptions): Promise<NativeR
   try {
     enter('prepare')
     o.signal?.throwIfAborted()
+    if (o.terminal && o.noBrowser) throw new Error()
     if (!isAbsolute(o.executable) || !isAbsolute(o.stageHome) || !(await lstat(o.stageHome)).isDirectory() || (await readdir(o.stageHome)).length) throw new Error()
     const stage = resolve(o.stageHome)
     const tmp = join(stage, 'tmp')
@@ -150,13 +180,34 @@ export async function runNativeRelogin(o: NativeReloginOptions): Promise<NativeR
     deadline = AbortSignal.timeout(o.loginTimeoutMs ?? 300_000)
     const signal = AbortSignal.any([deadline, ...(o.signal ? [o.signal] : [])])
     phase = 'Штатный вход CLI не завершился успешно.'
-    enter(o.terminal ? 'login.spawn argv=agy acp --login console=visible' : 'login.spawn argv=agy acp --login stdin=ignore')
+    enter(o.terminal
+      ? 'login.spawn argv=agy acp --login console=visible'
+      : o.noBrowser
+        ? 'login.spawn argv=agy login --no-browser stdin=pipe'
+        : 'login.spawn argv=agy acp --login stdin=ignore')
     const login = spawnNative(o, stage, tmp, true, signal)
+    login.stdin?.on('error', () => undefined)
     let sent = false
+    let loginDone = false
+    let codeSubmitted = false
+    const submitCode = (raw: string) => {
+      if (signal.aborted || loginDone) throw new Error('Процесс входа CLI уже завершился.')
+      if (codeSubmitted) throw new Error('Код уже отправлен, дождитесь завершения проверки CLI.')
+      const sanitized = sanitizeCliAuthCode(raw)
+      const stdin = login.stdin
+      if (!stdin || stdin.destroyed || stdin.writableEnded) throw new Error('Канал ввода CLI уже закрыт.')
+      codeSubmitted = true
+      emit('login.code.submitted')
+      stdin.write(`${sanitized}\n`)
+      stdin.end()
+    }
     const notify = (line: string) => {
-      if (sent || !o.onAuthUrl || signal.aborted) return
-      const url = loginUrl(line)
-      if (url) { sent = true; o.onAuthUrl(url) }
+      if (sent || signal.aborted) return
+      const url = loginUrl(line, o.noBrowser === true)
+      if (!url) return
+      sent = true
+      if (o.noBrowser) o.onCodePrompt?.(submitCode)
+      o.onAuthUrl?.(url)
     }
     try {
       enter('login.done')
@@ -168,8 +219,19 @@ export async function runNativeRelogin(o: NativeReloginOptions): Promise<NativeR
       }
       const result = await withAbort(login.done, signal)
       exit('login', result)
-      if (result.exitCode !== 0 || result.signal) throw new Error()
-    } finally { await stop('login', login) }
+      if (result.exitCode !== 0 || result.signal) {
+        if (o.noBrowser && (reported.has('login.stderr reason=unsupported') || reported.has('login.stdout reason=unsupported'))) {
+          phase = 'Установленный официальный CLI не поддерживает вход через agy login --no-browser. Обновите agy до актуальной версии.'
+        } else if (o.noBrowser && codeSubmitted && (reported.has('login.stderr reason=invalid_grant') || reported.has('login.stdout reason=invalid_grant'))) {
+          phase = 'Код авторизации отклонён Google (неверный или просроченный). Начните вход заново.'
+        }
+        throw new Error()
+      }
+    } finally {
+      loginDone = true
+      try { if (o.noBrowser && login.stdin && !login.stdin.destroyed && !login.stdin.writableEnded) login.stdin.end() } catch { /* Игнорируем ошибку закрытия stdin. */ }
+      await stop('login', login)
+    }
     signal.throwIfAborted()
     phase = 'CLI не создал поддерживаемые файловые данные входа. Прежняя карточка не изменена.'
     enter('login.credentials')
@@ -197,7 +259,7 @@ export async function runNativeRelogin(o: NativeReloginOptions): Promise<NativeR
     let link: AgentLink | undefined
     let catalog: SessionConfigOption[]
     try {
-      watchOutput(child.stderr, line => { if (isInteractiveAuthStderr(line) || loginUrl(line)) { emit('probe.interactive'); interactive.abort() } }, output('probe.stderr'))
+      watchOutput(child.stderr, line => { if (isInteractiveAuthStderr(line) || loginUrl(line, true)) { emit('probe.interactive'); interactive.abort() } }, output('probe.stderr'))
       enter('probe.initialize')
       link = new AgentLink({ stream: agentStreamFromSubprocess(child), closeTimeoutMs: 500 })
       link.start()

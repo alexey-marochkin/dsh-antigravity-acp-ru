@@ -298,6 +298,17 @@ export function AccountsTab({
 
   const auth = state?.auth
   const authInFlight = auth?.phase === 'preparing' || auth?.phase === 'waiting' || auth?.phase === 'exchanging'
+  const isCliCodeFlow = React.useMemo(() => {
+    const url = auth?.authUrl
+    if (!url) return false
+    if (typeof URL === 'function') {
+      try {
+        const redirect = new URL(url).searchParams.get('redirect_uri')
+        return Boolean(redirect && new URL(redirect).hostname === 'antigravity.google')
+      } catch { return false }
+    }
+    return /[?&]redirect_uri=https%3A%2F%2Fantigravity\.google%2Foauth-callback(?:[&#]|$)/i.test(url)
+  }, [auth?.authUrl])
   const accounts = state?.accounts.filter(account => !account.system) ?? []
   const locked = !state || busy || authInFlight || installingCli
 
@@ -437,16 +448,23 @@ export function AccountsTab({
                 <TextInput
                   type="text"
                   style={{ flex: '1 1 200px', width: 'auto' }}
-                  placeholder={t('accounts.callbackPlaceholder')}
+                  placeholder={isCliCodeFlow ? t('accounts.cliCodePlaceholder') : t('accounts.callbackPlaceholder')}
                   value={callbackUrl}
                   onChange={(e) => setCallbackUrl(e.target.value)}
                 />
                 <Button
                   variant="primary"
                   disabled={!callbackUrl.trim() || busy}
-                  onClick={() => { void runAction(() => api.submitAccountCallback(callbackUrl.trim())) }}
+                  onClick={() => {
+                    const raw = callbackUrl.trim()
+                    void runAction(async () => {
+                      const next = await api.submitAccountCallback(raw)
+                      if (aliveRef.current) setCallbackUrl('')
+                      return next
+                    })
+                  }}
                 >
-                  {t('accounts.submitCallback')}
+                  {isCliCodeFlow ? t('accounts.submitCliCode') : t('accounts.submitCallback')}
                 </Button>
               </div>}
             </div>
@@ -493,6 +511,14 @@ export function AccountsTab({
                     void runAction(() => api.startAccountLogin({ ...target, terminal: true }), { ...target, alias: targetLabel(account, accounts, t) })
                   }}
                 >{t('accounts.terminalLogin')}</Button>}
+                {backend === 'cli' && state?.noBrowserLoginAvailable === true && <Button
+                  disabled={locked}
+                  aria-label={`${t('accounts.cliCodeLogin')}: ${targetLabel(account, accounts, t)}`}
+                  onClick={() => {
+                    const target = { mode: 'relogin' as const, id: account.id }
+                    void runAction(() => api.startAccountLogin({ ...target, noBrowser: true }), { ...target, alias: targetLabel(account, accounts, t) })
+                  }}
+                >{t('accounts.cliCodeLogin')}</Button>}
                 <ConfirmButton
                   label={t('accounts.delete')}
                   confirmLabel={t('accounts.confirmDelete')}

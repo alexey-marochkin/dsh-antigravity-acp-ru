@@ -97,4 +97,35 @@ describe('штатный повторный вход CLI на карточке',
     expect(() => publishNativeRelogin(base, dir, stage, [token], () => { throw Error('registry') })).toThrow('registry')
     expect(readFileSync(join(home, token), 'utf8')).toBe('old-token'); expect(readFileSync(join(home, settings), 'utf8')).toBe('old-settings')
   })
+
+  it('режим noBrowser показывает URL, принимает код через submitCallback и публикует профиль после проверки', async () => {
+    let finishCode!: (code: string) => void
+    const codeWait = new Promise<string>(resolve => { finishCode = resolve })
+    const { manager, dir, seen } = fixture(async ({ home, noBrowser, onAuthUrl, onCodePrompt }) => {
+      expect(noBrowser).toBe(true)
+      onCodePrompt?.(raw => {
+        if (!raw.trim()) throw new Error('Пустой код')
+        finishCode(raw)
+      })
+      onAuthUrl('https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=st&client_id=c&response_type=code')
+      const received = await codeWait
+      expect(received).toBe('4/0ValidCliCode')
+      put(home, token, 'native-nobrowser-verified')
+      return confirmed
+    })
+    try {
+      const started = await manager.startLogin({ mode: 'relogin', id: 'B', noBrowser: true })
+      expect(started.snapshot.auth).toMatchObject({ phase: 'waiting', manualCallback: true })
+      await vi.waitFor(() => expect(manager.snapshot().auth.authUrl).toContain('antigravity.google'))
+      // Ошибка валидации не должна сбрасывать активный приёмник кода.
+      expect(() => manager.submitCallback('   ')).toThrow('Пустой код')
+      const submitted = manager.submitCallback('4/0ValidCliCode')
+      expect(submitted.snapshot.auth.phase).toBe('exchanging')
+      expect(submitted.snapshot.auth.authUrl).toBeUndefined()
+      await vi.waitFor(() => expect(manager.snapshot().auth.phase).toBe('done'))
+      expect(readFileSync(join(dir, '.native-cli', token), 'utf8')).toBe('native-nobrowser-verified')
+      expect(manager.resolve('B')?.revision).toBe(1)
+      expect(seen).toEqual(['change', 'B'])
+    } finally { await manager.dispose() }
+  })
 })

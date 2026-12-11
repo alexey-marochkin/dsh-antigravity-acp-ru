@@ -125,6 +125,7 @@ export interface AccountsResult {
   auth: AccountAuthView
   cliInstalled: boolean
   terminalLoginAvailable?: boolean
+  noBrowserLoginAvailable?: boolean
   message?: string
 }
 
@@ -160,6 +161,7 @@ export interface ListModelsRequest {
 export interface StartLoginRequest {
   mode: 'add' | 'relogin'
   terminal?: boolean
+  noBrowser?: boolean
   id?: string
   alias?: string
 }
@@ -229,15 +231,18 @@ export function parseModelsResult(value: unknown): ModelsResult {
 export function parseStartLoginRequest(value: unknown): StartLoginRequest {
   if (!isRecord(value)) throw new TypeError('Invalid StartLoginRequest')
   if (value.mode !== 'add' && value.mode !== 'relogin') throw new TypeError('Invalid StartLoginRequest.mode')
-  const { id, alias, terminal } = value
+  const { id, alias, terminal, noBrowser } = value
   if (terminal !== undefined && typeof terminal !== 'boolean') throw new TypeError('Invalid StartLoginRequest.terminal')
-  if (terminal && value.mode !== 'relogin') throw new TypeError('Terminal login requires an existing account')
+  if (noBrowser !== undefined && typeof noBrowser !== 'boolean') throw new TypeError('Invalid StartLoginRequest.noBrowser')
+  if (terminal && noBrowser) throw new TypeError('Cannot combine terminal and noBrowser login')
+  if ((terminal || noBrowser) && value.mode !== 'relogin') throw new TypeError('Native CLI login requires an existing account')
   if (id !== undefined && (typeof id !== 'string' || !id.trim())) throw new TypeError('Invalid StartLoginRequest.id')
   if (alias !== undefined && typeof alias !== 'string') throw new TypeError('Invalid StartLoginRequest.alias')
   if (value.mode === 'relogin' && !id) throw new TypeError('StartLoginRequest.id is required for relogin')
   return {
     mode: value.mode,
     ...(terminal === undefined ? {} : { terminal }),
+    ...(noBrowser === undefined ? {} : { noBrowser }),
     ...(id === undefined ? {} : { id: id.trim() }),
     ...(alias === undefined ? {} : { alias: alias.slice(0, 80) }),
   }
@@ -280,6 +285,7 @@ export function parseAccountsResult(value: unknown): AccountsResult {
   if (value.auth.diagnosticLog !== undefined && (!Array.isArray(value.auth.diagnosticLog) || value.auth.diagnosticLog.length > 64 || !value.auth.diagnosticLog.every(line => typeof line === 'string' && line.length <= 512))) throw new TypeError('Invalid AccountsResult.auth.diagnosticLog')
   if (value.auth.manualCallback !== undefined && typeof value.auth.manualCallback !== 'boolean') throw new TypeError('Invalid AccountsResult.auth.manualCallback')
   if (value.terminalLoginAvailable !== undefined && typeof value.terminalLoginAvailable !== 'boolean') throw new TypeError('Invalid AccountsResult.terminalLoginAvailable')
+  if (value.noBrowserLoginAvailable !== undefined && typeof value.noBrowserLoginAvailable !== 'boolean') throw new TypeError('Invalid AccountsResult.noBrowserLoginAvailable')
   if (typeof value.cliInstalled !== 'boolean') throw new TypeError('Invalid AccountsResult.cliInstalled')
   return value as unknown as AccountsResult
 }

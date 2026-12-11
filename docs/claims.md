@@ -4,9 +4,11 @@
 背景：2026-11-18 的排查里发现，若干“设计依据”其实是推断而非实测（最典型的是把
 429 归因于并发），而推断写进代码后会被当成事实继续引用。
 
-### Штатный вход CLI по кнопке (Desktop)
+### Штатный вход CLI по кнопке (Desktop и Web `--no-browser`)
 
 🟡 `agy acp --login` — штатная команда; совместимость расположения и формата файлов с установленным CLI проверяется при каждом входе отдельным `session/new`, а не предполагается по успешному выходу процесса. Положительный вход Google проверяет пользователь; автоматические тесты используют синтетические данные. Ошибка чтения профиля, несовпадение Google-адреса или отсутствие каталога не считаются успехом.
+
+✅ На Linux-хосте Iris (`agy 1.5.28`, проверка 2026-12-11) `agy login --no-browser` в изолированном `HOME` с `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`, `AGY_UNIFIED_LOGIN=false` и `BROWSER=/usr/bin/true` без TTY печатает в `stdout` ссылку `https://accounts.google.com/o/oauth2/auth?...&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback...`, принимает код авторизации (или полный callback URL) одной строкой из `stdin` (pipe), обменивает его в Google OAuth (`invalid_grant` на фиктивный код) и использует тот же файл `.gemini/antigravity-cli/antigravity-oauth-token` (подтверждено `agy login --status`). На `agy 1.5.27` подкоманда `login` отсутствует и завершается с `exitCode=2` (`Error: unexpected argument "login"`). Полное завершение Google OAuth проверяет пользователь; совместимость созданных файлов дополнительно проверяется холодной пробой `agy acp` (`initialize` + `session/new`).
 
 ## 证据等级
 
