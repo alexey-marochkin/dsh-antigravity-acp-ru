@@ -6,11 +6,15 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  AGY_CLI_DOWNLOAD_URL,
   AGY_CLI_MANIFEST_BASE,
+  AGY_CLI_WINDOWS_DOWNLOAD_URL,
   assertAgyCliUrl,
   extractExecutableFromTar,
   installAgyCli,
+  isAgyCliAutoInstallSupported,
   parseAgyCliManifest,
+  resolveAgyCliDownloadUrl,
   resolveAgyCliTarget,
 } from '../src/runtime/agy-cli-install.js'
 import { createRealProxiedFetch, REAL_TESTS_ENABLED } from './helpers/real-env.js'
@@ -39,6 +43,12 @@ describe('官方 CLI 一键安装', () => {
     expect(resolveAgyCliTarget({ platform: 'darwin', arch: 'arm64' }).platform).toBe('darwin_arm64')
     expect(() => resolveAgyCliTarget({ platform: 'linux', arch: 'ia32' })).toThrow(/64-битн/)
     expect(() => resolveAgyCliTarget({ platform: 'win32', arch: 'x64' })).toThrow(/Windows/)
+    expect(isAgyCliAutoInstallSupported({ platform: 'win32', arch: 'x64' })).toBe(false)
+    expect(isAgyCliAutoInstallSupported({ platform: 'linux', arch: 'x64' })).toBe(true)
+    expect(isAgyCliAutoInstallSupported({ platform: 'darwin', arch: 'arm64' })).toBe(true)
+    expect(isAgyCliAutoInstallSupported({ platform: 'linux', arch: 'ia32' })).toBe(false)
+    expect(resolveAgyCliDownloadUrl('win32')).toBe(AGY_CLI_WINDOWS_DOWNLOAD_URL)
+    expect(resolveAgyCliDownloadUrl('linux')).toBe(AGY_CLI_DOWNLOAD_URL)
   })
 
   it('只接受白名单内的 https 地址', () => {

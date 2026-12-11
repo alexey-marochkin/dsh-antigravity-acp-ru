@@ -20,7 +20,7 @@ import { resolveAccountsDir } from './accounts/paths.js'
 import { OAUTH_AUTHORIZE_URL } from './auth/oauth-client.js'
 import { AntigravityRemoteService, registerAntigravityRemote } from './remote/service.js'
 import { AcpRuntimeManager } from './runtime/acp-runtime.js'
-import { installAgyCli } from './runtime/agy-cli-install.js'
+import { installAgyCli, isAgyCliAutoInstallSupported, resolveAgyCliDownloadUrl } from './runtime/agy-cli-install.js'
 import { agyCliCandidates } from './runtime/agy-cli.js'
 import { DEFAULT_ACP_SERVER_VERSION, ensureAgentBinary, isAgyCliExecutable, resolveCacheDir } from './runtime/binary.js'
 import { runNativeRelogin } from './runtime/native-relogin.js'
@@ -109,6 +109,9 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     baseDir: resolveAccountsDir(),
     fetchImpl: pluginFetch,
     openBrowser: (url) => openOAuthBrowser(ctx.subprocess, url),
+    assertRuntimeAvailable: async () => {
+      await ensureAgentBinary({ backend: config.acpBackend, binaryPath: config.binaryPath, cliPath: config.agyCliPath, version: acpVersion })
+    },
     resolveNativeRelogin: async () => {
       const selection = () => JSON.stringify([config.acpBackend, config.binaryPath, config.agyCliPath, config.acpVersion, config.proxyUrl])
       const initial = selection()
@@ -243,12 +246,25 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     return cli && isAgyCliExecutable(cli) && existsSync(cli) ? cli : undefined
   }
 
+  /** Проверяет наличие официального CLI или отдельного ACP-сервера для текущих настроек. */
+  const isRuntimeAvailable = async (): Promise<boolean> => {
+    try {
+      await ensureAgentBinary({ backend: config.acpBackend, binaryPath: config.binaryPath, cliPath: config.agyCliPath, version: acpVersion })
+      return true
+    } catch {
+      return false
+    }
+  }
+
   // 注册唯一 RPC 网关：`remote.antigravity`。
   registerAntigravityRemote(ctx)
   ctx.plugin(AntigravityRemoteService, {
     accounts,
     deps: { fetchImpl: pluginFetch },
     isCliInstalled: () => Boolean(findCli()),
+    isCliAutoInstallAvailable: () => isAgyCliAutoInstallSupported(),
+    cliDownloadUrl: resolveAgyCliDownloadUrl(),
+    isRuntimeAvailable,
     isTerminalLoginAvailable: () => (
       process.platform === 'win32'
       && process.env.SESSIONNAME?.toLowerCase() !== 'services'

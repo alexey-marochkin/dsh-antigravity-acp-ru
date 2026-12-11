@@ -70,6 +70,8 @@ export type NativeRelogin = (input: {
 
 export interface AccountsManagerOptions {
   baseDir: string
+  /** Проверяет наличие официального CLI или отдельного ACP-сервера перед запуском браузерной авторизации. */
+  assertRuntimeAvailable?: () => Promise<void>
   resolveNativeRelogin?: () => Promise<NativeRelogin | undefined>
   onNativeConfirmed?: (accountId: string, configOptions: SessionConfigOption[]) => void
   now?: () => number
@@ -148,6 +150,7 @@ export class AccountsManager {
   private nativeSubmit?: (codeOrUrl: string) => void
   private readonly resolveNativeRelogin: AccountsManagerOptions['resolveNativeRelogin']
   private readonly onNativeConfirmed: AccountsManagerOptions['onNativeConfirmed']
+  private readonly assertRuntimeAvailable: AccountsManagerOptions['assertRuntimeAvailable']
   private disposed = false
   private lastDiskSig: string | undefined
   private readonly revisions = new Map<string, number>()
@@ -178,6 +181,7 @@ export class AccountsManager {
         ...(tokens.expiresAt === undefined ? {} : { expiry: new Date(tokens.expiresAt).toISOString() }),
       })
     })
+    this.assertRuntimeAvailable = options.assertRuntimeAvailable
     this.resolveNativeRelogin = options.resolveNativeRelogin
     this.onNativeConfirmed = options.onNativeConfirmed
     this.openBrowser = options.openBrowser
@@ -272,6 +276,19 @@ export class AccountsManager {
         if (this.attempt === target) {
           this.attempt = undefined
           this.setAuth({ phase: 'failed', mode: 'relogin', accountId: target.id, message })
+        }
+        throw new Error(message)
+      }
+    }
+    if (this.assertRuntimeAvailable) {
+      try {
+        await this.assertRuntimeAvailable()
+        if (this.disposed || this.attempt !== target) throw new Error('Вход отменён.')
+      } catch (error) {
+        const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
+        if (this.attempt === target) {
+          this.attempt = undefined
+          this.setAuth({ phase: 'failed', mode: target.kind, accountId: target.id, message })
         }
         throw new Error(message)
       }

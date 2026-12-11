@@ -7,7 +7,7 @@
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildAuthorizeUrl,
   generatePkce,
@@ -222,6 +222,25 @@ describe('auth & accounts domain (pure invariants)', () => {
     expect(deniedQuota.error?.code).toBe('token-missing')
     expect(deniedQuota.error?.message).toContain('системной связки ключей')
 
+  })
+
+  it('не запускает браузерную авторизацию, если отсутствуют официальный CLI и отдельный ACP-сервер', async () => {
+    const openBrowser = vi.fn(async () => true)
+    const manager = new AccountsManager({
+      baseDir: makeTemp('agy-no-runtime-'),
+      openBrowser,
+      assertRuntimeAvailable: async () => {
+        throw new Error('Исполняемый файл ACP-сервера не найден')
+      },
+    })
+    try {
+      await expect(manager.startLogin({ mode: 'add', alias: 'NoRuntime' })).rejects.toThrow('Исполняемый файл ACP-сервера не найден')
+      expect(openBrowser).not.toHaveBeenCalled()
+      expect(manager.snapshot().auth.phase).toBe('failed')
+      expect(manager.snapshot().auth.authUrl).toBeUndefined()
+    } finally {
+      await manager.dispose()
+    }
   })
 })
 

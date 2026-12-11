@@ -11,6 +11,8 @@ import { DEFAULT_HOST_LOCALIZE } from '../host-message.js'
 import type { HostMessageLocalizer } from '../host-message.js'
 import type { AntigravityClientApi } from '../remote.js'
 import { QuotaDetails } from '../quota-view.js'
+import { CliInstallAction } from './CliInstallAction.js'
+import type { CliInstallState } from './CliInstallAction.js'
 
 const DEFAULT_T = createStaticTranslator('ru')
 
@@ -111,12 +113,16 @@ export function AccountsTab({
   api,
   backend,
   active = true,
+  cliRefreshVersion = 0,
+  onCliStateChange,
   t = DEFAULT_T,
   localize = DEFAULT_HOST_LOCALIZE,
 }: {
   api: AntigravityClientApi
   backend: 'auto' | 'cli' | 'standalone'
   active?: boolean
+  cliRefreshVersion?: number
+  onCliStateChange?: (cli: CliInstallState) => void
   t?: TranslateFn
   localize?: HostMessageLocalizer
 }) {
@@ -208,6 +214,19 @@ export function AccountsTab({
     if (!active) return
     void refresh()
   }, [active, refresh])
+
+  React.useEffect(() => {
+    if (cliRefreshVersion > 0) void refresh()
+  }, [cliRefreshVersion, refresh])
+
+  React.useEffect(() => {
+    if (!state || !onCliStateChange) return
+    onCliStateChange({
+      cliInstalled: state.cliInstalled,
+      cliAutoInstallAvailable: state.cliAutoInstallAvailable,
+      cliDownloadUrl: state.cliDownloadUrl,
+    })
+  }, [state?.cliInstalled, state?.cliAutoInstallAvailable, state?.cliDownloadUrl, onCliStateChange])
 
   // 等待浏览器授权或换码期间轮询登录状态
   const authPhase = state?.auth.phase
@@ -310,6 +329,7 @@ export function AccountsTab({
     return /[?&]redirect_uri=https%3A%2F%2Fantigravity\.google%2Foauth-callback(?:[&#]|$)/i.test(url)
   }, [auth?.authUrl])
   const accounts = state?.accounts.filter(account => !account.system) ?? []
+  const runtimeMissing = state?.runtimeAvailable === false
   const locked = !state || busy || authInFlight || installingCli
 
   return (
@@ -327,6 +347,8 @@ export function AccountsTab({
         </Notice>
       ) : null}
 
+      {runtimeMissing ? <Notice kind="busy">{t('accounts.runtimeMissing')}</Notice> : null}
+
       {auth?.diagnosticLog?.length ? <details key={auth.startedAt ?? auth.accountId}>
         <summary>{t('accounts.loginJournal')}</summary>
         <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{auth.diagnosticLog.join('\n')}</pre>
@@ -343,7 +365,7 @@ export function AccountsTab({
         />
         <Button
           variant="primary"
-          disabled={locked}
+          disabled={locked || runtimeMissing}
           onClick={() => {
             const alias = newAlias.trim()
             setNewAlias('')
@@ -359,10 +381,16 @@ export function AccountsTab({
         >
           {t('accounts.importRt')}
         </Button>
-        {state && !state.cliInstalled ? (
-          <Button disabled={locked} onClick={() => { void handleInstallCli() }}>
-            {installingCli ? t('accounts.installingCli') : t('accounts.installCli')}
-          </Button>
+        {state ? (
+          <CliInstallAction
+            cliInstalled={state.cliInstalled}
+            cliAutoInstallAvailable={state.cliAutoInstallAvailable}
+            cliDownloadUrl={state.cliDownloadUrl}
+            installing={installingCli}
+            disabled={locked}
+            onInstall={() => { void handleInstallCli() }}
+            t={t}
+          />
         ) : null}
       </div>
 
@@ -494,7 +522,7 @@ export function AccountsTab({
                   </Button>
                 ) : null}
                 {backend === 'standalone' && <Button
-                  disabled={locked}
+                  disabled={locked || runtimeMissing}
                   aria-label={`${t('accounts.relogin')}: ${targetLabel(account, accounts, t)}`}
                   onClick={() => {
                     const target = { mode: 'relogin' as const, id: account.id }

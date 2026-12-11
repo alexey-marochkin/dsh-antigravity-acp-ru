@@ -16,6 +16,8 @@ import { useHostMessageLocalizer } from '../host-message.js'
 import { unwrapEnvelope } from '../remote.js'
 import type { AntigravityClientApi, ClientContextLike } from '../remote.js'
 import { AccountsTab } from './AccountsTab.js'
+import { CliInstallAction } from './CliInstallAction.js'
+import type { CliInstallState } from './CliInstallAction.js'
 import {
   AdvancedTab,
   extractAdvancedSettings,
@@ -64,6 +66,9 @@ export function AntigravitySettingsCard({
   const [advDraft, setAdvDraft] = React.useState<AdvancedSettingsDraft>(DEFAULT_ADVANCED)
   const [saving, setSaving] = React.useState(false)
   const [status, setStatus] = React.useState<{ kind: 'ok' | 'error' | 'busy'; text: string } | null>(null)
+  const [cliState, setCliState] = React.useState<CliInstallState | null>(null)
+  const [installingCli, setInstallingCli] = React.useState(false)
+  const [cliRefreshVersion, setCliRefreshVersion] = React.useState(0)
   const alive = React.useRef(true)
   const baselineRef = React.useRef<string[]>([])
   const advBaselineRef = React.useRef<AdvancedSettingsDraft>(DEFAULT_ADVANCED)
@@ -188,6 +193,26 @@ export function AntigravitySettingsCard({
     })
   }
 
+  /** Запускает автоустановку официального CLI с вкладки моделей и синхронизирует обе вкладки. */
+  const handleInstallCliFromModels = async () => {
+    setInstallingCli(true)
+    setStatus({ kind: 'busy', text: t('accounts.installingCliNotice') })
+    try {
+      const outcome = await api.installCli()
+      if (!alive.current) return
+      setStatus({ kind: 'ok', text: localize(outcome.message) })
+      setCliState((prev) => (prev ? { ...prev, cliInstalled: true } : { cliInstalled: true }))
+      setCliRefreshVersion((v) => v + 1)
+      void loadModels(true)
+    } catch (error) {
+      if (alive.current) {
+        setStatus({ kind: 'error', text: localize(error instanceof Error ? error.message : String(error)) })
+      }
+    } finally {
+      if (alive.current) setInstallingCli(false)
+    }
+  }
+
   const saveAdvanced = () => {
     if (!advDirty || !advValid || idleParsed === undefined || graceParsed === undefined) return
     const ops: Array<{ op: 'set'; path: string[]; value: unknown }> = []
@@ -240,7 +265,17 @@ export function AntigravitySettingsCard({
           id: 'account',
           label: t('settings.tab.account'),
           keepMounted: true,
-          content: <AccountsTab api={api} backend={advBaseline.acpBackend} active={tab === 'account'} t={t} localize={localize} />,
+          content: (
+            <AccountsTab
+              api={api}
+              backend={advBaseline.acpBackend}
+              active={tab === 'account'}
+              cliRefreshVersion={cliRefreshVersion}
+              onCliStateChange={setCliState}
+              t={t}
+              localize={localize}
+            />
+          ),
         },
         {
           id: 'models',
@@ -250,6 +285,19 @@ export function AntigravitySettingsCard({
             <>
               {status ? <Notice kind={status.kind}>{localize(status.text)}</Notice> : null}
               {catalogError ? <Notice kind="error">{localize(catalogError)}</Notice> : null}
+              {cliState && !cliState.cliInstalled ? (
+                <div className="dpui-row" style={{ marginBottom: '8px' }}>
+                  <CliInstallAction
+                    cliInstalled={cliState.cliInstalled}
+                    cliAutoInstallAvailable={cliState.cliAutoInstallAvailable}
+                    cliDownloadUrl={cliState.cliDownloadUrl}
+                    installing={installingCli}
+                    disabled={saving}
+                    onInstall={() => { void handleInstallCliFromModels() }}
+                    t={t}
+                  />
+                </div>
+              ) : null}
               <ModelsTab
                 models={models}
                 hiddenModels={draft}

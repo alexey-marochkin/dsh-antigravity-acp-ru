@@ -10,6 +10,8 @@ export const PACKAGE_NAME = '@devos-dsh/dsh-antigravity-acp-ru'
 export const REMOTE_SERVICE_NAME = 'antigravity'
 export const PROVIDER_ID = 'antigravity-acp'
 export const SETTINGS_ENTRY_ID = 'llm-antigravity-acp'
+/** Официальная страница загрузки Google Antigravity по умолчанию. */
+export const DEFAULT_CLI_DOWNLOAD_URL = 'https://antigravity.google/download/'
 
 export type AcpBackendOption = 'auto' | 'standalone' | 'cli'
 
@@ -124,6 +126,9 @@ export interface AccountsResult {
   activeAccountId: string
   auth: AccountAuthView
   cliInstalled: boolean
+  cliAutoInstallAvailable?: boolean
+  cliDownloadUrl?: string
+  runtimeAvailable?: boolean
   terminalLoginAvailable?: boolean
   noBrowserLoginAvailable?: boolean
   message?: string
@@ -286,6 +291,9 @@ export function parseAccountsResult(value: unknown): AccountsResult {
   if (value.auth.manualCallback !== undefined && typeof value.auth.manualCallback !== 'boolean') throw new TypeError('Invalid AccountsResult.auth.manualCallback')
   if (value.terminalLoginAvailable !== undefined && typeof value.terminalLoginAvailable !== 'boolean') throw new TypeError('Invalid AccountsResult.terminalLoginAvailable')
   if (value.noBrowserLoginAvailable !== undefined && typeof value.noBrowserLoginAvailable !== 'boolean') throw new TypeError('Invalid AccountsResult.noBrowserLoginAvailable')
+  if (value.cliAutoInstallAvailable !== undefined && typeof value.cliAutoInstallAvailable !== 'boolean') throw new TypeError('Invalid AccountsResult.cliAutoInstallAvailable')
+  if (value.cliDownloadUrl !== undefined && typeof value.cliDownloadUrl !== 'string') throw new TypeError('Invalid AccountsResult.cliDownloadUrl')
+  if (value.runtimeAvailable !== undefined && typeof value.runtimeAvailable !== 'boolean') throw new TypeError('Invalid AccountsResult.runtimeAvailable')
   if (typeof value.cliInstalled !== 'boolean') throw new TypeError('Invalid AccountsResult.cliInstalled')
   return value as unknown as AccountsResult
 }

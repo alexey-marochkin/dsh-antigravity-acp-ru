@@ -121,6 +121,31 @@ export function resolveAgyCliTarget(input: {
   )
 }
 
+/** Официальная страница загрузки Google Antigravity (App, CLI, IDE). */
+export const AGY_CLI_DOWNLOAD_URL = 'https://antigravity.google/download/'
+/** Официальная страница загрузки Google Antigravity для Windows. */
+export const AGY_CLI_WINDOWS_DOWNLOAD_URL = 'https://antigravity.google/download/?os=windows'
+
+/** Возвращает официальный URL страницы скачивания CLI для указанной платформы. */
+export function resolveAgyCliDownloadUrl(platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32' ? AGY_CLI_WINDOWS_DOWNLOAD_URL : AGY_CLI_DOWNLOAD_URL
+}
+
+/** Проверяет, поддерживается ли автоматическая установка официального CLI в один клик на текущей платформе. */
+export function isAgyCliAutoInstallSupported(input: {
+  platform?: NodeJS.Platform
+  arch?: string
+  isMusl?: boolean
+  isAndroid?: boolean
+} = {}): boolean {
+  try {
+    resolveAgyCliTarget(input)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** 只接受 https 且主机在白名单内的地址。 */
 export function assertAgyCliUrl(raw: string): URL {
   let url: URL

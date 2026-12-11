@@ -406,4 +406,92 @@ describe('dist/client.js bundled TSX client', () => {
       await act(async () => tree?.unmount())
     }
   })
+
+  it('на Windows без CLI и отдельного сервера показывает ссылку на скачивание на обеих вкладках и отключает браузерный вход', async () => {
+    const startAccountLogin = vi.fn()
+    const installCli = vi.fn()
+    const loaded = loadClientBundleWithService({
+      listAccounts: async () => ({
+        accounts: [],
+        activeAccountId: '',
+        auth: { phase: 'idle' },
+        cliInstalled: false,
+        cliAutoInstallAvailable: false,
+        cliDownloadUrl: 'https://antigravity.google/download/?os=windows',
+        runtimeAvailable: false,
+      }),
+      listModels: async () => ({ status: 'ok', models: [] }),
+      startAccountLogin,
+      installCli,
+    })
+    const slot = loaded.slots.get('antigravity-acp')!
+    const locale = { getSnapshot: () => ({ active: 'ru' }) }
+    let tree!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale }))
+      })
+      const hasText = (node: TestRenderer.ReactTestInstance, text: string): boolean =>
+        node.children.some(c => typeof c === 'string' ? c.includes(text) : hasText(c, text))
+
+      // Обе вкладки (Аккаунты и Модели) смонтированы — на обеих должна быть ссылка на Windows-установщик, а не кнопка автоустановки.
+      const downloadLinks = tree.root.findAllByType('a').filter(a => a.props.href === 'https://antigravity.google/download/?os=windows')
+      expect(downloadLinks).toHaveLength(2)
+      expect(downloadLinks.every(a => hasText(a, 'Скачать официальный CLI'))).toBe(true)
+      expect(tree.root.findAllByType('button').some(b => hasText(b, 'Установить официальный CLI'))).toBe(false)
+
+      // Кнопка «Добавить аккаунт» отключена, браузерный вход не запускается.
+      const addBtn = tree.root.findAllByType('button').find(b => hasText(b, 'Добавить аккаунт'))!
+      expect(addBtn.props.disabled).toBe(true)
+      expect(JSON.stringify(tree.toJSON())).toContain('Не найден ни официальный agy CLI, ни отдельный ACP-сервер')
+      expect(startAccountLogin).not.toHaveBeenCalled()
+      expect(installCli).not.toHaveBeenCalled()
+    } finally {
+      await act(async () => tree?.unmount())
+    }
+  })
+
+  it('на Linux/macOS без CLI показывает кнопку автоустановки на обеих вкладках и устанавливает CLI с вкладки моделей', async () => {
+    let installed = false
+    const listModels = vi.fn(async () => ({ status: 'ok' as const, models: [] }))
+    const installCli = vi.fn(async () => {
+      installed = true
+      return { installed: true, message: 'Установлен официальный CLI 1.5.28 (/home/user/.local/bin/agy)' }
+    })
+    const loaded = loadClientBundleWithService({
+      listAccounts: async () => ({
+        accounts: [],
+        activeAccountId: '',
+        auth: { phase: 'idle' },
+        cliInstalled: installed,
+        cliAutoInstallAvailable: true,
+        cliDownloadUrl: 'https://antigravity.google/download/',
+        runtimeAvailable: installed,
+      }),
+      listModels,
+      installCli,
+    })
+    const slot = loaded.slots.get('antigravity-acp')!
+    const locale = { getSnapshot: () => ({ active: 'ru' }) }
+    let tree!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale }))
+      })
+      const hasText = (node: TestRenderer.ReactTestInstance, text: string): boolean =>
+        node.children.some(c => typeof c === 'string' ? c.includes(text) : hasText(c, text))
+
+      const installButtons = tree.root.findAllByType('button').filter(b => hasText(b, 'Установить официальный CLI'))
+      expect(installButtons).toHaveLength(2)
+      expect(tree.root.findAllByType('a').some(a => hasText(a, 'Скачать официальный CLI'))).toBe(false)
+
+      // Нажимаем кнопку автоустановки на вкладке «Модели» (вторая кнопка).
+      await act(async () => { installButtons[1]!.props.onClick() })
+      expect(installCli).toHaveBeenCalledTimes(1)
+      expect(listModels).toHaveBeenCalledWith({ force: true })
+      expect(tree.root.findAllByType('button').filter(b => hasText(b, 'Установить официальный CLI'))).toHaveLength(0)
+    } finally {
+      await act(async () => tree?.unmount())
+    }
+  })
 })
