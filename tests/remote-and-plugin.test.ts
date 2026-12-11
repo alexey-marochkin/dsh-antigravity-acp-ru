@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -7,6 +7,7 @@ import { AccountsManager } from '../src/accounts/manager.js'
 import { resolveAccountsDir } from '../src/accounts/paths.js'
 import { saveAccountsFile } from '../src/accounts/store.js'
 import { AcpRuntimeManager } from '../src/runtime/acp-runtime.js'
+import { DEFAULT_ACP_SERVER_VERSION, versionCachePaths } from '../src/runtime/binary.js'
 import { AntigravityRemoteService, registerAntigravityRemote } from '../src/remote/service.js'
 import { ROUTE_FINGERPRINT_VERSION, outputHash, prefixHash, routeBaseFingerprint, routeFingerprint } from '../src/session/session-reuse.js'
 import { readSessionMap, writeSessionMap } from '../src/session/session-store.js'
@@ -26,44 +27,52 @@ afterEach(() => {
 })
 
 describe('AntigravityRemoteService & plugin composition root', () => {
-  it('сверяет доступность терминала на хосте перед каждым запуском и передаёт флаг менеджеру', async () => {
+  it('сверяет доступность терминала на хосте перед каждым запуском и передаёт флаг менеджеру (add и relogin)', async () => {
     const baseDir = mkdtempSync(join(tmpdir(), 'agy-terminal-rpc-')); dirs.push(baseDir)
     const accounts = new AccountsManager({ baseDir })
     const start = vi.spyOn(accounts, 'startLogin').mockResolvedValue({ snapshot: accounts.snapshot(), message: 'ok' })
     let enabled = false
     const service = new AntigravityRemoteService(new Context(), { accounts, listModels: vi.fn(), installCli: vi.fn(), isTerminalLoginAvailable: () => enabled })
-    const request = { mode: 'relogin' as const, id: 'existing', terminal: true }
+    const reloginRequest = { mode: 'relogin' as const, id: 'existing', terminal: true }
+    const addRequest = { mode: 'add' as const, alias: 'CLI', terminal: true }
     try {
       expect((await service.listAccounts()).terminalLoginAvailable).toBe(false)
       enabled = true
-      expect((await service.startAccountLogin(request)).terminalLoginAvailable).toBe(true)
-      expect(start).toHaveBeenCalledWith(request)
+      expect((await service.startAccountLogin(reloginRequest)).terminalLoginAvailable).toBe(true)
+      expect((await service.startAccountLogin(addRequest)).terminalLoginAvailable).toBe(true)
+      expect(start).toHaveBeenNthCalledWith(1, reloginRequest)
+      expect(start).toHaveBeenNthCalledWith(2, addRequest)
       enabled = false
-      await expect(service.startAccountLogin(request)).rejects.toThrow('недоступен')
-      await expect(service.startAccountLogin({ ...request, mode: 'add' })).rejects.toThrow(TypeError)
-      await expect(service.startAccountLogin({ ...request, terminal: 'true' as unknown as boolean })).rejects.toThrow(TypeError)
-      expect(start).toHaveBeenCalledTimes(1)
+      await expect(service.startAccountLogin(reloginRequest)).rejects.toThrow('недоступен')
+      await expect(service.startAccountLogin(addRequest)).rejects.toThrow('недоступен')
+      await expect(service.startAccountLogin({ mode: 'relogin', terminal: true })).rejects.toThrow(TypeError)
+      await expect(service.startAccountLogin({ ...reloginRequest, terminal: 'true' as unknown as boolean })).rejects.toThrow(TypeError)
+      expect(start).toHaveBeenCalledTimes(2)
     } finally { await accounts.dispose() }
   })
 
-  it('сверяет доступность входа по коду CLI (noBrowser) и запрещает несовместимые флаги', async () => {
+  it('сверяет доступность входа по коду CLI (noBrowser) для add/relogin и запрещает несовместимые флаги', async () => {
     const baseDir = mkdtempSync(join(tmpdir(), 'agy-nobrowser-rpc-')); dirs.push(baseDir)
     const accounts = new AccountsManager({ baseDir })
     const start = vi.spyOn(accounts, 'startLogin').mockResolvedValue({ snapshot: accounts.snapshot(), message: 'ok' })
     let enabled = false
     const service = new AntigravityRemoteService(new Context(), { accounts, listModels: vi.fn(), installCli: vi.fn(), isNoBrowserLoginAvailable: () => enabled })
-    const request = { mode: 'relogin' as const, id: 'existing', noBrowser: true }
+    const reloginRequest = { mode: 'relogin' as const, id: 'existing', noBrowser: true }
+    const addRequest = { mode: 'add' as const, alias: 'CLI Code', noBrowser: true }
     try {
       expect((await service.listAccounts()).noBrowserLoginAvailable).toBe(false)
       enabled = true
-      expect((await service.startAccountLogin(request)).noBrowserLoginAvailable).toBe(true)
-      expect(start).toHaveBeenCalledWith(request)
+      expect((await service.startAccountLogin(reloginRequest)).noBrowserLoginAvailable).toBe(true)
+      expect((await service.startAccountLogin(addRequest)).noBrowserLoginAvailable).toBe(true)
+      expect(start).toHaveBeenNthCalledWith(1, reloginRequest)
+      expect(start).toHaveBeenNthCalledWith(2, addRequest)
       enabled = false
-      await expect(service.startAccountLogin(request)).rejects.toThrow('недоступен')
-      await expect(service.startAccountLogin({ ...request, mode: 'add' })).rejects.toThrow(TypeError)
-      await expect(service.startAccountLogin({ ...request, terminal: true })).rejects.toThrow(TypeError)
-      await expect(service.startAccountLogin({ ...request, noBrowser: 'true' as unknown as boolean })).rejects.toThrow(TypeError)
-      expect(start).toHaveBeenCalledTimes(1)
+      await expect(service.startAccountLogin(reloginRequest)).rejects.toThrow('недоступен')
+      await expect(service.startAccountLogin(addRequest)).rejects.toThrow('недоступен')
+      await expect(service.startAccountLogin({ mode: 'relogin', noBrowser: true })).rejects.toThrow(TypeError)
+      await expect(service.startAccountLogin({ ...reloginRequest, terminal: true })).rejects.toThrow(TypeError)
+      await expect(service.startAccountLogin({ ...reloginRequest, noBrowser: 'true' as unknown as boolean })).rejects.toThrow(TypeError)
+      expect(start).toHaveBeenCalledTimes(2)
     } finally { await accounts.dispose() }
   })
 
@@ -235,6 +244,101 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     } finally {
       if (prevDshHome === undefined) delete process.env.DSH_HOME
       else process.env.DSH_HOME = prevDshHome
+    }
+  })
+
+  it('в режиме auto определяет установленный вариант ACP (cli / standalone / none) и отражает его в listAccounts', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agy-auto-apply-'))
+    dirs.push(root)
+    const dshHome = join(root, 'dsh-home')
+    const acpHome = join(root, 'acp-home')
+    const cliBin = join(root, 'cli-bin', process.platform === 'win32' ? 'agy.exe' : 'agy')
+    mkdirSync(join(root, 'cli-bin'), { recursive: true })
+    writeFileSync(cliBin, '#!/bin/sh\n')
+
+    const prevDshHome = process.env.DSH_HOME
+    const prevAcpHome = process.env.AGY_ACP_HOME
+    const prevAcpBin = process.env.AGY_ACP_BIN
+    const prevCliBin = process.env.AGY_CLI_BIN
+    const prevPath = process.env.PATH
+    process.env.DSH_HOME = dshHome
+    process.env.AGY_ACP_HOME = acpHome
+    delete process.env.AGY_ACP_BIN
+    delete process.env.AGY_CLI_BIN
+    process.env.PATH = ''
+
+    const cleanups: Array<() => void | Promise<void>> = []
+    let serviceOpts: ConstructorParameters<typeof AntigravityRemoteService>[1] | undefined
+    const ctx = {
+      subprocess: { spawn: vi.fn() },
+      llm: { registerAdapter: vi.fn(() => vi.fn()) },
+      logger: { info: vi.fn(), warn: vi.fn() },
+      emit: vi.fn(),
+      get: (name: string) => name === 'typert'
+        ? { register: () => () => {} }
+        : name === 'settings'
+          ? { configure: vi.fn(() => () => {}) }
+          : undefined,
+      on: vi.fn(),
+      inject: (_deps: string[], fn: (scope: unknown) => void) => {
+        if (_deps.includes('typert') || _deps.includes('settings')) fn(ctx)
+      },
+      plugin: (_svc: unknown, opts: ConstructorParameters<typeof AntigravityRemoteService>[1]) => {
+        serviceOpts = opts
+      },
+      fiber: {},
+      effect: (cb: () => Generator<() => void | Promise<void>> | (() => void | Promise<void>)) => {
+        const res = cb()
+        if (typeof res === 'function') cleanups.push(res)
+        else cleanups.push(...res)
+      },
+    } as unknown as Context
+
+    const expectedTerminal = process.platform === 'win32' && process.env.SESSIONNAME?.toLowerCase() !== 'services'
+    try {
+      apply(ctx, Config({ hiddenModels: [], acpBackend: 'auto', agyCliPath: cliBin }))
+      const service = new AntigravityRemoteService(new Context(), serviceOpts!)
+
+      // 1. Отдельный сервер отсутствует, есть только agy CLI -> resolvedBackend='cli'
+      expect(await service.listAccounts()).toMatchObject({
+        resolvedBackend: 'cli',
+        runtimeAvailable: true,
+        noBrowserLoginAvailable: true,
+        terminalLoginAvailable: expectedTerminal,
+      })
+
+      // 2. Появляется кэш отдельного сервера -> auto выбирает 'standalone' и отключает CLI-вход
+      const { extractDir } = versionCachePaths(acpHome, DEFAULT_ACP_SERVER_VERSION)
+      mkdirSync(extractDir, { recursive: true })
+      writeFileSync(join(extractDir, process.platform === 'win32' ? 'agy_acp_server.exe' : 'agy_acp_server.par'), 'stub')
+      expect(await service.listAccounts()).toMatchObject({
+        resolvedBackend: 'standalone',
+        runtimeAvailable: true,
+        noBrowserLoginAvailable: false,
+        terminalLoginAvailable: false,
+      })
+
+      // 3. Оба рантайма отсутствуют -> resolvedBackend='none', runtimeAvailable=false
+      rmSync(extractDir, { recursive: true, force: true })
+      rmSync(cliBin, { force: true })
+      expect(await service.listAccounts()).toMatchObject({
+        resolvedBackend: 'none',
+        runtimeAvailable: false,
+        noBrowserLoginAvailable: false,
+        terminalLoginAvailable: false,
+      })
+    } finally {
+      for (const release of cleanups.reverse()) await release()
+      if (prevDshHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = prevDshHome
+      if (prevAcpHome === undefined) delete process.env.AGY_ACP_HOME
+      else process.env.AGY_ACP_HOME = prevAcpHome
+      if (prevAcpBin === undefined) delete process.env.AGY_ACP_BIN
+      else process.env.AGY_ACP_BIN = prevAcpBin
+      if (prevCliBin === undefined) delete process.env.AGY_CLI_BIN
+      else process.env.AGY_CLI_BIN = prevCliBin
+      if (prevPath === undefined) delete process.env.PATH
+      else process.env.PATH = prevPath
     }
   })
 

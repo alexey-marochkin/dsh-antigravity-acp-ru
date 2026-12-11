@@ -251,6 +251,9 @@ export function AntigravitySettingsCard({
       advBaselineRef.current = normalized
       setAdvBaseline(normalized)
       setAdvDraft(normalized)
+      if (ops.some((op) => op.path[0] === 'acpBackend' || op.path[0] === 'agyCliPath')) {
+        setCliRefreshVersion((v) => v + 1)
+      }
     })
   }
 

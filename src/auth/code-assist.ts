@@ -4,12 +4,15 @@
  * Квота профиля использует его ACP credentials; при ротации refresh_token сохраняется новый ключ.
  * 线身份头复用 `@cortexkit/antigravity-auth-core` 的 `buildAntigravityHarnessBootstrapHeaders`。
  */
+import { readFileSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
 import { buildAntigravityHarnessBootstrapHeaders } from '@cortexkit/antigravity-auth-core'
+import { resolveNativeCliHome } from '../accounts/credential-commit.js'
 import type { QuotaErrorCode, QuotaGroup, QuotaSnapshot } from '../shared/rpc-contract.js'
 import { redactSensitiveText } from '../runtime/redact.js'
 import { refreshAccessToken } from './oauth-client.js'
 import { assertRefreshAllowed, AuthFailure, checkGeneration } from './refresh-guard.js'
-import { isTokenUsable, managedRefreshClient, readCliTokenDetail, readManagedCredentials, refreshManaged } from './token-store.js'
+import { cliTokenPathFor, isTokenUsable, managedRefreshClient, parseTokenState, readCliTokenDetail, readManagedCredentials, refreshManaged } from './token-store.js'
 import type { KeyringReader, ManagedCredentials } from './token-store.js'
 
 export const CODE_ASSIST_BASE_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal'
@@ -207,12 +210,37 @@ async function queryQuotaWithToken(accessToken: string, updatedAt: string, deps:
 // Читает квоту переданного профиля; системные HOME и keyring не входят в поиск.
 export function fetchManagedQuotaSnapshot(home: string, deps: CodeAssistDeps = {}): Promise<QuotaSnapshot> {
   let generation: string
+  let nativeCliOnly = false
   return quotaSnapshot(deps, async () => {
     generation = assertRefreshAllowed(home, (deps.now ?? Date.now)())
     const credentials = await readManagedCredentials(home, deps.readFileImpl)
     checkGeneration(home, generation)
-    return credentials
-  }, async credentials => (await refreshManaged(home, generation, credentials, { ...deps, timeoutMs: effectiveTimeoutMs(deps) })).accessToken)
+    if (credentials) return credentials
+    if (!isAbsolute(home)) return undefined
+    let nativeHome: string | undefined
+    try {
+      nativeHome = resolveNativeCliHome(home)
+    } catch {
+      throw new AuthFailure('storage')
+    }
+    if (!nativeHome) return undefined
+    nativeCliOnly = true
+    const readText = deps.readFileImpl ?? (async (file: string) => readFileSync(file, 'utf8'))
+    try {
+      const raw = await readText(cliTokenPathFor(nativeHome))
+      const state = parseTokenState(JSON.parse(raw))
+      if (!state.accessToken && !state.refreshToken) throw new AuthFailure('storage')
+      return { source: 'cli', state }
+    } catch (error) {
+      if (error instanceof AuthFailure) throw error
+      throw new AuthFailure('storage')
+    }
+  }, async credentials => {
+    if (nativeCliOnly) {
+      throw new QuotaError('token-expired', 'Срок действия токена официального CLI для просмотра квоты истёк; выполните запрос в чате или войдите заново через официальный CLI.')
+    }
+    return (await refreshManaged(home, generation, credentials, { ...deps, timeoutMs: effectiveTimeoutMs(deps) })).accessToken
+  })
 }
 
 // Старый интерфейс чтения CLI; изолированные профили его не вызывают.

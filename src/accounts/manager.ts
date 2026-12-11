@@ -32,7 +32,7 @@ import {
 import { redactSensitiveText } from '../runtime/redact.js'
 import { initializeAuthGuard } from '../auth/refresh-guard.js'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
-import { publishNativeRelogin, publishRelogin, SETTINGS_REL } from './credential-commit.js'
+import { publishNativeAdd, publishNativeRelogin, publishRelogin, SETTINGS_REL } from './credential-commit.js'
 import { accountsFilePath } from './paths.js'
 import { accountDirFor, isContainedDir, isValidAccountId, loadAccountsFile, saveAccountsFile } from './store.js'
 import type { AccountsFile } from './store.js'
@@ -243,21 +243,21 @@ export class AccountsManager {
 
   async startLogin(input: { mode: 'add' | 'relogin'; id?: string; alias?: string; terminal?: boolean; noBrowser?: boolean }): Promise<AccountActionResult> {
     if (input.terminal && input.noBrowser) throw new Error('Нельзя одновременно выбрать вход через терминал и по коду CLI.')
-    if ((input.terminal || input.noBrowser) && (input.mode !== 'relogin' || !this.resolveNativeRelogin)) {
+    if ((input.terminal || input.noBrowser) && !this.resolveNativeRelogin) {
       throw new Error(input.noBrowser
-        ? 'Вход по коду CLI доступен только для существующей карточки официального CLI.'
-        : 'Вход через терминал доступен только для существующей карточки официального CLI.')
+        ? 'Вход по коду CLI требует активного официального CLI.'
+        : 'Вход через терминал требует активного официального CLI.')
     }
     const target = this.beginAttempt(input)
     this.setAuth({ phase: 'preparing', mode: target.kind, message: 'Подготовка процесса авторизации…', accountId: target.id, startedAt: this.now() })
-    if (target.kind === 'relogin' && this.resolveNativeRelogin) {
+    if (this.resolveNativeRelogin) {
       try {
         const native = await this.resolveNativeRelogin()
         if (this.disposed || this.attempt !== target) throw new Error('Вход отменён.')
-        if (input.terminal && !native) throw new Error('Вход через терминал требует выбранного официального CLI.')
-        if (input.noBrowser && !native) throw new Error('Вход по коду CLI требует выбранного официального CLI.')
+        if (input.terminal && !native) throw new Error('Вход через терминал требует активного официального CLI.')
+        if (input.noBrowser && !native) throw new Error('Вход по коду CLI требует активного официального CLI.')
         if (native) {
-          if (!target.email) throw new Error('На карточке нет адреса Google для проверки владельца.')
+          if (target.kind === 'relogin' && !target.email) throw new Error('На карточке нет адреса Google для проверки владельца.')
           const abort = new AbortController()
           this.nativeAbort = abort
           this.nativeSubmit = undefined
@@ -267,7 +267,7 @@ export class AccountsManager {
             : noBrowser
               ? 'Подготовка ссылки авторизации официального CLI…'
               : 'Ожидание штатного входа Google через официальный CLI…'
-          this.setAuth({ phase: 'waiting', mode: 'relogin', manualCallback: noBrowser, message, accountId: target.id, startedAt: this.auth.startedAt })
+          this.setAuth({ phase: 'waiting', mode: target.kind, manualCallback: noBrowser, message, accountId: target.id, startedAt: this.auth.startedAt })
           void this.finishNativeLogin(target, native, abort, input.terminal === true, noBrowser)
           return { snapshot: this.snapshot(), message }
         }
@@ -275,7 +275,7 @@ export class AccountsManager {
         const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
         if (this.attempt === target) {
           this.attempt = undefined
-          this.setAuth({ phase: 'failed', mode: 'relogin', accountId: target.id, message })
+          this.setAuth({ phase: 'failed', mode: target.kind, accountId: target.id, message })
         }
         throw new Error(message)
       }
@@ -369,7 +369,7 @@ export class AccountsManager {
       this.nativeSubmit = undefined
       this.setAuth({
         phase: 'exchanging',
-        mode: 'relogin',
+        mode: this.attempt?.kind ?? this.auth.mode ?? 'relogin',
         accountId: this.auth.accountId,
         startedAt: this.auth.startedAt,
         ...(this.auth.diagnosticLog ? { diagnosticLog: this.auth.diagnosticLog } : {}),
@@ -533,21 +533,45 @@ export class AccountsManager {
       verify()
       this.nativeSubmit = undefined
       record('Проверка адреса Google для карточки.')
-      this.setAuth({ phase: 'exchanging', mode: 'relogin', accountId: target.id, diagnosticLog: [...diagnosticLog], message: 'Проверка адреса Google…' })
+      this.setAuth({ phase: 'exchanging', mode: target.kind, accountId: target.id, diagnosticLog: [...diagnosticLog], message: 'Проверка адреса Google…' })
       const email = await fetchUserEmail(result.accessToken, (url, init) => this.fetchImpl(url, {
         ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
       }))
       verify()
       this.syncFromDisk()
-      const currentCard = this.file.accounts.find(row => row.id === target.id)
-      if (!currentCard || currentCard.dir !== target.home || currentCard.email?.toLowerCase() !== target.email?.toLowerCase()) {
-        throw new Error('Карточка изменилась. Начните вход заново.')
+      if (target.kind === 'relogin') {
+        const currentCard = this.file.accounts.find(row => row.id === target.id)
+        if (!currentCard || currentCard.dir !== target.home || currentCard.email?.toLowerCase() !== target.email?.toLowerCase()) {
+          throw new Error('Карточка изменилась. Начните вход заново.')
+        }
+        if (!email) throw new Error('Google не подтвердил адрес аккаунта.')
+        if (email.toLowerCase() !== target.email?.toLowerCase()) throw new Error('Выбран другой аккаунт Google. Войдите с адресом, указанным на карточке.')
+        result.assertCurrent?.()
+        publishNativeRelogin(this.baseDir, target.home, stage, result.files, () => this.persist())
+        this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
+      } else {
+        const before = this.file
+        if (!isContainedDir(this.baseDir, target.home) || before.accounts.some(row => row.id === target.id) || existsSync(target.home)) {
+          throw new Error('Карточка изменилась. Начните вход заново.')
+        }
+        result.assertCurrent?.()
+        const next = {
+          ...before,
+          accounts: [...before.accounts, {
+            id: target.id,
+            dir: target.home,
+            alias: this.nextAlias(before.accounts, target.alias),
+            createdAt: this.now(),
+            ...(email ? { email } : {}),
+          }],
+          activeAccountId: this.activeRecordId() || target.id,
+        }
+        publishNativeAdd(this.baseDir, target.home, stage, result.files, () => saveAccountsFile(this.baseDir, next, this.knownIds))
+        this.file = next
+        this.lastDiskSig = this.readDiskSig()
+        this.knownIds.add(target.id)
+        this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
       }
-      if (!email) throw new Error('Google не подтвердил адрес аккаунта.')
-      if (email.toLowerCase() !== target.email?.toLowerCase()) throw new Error('Выбран другой аккаунт Google. Войдите с адресом, указанным на карточке.')
-      result.assertCurrent?.()
-      publishNativeRelogin(this.baseDir, target.home, stage, result.files, () => this.persist())
-      this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
       // Уведомления происходят после фиксации: сбой подписчика не должен выдавать уже состоявшийся вход за отказ.
       try { this.emitChange({ kind: 'login', accountId: target.id }) }
       catch { this.log?.warn?.('antigravity-acp: не удалось уведомить о смене профиля CLI') }
@@ -555,9 +579,9 @@ export class AccountsManager {
       try { this.onNativeConfirmed?.(target.id, result.configOptions) }
       catch { message = 'Вход подтверждён официальным CLI. Обновите каталог моделей.' }
       record('Профиль CLI сохранён.')
-      this.setAuth({ phase: 'done', mode: 'relogin', accountId: target.id, diagnosticLog: [...diagnosticLog], message })
+      this.setAuth({ phase: 'done', mode: target.kind, accountId: target.id, diagnosticLog: [...diagnosticLog], message })
     } catch (error) {
-      if (!this.disposed && this.attempt === target) this.setAuth({ phase: 'failed', mode: 'relogin', accountId: target.id, diagnosticLog: [...diagnosticLog],
+      if (!this.disposed && this.attempt === target) this.setAuth({ phase: 'failed', mode: target.kind, accountId: target.id, diagnosticLog: [...diagnosticLog],
         message: redactSensitiveText(error instanceof Error ? error.message : 'Не удалось завершить вход CLI.') })
     } finally {
       if (this.nativeAbort === abort) {
@@ -656,11 +680,8 @@ export class AccountsManager {
       verify()
       const { id, home } = target
       const before = this.file
-      const numbers = new Set(before.accounts.map(row => /^(?:账号|Аккаунт|Account) (\d+)$/i.exec(row.alias)?.[1]))
-      let number = 1
-      while (numbers.has(String(number))) number++
       const accounts = target.kind === 'add' ? [...before.accounts, {
-        id, dir: home, alias: target.alias || `Аккаунт ${number}`, createdAt: this.now(), ...(email ? { email } : {}),
+        id, dir: home, alias: this.nextAlias(before.accounts, target.alias), createdAt: this.now(), ...(email ? { email } : {}),
       }] : before.accounts.map(row => row.id === id && email ? { ...row, email } : row)
       const next = { ...before, accounts, activeAccountId: this.activeRecordId() || id }
       const persist = () => saveAccountsFile(this.baseDir, next, this.knownIds)
@@ -677,6 +698,14 @@ export class AccountsManager {
     } finally {
       await rm(stage, { recursive: true, force: true }).catch(() => undefined)
     }
+  }
+
+  private nextAlias(accounts: readonly { alias: string }[], preferred?: string): string {
+    if (preferred) return preferred
+    const numbers = new Set(accounts.map(row => /^(?:账号|Аккаунт|Account) (\d+)$/i.exec(row.alias)?.[1]))
+    let number = 1
+    while (numbers.has(String(number))) number++
+    return `Аккаунт ${number}`
   }
 
   private setAuth(next: AccountAuthView): void {

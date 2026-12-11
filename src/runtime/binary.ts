@@ -4,6 +4,7 @@
  * 解析顺序：config.binaryPath → 环境变量 AGY_ACP_BIN → 缓存目录中已安装的对应版本 → 本机官方 `agy` CLI（agyCliPath / AGY_CLI_BIN / PATH / 默认安装目录）。
  * 不执行自动下载，找不到直接报 AGY_BINARY_MISSING。
  */
+import { existsSync, readdirSync } from 'node:fs'
 import { access, chmod, mkdir, readdir, rm } from 'node:fs/promises'
 import { homedir as osHomedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -38,6 +39,7 @@ export type AcpArch = 'x86_64' | 'aarch64'
 export type ExecutableFlavor = 'windows' | 'posix'
 export const ACP_BACKEND_MODES = ['auto', 'standalone', 'cli'] as const
 export type AcpBackendMode = (typeof ACP_BACKEND_MODES)[number]
+export type ResolvedAcpBackend = 'standalone' | 'cli' | 'none'
 
 export const ACP_DISTRIBUTIONS = {
   windows: { directory: 'windows', executable: 'agy_acp_server.exe', defaultArgs: [] },
@@ -219,9 +221,7 @@ export async function ensureAgentBinary(options: AgentBinaryOptions = {}): Promi
   const version = options.version ?? DEFAULT_ACP_SERVER_VERSION
   const platform = options.platform ?? process.platform
   const installRoot = options.cacheDir ?? resolveInstallRoot(env, platform, home)
-  const backend: AcpBackendMode = options.backend === 'standalone' || options.backend === 'cli'
-    ? options.backend
-    : 'auto'
+  const backend = normalizeBackendMode(options.backend)
 
   if (options.binaryPath && options.binaryPath.trim().length > 0) {
     const candidate = options.binaryPath.trim()
@@ -234,10 +234,7 @@ export async function ensureAgentBinary(options: AgentBinaryOptions = {}): Promi
   const envPath = env.AGY_ACP_BIN?.trim()
   if (envPath) {
     const envIsCli = isAgyCliExecutable(envPath)
-    const acceptsEnv = backend === 'auto'
-      || (backend === 'cli' && envIsCli)
-      || (backend === 'standalone' && !envIsCli)
-    if (acceptsEnv) {
+    if (acceptsEnvOverride(backend, envIsCli)) {
       if (!(await fileExists(envPath))) {
         throw new AgyBinaryError(AGY_BINARY_ERROR.BINARY_MISSING, `Файл, указанный в переменной среды AGY_ACP_BIN, не существует: ${envPath}`)
       }
@@ -279,4 +276,75 @@ export async function ensureAgentBinary(options: AgentBinaryOptions = {}): Promi
     AGY_BINARY_ERROR.BINARY_MISSING,
     `Исполняемый файл ACP-сервера не найден (binaryPath не задан, AGY_ACP_BIN не установлен, версия ${version} отсутствует в кэше, а официальный agy CLI не найден в PATH или стандартных каталогах).`,
   )
+}
+
+function normalizeBackendMode(raw: AcpBackendMode | undefined): AcpBackendMode {
+  return raw === 'standalone' || raw === 'cli' ? raw : 'auto'
+}
+
+function acceptsEnvOverride(backend: AcpBackendMode, envIsCli: boolean): boolean {
+  return backend === 'auto' || (backend === 'cli' && envIsCli) || (backend === 'standalone' && !envIsCli)
+}
+
+/** Синхронно ищет распакованный исполняемый файл отдельного ACP-сервера в каталоге кэша. */
+function findExtractedExecutableSync(extractDir: string, flavor: ExecutableFlavor): string | undefined {
+  if (!existsSync(extractDir)) return undefined
+  const walk = (dir: string, prefix: string): string[] => {
+    const items = readdirSync(dir, { withFileTypes: true })
+    const files: string[] = []
+    for (const item of items) {
+      const rel = prefix ? `${prefix}/${item.name}` : item.name
+      if (item.isDirectory()) files.push(...walk(join(dir, item.name), rel))
+      else files.push(rel)
+    }
+    return files
+  }
+  try {
+    const entries = walk(extractDir, '')
+    return join(extractDir, pickExecutablePath(entries, flavor))
+  } catch {
+    return undefined
+  }
+}
+
+/** Синхронно определяет фактически выбранный бэкенд ACP в точном соответствии с правилами ensureAgentBinary. */
+export function resolveEffectiveBackendSync(options: AgentBinaryOptions = {}): ResolvedAcpBackend {
+  const env = options.env ?? process.env
+  const home = options.home ?? osHomedir()
+  const version = options.version ?? DEFAULT_ACP_SERVER_VERSION
+  const platform = options.platform ?? process.platform
+  const installRoot = options.cacheDir ?? resolveInstallRoot(env, platform, home)
+  const backend = normalizeBackendMode(options.backend)
+
+  if (options.binaryPath && options.binaryPath.trim().length > 0) {
+    const candidate = options.binaryPath.trim()
+    return existsSync(candidate) ? (isAgyCliExecutable(candidate) ? 'cli' : 'standalone') : 'none'
+  }
+
+  const envPath = env.AGY_ACP_BIN?.trim()
+  if (envPath) {
+    const envIsCli = isAgyCliExecutable(envPath)
+    if (acceptsEnvOverride(backend, envIsCli)) {
+      return existsSync(envPath) ? (envIsCli ? 'cli' : 'standalone') : 'none'
+    }
+  }
+
+  if (backend !== 'cli') {
+    let mapped: { platform: AcpPlatform; arch: AcpArch }
+    try {
+      mapped = mapNodePlatform(platform, options.arch ?? process.arch)
+    } catch {
+      return 'none'
+    }
+    const flavor: ExecutableFlavor = mapped.platform === 'windows' ? 'windows' : 'posix'
+    const { extractDir } = versionCachePaths(installRoot, version)
+    if (findExtractedExecutableSync(extractDir, flavor)) return 'standalone'
+    if (backend === 'standalone') return 'none'
+  }
+
+  for (const candidate of agyCliCandidates(env, home, options.cliPath, platform)) {
+    if (existsSync(candidate)) return 'cli'
+  }
+
+  return 'none'
 }

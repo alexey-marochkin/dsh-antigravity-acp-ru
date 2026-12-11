@@ -174,4 +174,37 @@ describe('HTTP-квота управляемого профиля', () => {
       token_uri: OAUTH_TOKEN_URL, token: 'refreshed-access',
     })
   })
+
+  it('читает квоту профиля .native-cli по действующему токену и не обновляет его чужим OAuth-клиентом', async () => {
+    const nativeCliFile = cliTokenPathFor(join(home, '.native-cli'))
+    await put(nativeCliFile, { token: { access_token: 'native-access', refresh_token: 'native-refresh', expiry: '2026-01-02T00:00:00Z' } })
+    const fetchImpl = vi.fn<typeof fetch>(async (url) => {
+      if (url === `${CODE_ASSIST_BASE_URL}:loadCodeAssist`) return Response.json({ cloudaicompanionProject: 'native-project', paidTier: { name: 'Pro' } })
+      if (url === `${CODE_ASSIST_BASE_URL}:retrieveUserQuotaSummary`) return Response.json({ groups: [] })
+      throw new Error('Неожиданный адрес HTTP-запроса')
+    })
+
+    const ok = await fetchManagedQuotaSnapshot(home, { fetchImpl, now, env })
+    expect(ok).toMatchObject({ status: 'ok', plan: 'Pro' })
+    expect(fetchImpl.mock.calls.some(([url]) => url === OAUTH_TOKEN_URL)).toBe(false)
+
+    // Просроченный токен .native-cli возвращает token-expired без обращения к OAUTH_TOKEN_URL
+    await put(nativeCliFile, { token: { access_token: 'expired-access', refresh_token: 'native-refresh', expiry: '2025-01-01T00:00:00Z' } })
+    fetchImpl.mockClear()
+    const expired = await fetchManagedQuotaSnapshot(home, { fetchImpl, now, env })
+    expect(expired.status).toBe('error')
+    expect(expired.error?.code).toBe('token-expired')
+    expect(fetchImpl).not.toHaveBeenCalled()
+
+    // При HTTP 401 от Code Assist для .native-cli также не вызывается refresh чужим клиентом
+    await put(nativeCliFile, { token: { access_token: 'revoked-access', refresh_token: 'native-refresh', expiry: '2026-01-02T00:00:00Z' } })
+    const fetch401 = vi.fn<typeof fetch>(async (url) => {
+      if (url === `${CODE_ASSIST_BASE_URL}:loadCodeAssist`) return new Response(null, { status: 401 })
+      throw new Error('Неожиданный адрес HTTP-запроса')
+    })
+    const unauthorized = await fetchManagedQuotaSnapshot(home, { fetchImpl: fetch401, now, env })
+    expect(unauthorized.status).toBe('error')
+    expect(unauthorized.error?.code).toBe('token-expired')
+    expect(fetch401).toHaveBeenCalledTimes(1)
+  })
 })

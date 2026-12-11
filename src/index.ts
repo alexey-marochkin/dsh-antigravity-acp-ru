@@ -22,7 +22,7 @@ import { AntigravityRemoteService, registerAntigravityRemote } from './remote/se
 import { AcpRuntimeManager } from './runtime/acp-runtime.js'
 import { installAgyCli, isAgyCliAutoInstallSupported, resolveAgyCliDownloadUrl } from './runtime/agy-cli-install.js'
 import { agyCliCandidates } from './runtime/agy-cli.js'
-import { DEFAULT_ACP_SERVER_VERSION, ensureAgentBinary, isAgyCliExecutable, resolveCacheDir } from './runtime/binary.js'
+import { DEFAULT_ACP_SERVER_VERSION, ensureAgentBinary, isAgyCliExecutable, resolveCacheDir, resolveEffectiveBackendSync } from './runtime/binary.js'
 import { runNativeRelogin } from './runtime/native-relogin.js'
 import { createLiveProxiedFetch, resolveHttpsProxy, resolveProxy } from './runtime/proxy.js'
 import { redactSensitiveText } from './runtime/redact.js'
@@ -101,9 +101,13 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   let catalogRef: CatalogStore | undefined
   let adapterRef: AntigravityAcpAdapter | undefined
 
-  // Не смешиваем модели и идентификаторы сессий явно выбранного CLI со standalone.
+  // Не смешиваем модели и идентификаторы сессий CLI (в том числе при автовыборе) со standalone.
+  const isEffectiveCli = (): boolean =>
+    config.acpBackend === 'cli'
+    || resolveEffectiveBackendSync({ backend: config.acpBackend, binaryPath: config.binaryPath, cliPath: config.agyCliPath, version: acpVersion }) === 'cli'
+
   const scopedAccount = (account: { id: string; revision: number } | undefined) => account &&
-    ({ ...account, id: config.acpBackend === 'cli' ? `${account.id}::cli` : account.id })
+    ({ ...account, id: isEffectiveCli() ? `${account.id}::cli` : account.id })
 
   const accounts = new AccountsManager({
     baseDir: resolveAccountsDir(),
@@ -214,8 +218,8 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   // 响应隐藏模型、ACP 后端类型、代理地址与空闲回收时长等即时设置变更。
   ctx.on('loader/volatile-update', (paths) => {
-    if (paths.some((path) => path[0] === 'acpBackend')) activeAccount()
-    if (paths.some((path) => path[0] === 'hiddenModels' || path[0] === 'acpBackend')) {
+    if (paths.some((path) => path[0] === 'acpBackend' || path[0] === 'agyCliPath')) activeAccount()
+    if (paths.some((path) => path[0] === 'hiddenModels' || path[0] === 'acpBackend' || path[0] === 'agyCliPath')) {
       notifyCatalogChanged()
     }
     if (paths.some((path) => path[0] === 'proxyUrl' || path[0] === 'acpBackend' || path[0] === 'agyCliPath')) {
@@ -238,21 +242,21 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   const unregisterAdapter = ctx.llm.registerAdapter([AGY_PROVIDER_ID], adapter)
 
-  const resolveConfiguredCli = (): string | undefined => {
-    if (config.acpBackend !== 'cli') return undefined
-    const override = config.binaryPath?.trim()
-    const envPath = process.env.AGY_ACP_BIN?.trim()
-    const cli = override || (envPath && isAgyCliExecutable(envPath) ? envPath : findCli())
-    return cli && isAgyCliExecutable(cli) && existsSync(cli) ? cli : undefined
-  }
-
-  /** Проверяет наличие официального CLI или отдельного ACP-сервера для текущих настроек. */
-  const isRuntimeAvailable = async (): Promise<boolean> => {
+  /** Определяет активный исполняемый ACP-бэкенд (включая автоматический выбор между отдельным сервером и CLI). */
+  const resolveActiveRuntime = async (): Promise<{ backend: 'standalone' | 'cli'; executablePath: string } | undefined> => {
     try {
-      await ensureAgentBinary({ backend: config.acpBackend, binaryPath: config.binaryPath, cliPath: config.agyCliPath, version: acpVersion })
-      return true
+      const binary = await ensureAgentBinary({
+        backend: config.acpBackend,
+        binaryPath: config.binaryPath,
+        cliPath: config.agyCliPath,
+        version: acpVersion,
+      })
+      return {
+        backend: isAgyCliExecutable(binary.executablePath) ? 'cli' : 'standalone',
+        executablePath: binary.executablePath,
+      }
     } catch {
-      return false
+      return undefined
     }
   }
 
@@ -264,13 +268,14 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     isCliInstalled: () => Boolean(findCli()),
     isCliAutoInstallAvailable: () => isAgyCliAutoInstallSupported(),
     cliDownloadUrl: resolveAgyCliDownloadUrl(),
-    isRuntimeAvailable,
-    isTerminalLoginAvailable: () => (
+    resolveRuntimeBackend: async () => (await resolveActiveRuntime())?.backend ?? 'none',
+    isRuntimeAvailable: async () => (await resolveActiveRuntime()) !== undefined,
+    isTerminalLoginAvailable: async () => (
       process.platform === 'win32'
       && process.env.SESSIONNAME?.toLowerCase() !== 'services'
-      && Boolean(resolveConfiguredCli())
+      && (await resolveActiveRuntime())?.backend === 'cli'
     ),
-    isNoBrowserLoginAvailable: () => Boolean(resolveConfiguredCli()),
+    isNoBrowserLoginAvailable: async () => (await resolveActiveRuntime())?.backend === 'cli',
     listModels: async (force) => {
       if (!activeAccount()) return { status: 'ok', models: [] }
       try {
@@ -304,6 +309,8 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
         fetchImpl: pluginFetch as unknown as typeof fetch,
       })
       log.info(`antigravity-acp: установлен официальный CLI ${outcome.version} → ${outcome.path}`)
+      activeAccount()
+      notifyCatalogChanged()
       return { installed: true, message: `Установлен официальный CLI ${outcome.version} (${outcome.path})` }
     },
     log,

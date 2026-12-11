@@ -23,6 +23,7 @@ import {
   isAgyCliExecutable,
   pickExecutablePath,
   resolveAgentArgs,
+  resolveEffectiveBackendSync,
   resolveInstallRoot,
   versionCachePaths,
 } from '../src/runtime/binary.js'
@@ -273,5 +274,62 @@ describe('runtime/proxy, process-env, binary, agy-cli', () => {
 
   it('ищет CLI в PATH без запуска', () => {
     expect(agyCliCandidates({ PATH: '/usr/local/bin' }, '/home/u', undefined, 'linux')[0]).toBe('/usr/local/bin/agy')
+  })
+
+  it('resolveEffectiveBackendSync повторяет правила ensureAgentBinary для auto, standalone, cli, binaryPath и AGY_ACP_BIN', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-backend-sync-'))
+    tempDirs.push(dir)
+    const { extractDir } = versionCachePaths(dir, '1.5.2')
+    mkdirSync(extractDir, { recursive: true })
+    const serverBin = join(extractDir, process.platform === 'win32' ? 'agy_acp_server.exe' : 'agy_acp_server.par')
+    const cliDir = join(dir, 'path-cli')
+    const noCliHome = join(dir, 'empty-home')
+    mkdirSync(cliDir, { recursive: true })
+    mkdirSync(noCliHome, { recursive: true })
+    const cliBin = join(cliDir, process.platform === 'win32' ? 'agy.exe' : 'agy')
+    writeFileSync(cliBin, '#!/bin/sh\n')
+
+    // Только CLI в режиме auto -> cli
+    expect(resolveEffectiveBackendSync({
+      backend: 'auto', cacheDir: dir, version: '1.5.2', platform: process.platform, arch: process.arch,
+      env: { PATH: cliDir }, home: noCliHome,
+    })).toBe('cli')
+
+    // Режим standalone без сервера в кэше -> none (даже если CLI установлен)
+    expect(resolveEffectiveBackendSync({
+      backend: 'standalone', cacheDir: dir, version: '1.5.2', platform: process.platform, arch: process.arch,
+      env: { PATH: cliDir, AGY_ACP_BIN: cliBin }, home: noCliHome,
+    })).toBe('none')
+
+    // Появляется отдельный сервер -> auto выбирает standalone, а cli остаётся cli
+    writeFileSync(serverBin, '#!/bin/sh\n')
+    expect(resolveEffectiveBackendSync({
+      backend: 'auto', cacheDir: dir, version: '1.5.2', platform: process.platform, arch: process.arch,
+      env: { PATH: cliDir }, home: noCliHome,
+    })).toBe('standalone')
+    expect(resolveEffectiveBackendSync({
+      backend: 'cli', cacheDir: dir, version: '1.5.2', platform: process.platform, arch: process.arch,
+      env: { PATH: cliDir }, home: noCliHome,
+    })).toBe('cli')
+
+    // Режим cli без установленного CLI -> none (даже с кэшем standalone)
+    expect(resolveEffectiveBackendSync({
+      backend: 'cli', cacheDir: dir, version: '1.5.2', platform: process.platform, arch: process.arch,
+      env: { PATH: '' }, home: noCliHome,
+    })).toBe('none')
+
+    // binaryPath и AGY_ACP_BIN определяют бэкенд по типу исполняемого файла
+    expect(resolveEffectiveBackendSync({
+      backend: 'auto', binaryPath: cliBin, cacheDir: dir, platform: process.platform, arch: process.arch, env: {}, home: noCliHome,
+    })).toBe('cli')
+    expect(resolveEffectiveBackendSync({
+      backend: 'auto', binaryPath: serverBin, cacheDir: dir, platform: process.platform, arch: process.arch, env: {}, home: noCliHome,
+    })).toBe('standalone')
+    expect(resolveEffectiveBackendSync({
+      backend: 'auto', binaryPath: join(dir, 'missing'), cacheDir: dir, platform: process.platform, arch: process.arch, env: {}, home: noCliHome,
+    })).toBe('none')
+    expect(resolveEffectiveBackendSync({
+      backend: 'auto', cacheDir: dir, version: '9.9.9', platform: process.platform, arch: process.arch, env: { AGY_ACP_BIN: cliBin }, home: noCliHome,
+    })).toBe('cli')
   })
 })

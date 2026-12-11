@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AccountsManager, type NativeRelogin } from '../src/accounts/manager.js'
-import { publishNativeRelogin, resolveNativeCliHome } from '../src/accounts/credential-commit.js'
-import { saveAccountsFile } from '../src/accounts/store.js'
-import { CLI_TOKEN_SUBPATH } from '../src/auth/token-store.js'
+import { publishNativeAdd, publishNativeRelogin, resolveNativeCliHome } from '../src/accounts/credential-commit.js'
+import { loadAccountsFile, saveAccountsFile } from '../src/accounts/store.js'
+import { ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME, CLI_TOKEN_SUBPATH } from '../src/auth/token-store.js'
 
 const roots: string[] = []
 const token = join(...CLI_TOKEN_SUBPATH), settings = join(dirname(token), 'settings.json')
@@ -127,5 +127,127 @@ describe('штатный повторный вход CLI на карточке',
       expect(manager.resolve('B')?.revision).toBe(1)
       expect(seen).toEqual(['change', 'B'])
     } finally { await manager.dispose() }
+  })
+})
+
+describe('штатное добавление нового профиля CLI', () => {
+  function emptyFixture(login: NativeRelogin, email = 'new@example.invalid', preExistingActive = false) {
+    const base = rootDir()
+    if (preExistingActive) {
+      const firstDir = join(base, 'first')
+      put(firstDir, join(...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME), 'first-standalone')
+      saveAccountsFile(base, {
+        version: 1,
+        activeAccountId: 'first',
+        accounts: [{ id: 'first', dir: firstDir, alias: 'Первый', email: 'first@example.invalid', createdAt: 1 }],
+      })
+    }
+    const seen: string[] = []
+    const manager = new AccountsManager({
+      baseDir: base,
+      resolveNativeRelogin: async () => login,
+      fetchImpl: async (url, init) => {
+        expect(String(url)).toMatch(/\/userinfo$/)
+        expect(new Headers(init?.headers).get('authorization')).toBe('Bearer verified-access')
+        return Response.json({ email })
+      },
+      onChange: () => { seen.push('change') },
+      onNativeConfirmed: id => { seen.push(id) },
+      writeCredentials: async () => { throw Error('Запрещено записывать токены CLI как standalone OAuth') },
+      resolveClient: () => { throw Error('OAuth-клиент standalone не должен использоваться') },
+    })
+    return { manager, base, seen }
+  }
+
+  it.each([
+    { label: 'обычный', opts: {}, terminal: false, noBrowser: false },
+    { label: 'терминал', opts: { terminal: true }, terminal: true, noBrowser: false },
+    { label: 'noBrowser', opts: { noBrowser: true }, terminal: false, noBrowser: true },
+  ] as const)('создаёт новую карточку CLI без acp_token.json ($label)', async ({ opts, terminal, noBrowser }) => {
+    let stage!: string
+    let finishCode!: (code: string) => void
+    const codeWait = new Promise<string>(resolve => { finishCode = resolve })
+    const { manager, base, seen } = emptyFixture(async ({ home, terminal: t, noBrowser: nb, onAuthUrl, onCodePrompt }) => {
+      expect(t).toBe(terminal)
+      expect(Boolean(nb)).toBe(noBrowser)
+      stage = home
+      expect(readdirSync(home)).toEqual([])
+      if (noBrowser) {
+        onCodePrompt?.(raw => finishCode(raw))
+        onAuthUrl('https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=st&client_id=c&response_type=code')
+        expect(await codeWait).toBe('4/0AddCliCode')
+      } else {
+        onAuthUrl('https://accounts.google.com/test')
+      }
+      put(home, token, `added-${terminal ? 'term' : noBrowser ? 'nb' : 'def'}`)
+      return confirmed
+    }, 'added@example.invalid', false)
+
+    try {
+      const started = await manager.startLogin({ mode: 'add', alias: 'CLI Профиль', ...opts })
+      expect(started.snapshot.auth).toMatchObject({ phase: 'waiting', mode: 'add', manualCallback: noBrowser })
+      if (noBrowser) {
+        await vi.waitFor(() => expect(manager.snapshot().auth.authUrl).toContain('antigravity.google'))
+        const submitted = manager.submitCallback('4/0AddCliCode')
+        expect(submitted.snapshot.auth).toMatchObject({ phase: 'exchanging', mode: 'add' })
+      }
+      await vi.waitFor(() => expect(manager.snapshot().auth.phase).toBe('done'))
+      const snap = manager.snapshot()
+      expect(snap.accounts).toHaveLength(1)
+      const created = snap.accounts[0]!
+      expect(created).toMatchObject({ alias: 'CLI Профиль', email: 'added@example.invalid', active: true, ready: true })
+      expect(snap.activeAccountId).toBe(created.id)
+      const createdDir = join(base, created.id)
+      expect(resolveNativeCliHome(createdDir)).toBe(join(createdDir, '.native-cli'))
+      expect(existsSync(join(createdDir, ...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME))).toBe(false)
+      expect(seen).toEqual(['change', created.id])
+      await vi.waitFor(() => expect(existsSync(stage)).toBe(false))
+    } finally { await manager.dispose() }
+  })
+
+  it('при добавлении второй карточки через CLI сохраняет прежний activeAccountId', async () => {
+    const { manager } = emptyFixture(async ({ home }) => {
+      put(home, token, 'second-cli')
+      return confirmed
+    }, 'second@example.invalid', true)
+    try {
+      await manager.startLogin({ mode: 'add', noBrowser: true })
+      await vi.waitFor(() => expect(manager.snapshot().auth.phase).toBe('done'))
+      const snap = manager.snapshot()
+      expect(snap.accounts).toHaveLength(2)
+      expect(snap.activeAccountId).toBe('first')
+      expect(snap.accounts.find(a => a.email === 'second@example.invalid')).toMatchObject({ active: false, ready: true })
+    } finally { await manager.dispose() }
+  })
+
+  it.each(['backend-changed', 'unexpected-file', 'probe-failed'] as const)('не создаёт карточку CLI при отказе: %s', async mode => {
+    let stage!: string
+    const { manager, base, seen } = emptyFixture(async ({ home }) => {
+      stage = home
+      put(home, token, 'never-add')
+      if (mode === 'probe-failed') throw new Error('Каталог недоступен')
+      return {
+        ...confirmed,
+        files: mode === 'unexpected-file' ? [token, '../invalid'] : [token],
+        assertCurrent: () => { if (mode === 'backend-changed') throw new Error('Вариант запуска изменился') },
+      }
+    }, 'fail@example.invalid', false)
+    try {
+      await manager.startLogin({ mode: 'add' })
+      await vi.waitFor(() => expect(manager.snapshot().auth.phase).toBe('failed'))
+      expect(manager.snapshot().auth.mode).toBe('add')
+      expect(manager.snapshot().accounts).toEqual([])
+      expect(seen).toEqual([])
+      expect(readdirSync(base).filter(name => !name.startsWith('.'))).toEqual([])
+      await vi.waitFor(() => expect(existsSync(stage)).toBe(false))
+    } finally { await manager.dispose() }
+  })
+
+  it('publishNativeAdd откатывает каталог при отказе записи реестра', () => {
+    const base = rootDir(), stage = join(base, 'stage'), accountHome = join(base, 'new-card')
+    put(stage, token, 'new-cli-token')
+    expect(() => publishNativeAdd(base, accountHome, stage, [token], () => { throw new Error('registry-write-failed') })).toThrow('registry-write-failed')
+    expect(existsSync(accountHome)).toBe(false)
+    expect(loadAccountsFile(base).accounts).toEqual([])
   })
 })

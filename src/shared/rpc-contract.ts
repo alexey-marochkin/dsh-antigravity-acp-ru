@@ -14,6 +14,7 @@ export const SETTINGS_ENTRY_ID = 'llm-antigravity-acp'
 export const DEFAULT_CLI_DOWNLOAD_URL = 'https://antigravity.google/download/'
 
 export type AcpBackendOption = 'auto' | 'standalone' | 'cli'
+export type ResolvedAcpBackend = 'standalone' | 'cli' | 'none'
 
 export function normalizeAcpBackend(raw: unknown): AcpBackendOption {
   return raw === 'standalone' || raw === 'cli' ? raw : 'auto'
@@ -129,6 +130,7 @@ export interface AccountsResult {
   cliAutoInstallAvailable?: boolean
   cliDownloadUrl?: string
   runtimeAvailable?: boolean
+  resolvedBackend?: ResolvedAcpBackend
   terminalLoginAvailable?: boolean
   noBrowserLoginAvailable?: boolean
   message?: string
@@ -240,7 +242,6 @@ export function parseStartLoginRequest(value: unknown): StartLoginRequest {
   if (terminal !== undefined && typeof terminal !== 'boolean') throw new TypeError('Invalid StartLoginRequest.terminal')
   if (noBrowser !== undefined && typeof noBrowser !== 'boolean') throw new TypeError('Invalid StartLoginRequest.noBrowser')
   if (terminal && noBrowser) throw new TypeError('Cannot combine terminal and noBrowser login')
-  if ((terminal || noBrowser) && value.mode !== 'relogin') throw new TypeError('Native CLI login requires an existing account')
   if (id !== undefined && (typeof id !== 'string' || !id.trim())) throw new TypeError('Invalid StartLoginRequest.id')
   if (alias !== undefined && typeof alias !== 'string') throw new TypeError('Invalid StartLoginRequest.alias')
   if (value.mode === 'relogin' && !id) throw new TypeError('StartLoginRequest.id is required for relogin')
@@ -294,6 +295,14 @@ export function parseAccountsResult(value: unknown): AccountsResult {
   if (value.cliAutoInstallAvailable !== undefined && typeof value.cliAutoInstallAvailable !== 'boolean') throw new TypeError('Invalid AccountsResult.cliAutoInstallAvailable')
   if (value.cliDownloadUrl !== undefined && typeof value.cliDownloadUrl !== 'string') throw new TypeError('Invalid AccountsResult.cliDownloadUrl')
   if (value.runtimeAvailable !== undefined && typeof value.runtimeAvailable !== 'boolean') throw new TypeError('Invalid AccountsResult.runtimeAvailable')
+  if (
+    value.resolvedBackend !== undefined
+    && value.resolvedBackend !== 'standalone'
+    && value.resolvedBackend !== 'cli'
+    && value.resolvedBackend !== 'none'
+  ) {
+    throw new TypeError('Invalid AccountsResult.resolvedBackend')
+  }
   if (typeof value.cliInstalled !== 'boolean') throw new TypeError('Invalid AccountsResult.cliInstalled')
   return value as unknown as AccountsResult
 }

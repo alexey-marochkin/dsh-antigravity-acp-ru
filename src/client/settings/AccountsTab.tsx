@@ -213,7 +213,7 @@ export function AccountsTab({
   React.useEffect(() => {
     if (!active) return
     void refresh()
-  }, [active, refresh])
+  }, [active, backend, refresh])
 
   React.useEffect(() => {
     if (cliRefreshVersion > 0) void refresh()
@@ -329,7 +329,18 @@ export function AccountsTab({
     return /[?&]redirect_uri=https%3A%2F%2Fantigravity\.google%2Foauth-callback(?:[&#]|$)/i.test(url)
   }, [auth?.authUrl])
   const accounts = state?.accounts.filter(account => !account.system) ?? []
-  const runtimeMissing = state?.runtimeAvailable === false
+  const runtimeMissing = state?.runtimeAvailable === false || state?.resolvedBackend === 'none'
+  const effectiveBackend: 'standalone' | 'cli' | 'none' =
+    state?.resolvedBackend
+      ?? (runtimeMissing
+        ? 'none'
+        : backend === 'standalone' || backend === 'cli'
+          ? backend
+          : state?.terminalLoginAvailable || state?.noBrowserLoginAvailable
+            ? 'cli'
+            : 'standalone')
+  const useCliAddButtons = !runtimeMissing && effectiveBackend === 'cli'
+    && (state?.terminalLoginAvailable === true || state?.noBrowserLoginAvailable === true)
   const locked = !state || busy || authInFlight || installingCli
 
   return (
@@ -347,7 +358,23 @@ export function AccountsTab({
         </Notice>
       ) : null}
 
-      {runtimeMissing ? <Notice kind="busy">{t('accounts.runtimeMissing')}</Notice> : null}
+      {runtimeMissing ? (
+        <Notice kind="busy">
+          {t(
+            backend === 'standalone'
+              ? 'accounts.runtimeMissingStandalone'
+              : backend === 'cli'
+                ? 'accounts.runtimeMissingCli'
+                : 'accounts.runtimeMissing',
+          )}
+        </Notice>
+      ) : null}
+
+      {!runtimeMissing && backend === 'auto' && state?.resolvedBackend && state.resolvedBackend !== 'none' ? (
+        <span className="dpui-field-desc">
+          {t(state.resolvedBackend === 'cli' ? 'accounts.autoResolvedCli' : 'accounts.autoResolvedStandalone')}
+        </span>
+      ) : null}
 
       {auth?.diagnosticLog?.length ? <details key={auth.startedAt ?? auth.accountId}>
         <summary>{t('accounts.loginJournal')}</summary>
@@ -363,18 +390,51 @@ export function AccountsTab({
           disabled={locked}
           onChange={(e) => setNewAlias(e.target.value)}
         />
-        <Button
-          variant="primary"
-          disabled={locked || runtimeMissing}
-          onClick={() => {
-            const alias = newAlias.trim()
-            setNewAlias('')
-            setShowRtImport(false)
-            void runAction(() => api.startAccountLogin({ mode: 'add', ...(alias ? { alias } : {}) }), { mode: 'add', alias })
-          }}
-        >
-          {t('accounts.addLogin')}
-        </Button>
+        {useCliAddButtons ? (
+          <>
+            {state?.terminalLoginAvailable === true ? (
+              <Button
+                variant="primary"
+                disabled={locked}
+                onClick={() => {
+                  const alias = newAlias.trim()
+                  setNewAlias('')
+                  setShowRtImport(false)
+                  void runAction(() => api.startAccountLogin({ mode: 'add', terminal: true, ...(alias ? { alias } : {}) }), { mode: 'add', alias })
+                }}
+              >
+                {t('accounts.addTerminalLogin')}
+              </Button>
+            ) : null}
+            {state?.noBrowserLoginAvailable === true ? (
+              <Button
+                variant={state?.terminalLoginAvailable === true ? undefined : 'primary'}
+                disabled={locked}
+                onClick={() => {
+                  const alias = newAlias.trim()
+                  setNewAlias('')
+                  setShowRtImport(false)
+                  void runAction(() => api.startAccountLogin({ mode: 'add', noBrowser: true, ...(alias ? { alias } : {}) }), { mode: 'add', alias })
+                }}
+              >
+                {t('accounts.addCliCodeLogin')}
+              </Button>
+            ) : null}
+          </>
+        ) : (
+          <Button
+            variant="primary"
+            disabled={locked || runtimeMissing}
+            onClick={() => {
+              const alias = newAlias.trim()
+              setNewAlias('')
+              setShowRtImport(false)
+              void runAction(() => api.startAccountLogin({ mode: 'add', ...(alias ? { alias } : {}) }), { mode: 'add', alias })
+            }}
+          >
+            {t('accounts.addLogin')}
+          </Button>
+        )}
         <Button
           disabled={locked}
           onClick={() => setShowRtImport((open) => !open)}
@@ -521,7 +581,7 @@ export function AccountsTab({
                     {t('accounts.useAccount')}
                   </Button>
                 ) : null}
-                {backend === 'standalone' && <Button
+                {effectiveBackend === 'standalone' && <Button
                   disabled={locked || runtimeMissing}
                   aria-label={`${t('accounts.relogin')}: ${targetLabel(account, accounts, t)}`}
                   onClick={() => {
@@ -531,7 +591,7 @@ export function AccountsTab({
                 >
                   {t('accounts.relogin')}
                 </Button>}
-                {backend === 'cli' && state?.terminalLoginAvailable === true && <Button
+                {effectiveBackend === 'cli' && state?.terminalLoginAvailable === true && <Button
                   disabled={locked}
                   aria-label={`${t('accounts.terminalLogin')}: ${targetLabel(account, accounts, t)}`}
                   onClick={() => {
@@ -539,7 +599,7 @@ export function AccountsTab({
                     void runAction(() => api.startAccountLogin({ ...target, terminal: true }), { ...target, alias: targetLabel(account, accounts, t) })
                   }}
                 >{t('accounts.terminalLogin')}</Button>}
-                {backend === 'cli' && state?.noBrowserLoginAvailable === true && <Button
+                {effectiveBackend === 'cli' && state?.noBrowserLoginAvailable === true && <Button
                   disabled={locked}
                   aria-label={`${t('accounts.cliCodeLogin')}: ${targetLabel(account, accounts, t)}`}
                   onClick={() => {

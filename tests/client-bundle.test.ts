@@ -232,7 +232,12 @@ describe('dist/client.js bundled TSX client', () => {
     } finally { await act(async () => tree?.unmount()) }
   })
 
-  it.each([['cli', true], ['cli', false], ['cli', undefined], ['auto', true]] as const)('способ входа зависит от режима %s и доступности терминала %s', async (backend, available) => {
+  it.each([
+    ['cli', true, true],
+    ['cli', false, false],
+    ['cli', undefined, false],
+    ['auto', true, true],
+  ] as const)('способ входа зависит от режима %s и доступности терминала %s', async (backend, available, expectTerminal) => {
     const testCard = { id: 'existing', alias: 'Профиль', active: true, ready: true, system: false, createdAt: 1 }
     const state: AccountsResult = { accounts: [testCard], activeAccountId: testCard.id, cliInstalled: true, auth: { phase: 'idle' },
       ...(available === undefined ? {} : { terminalLoginAvailable: available }) }
@@ -244,7 +249,7 @@ describe('dist/client.js bundled TSX client', () => {
     try {
       await act(async () => { tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } })) })
       const button = tree.root.findAllByType('button').find(b => b.children.includes('Войти через терминал'))
-      expect(Boolean(button)).toBe(backend === 'cli' && available === true)
+      expect(Boolean(button)).toBe(expectTerminal)
       expect(tree.root.findAllByType('button').some(b => b.children.includes('Войти заново'))).toBe(false)
       if (button) {
         expect(start).not.toHaveBeenCalled()
@@ -490,6 +495,165 @@ describe('dist/client.js bundled TSX client', () => {
       expect(installCli).toHaveBeenCalledTimes(1)
       expect(listModels).toHaveBeenCalledWith({ force: true })
       expect(tree.root.findAllByType('button').filter(b => hasText(b, 'Установить официальный CLI'))).toHaveLength(0)
+    } finally {
+      await act(async () => tree?.unmount())
+    }
+  })
+
+  it('auto с resolvedBackend=cli (terminal + noBrowser) показывает кнопки добавления и входа через CLI и не показывает standalone', async () => {
+    const testCard = { id: 'existing', alias: 'CLI Профиль', active: true, ready: true, system: false, createdAt: 1 }
+    const state: AccountsResult = {
+      accounts: [testCard],
+      activeAccountId: testCard.id,
+      cliInstalled: true,
+      runtimeAvailable: true,
+      resolvedBackend: 'cli',
+      terminalLoginAvailable: true,
+      noBrowserLoginAvailable: true,
+      auth: { phase: 'idle' },
+    }
+    const start = vi.fn(async (_: StartLoginRequest) => state)
+    const { slots } = loadClientBundleWithService({
+      listAccounts: async () => state,
+      startAccountLogin: start,
+      listModels: async () => ({ status: 'ok', models: [] }),
+      readQuota: async () => ({ status: 'ok', updatedAt: 'test', groups: [] }),
+    }, 'auto')
+    const slot = slots.get('antigravity-acp')!
+    let tree!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }))
+      })
+      const btnText = (b: TestRenderer.ReactTestInstance) => b.children.filter((c): c is string => typeof c === 'string').join('')
+      const findBtn = (label: string) => tree.root.findAllByType('button').find(b => btnText(b) === label)
+
+      expect(JSON.stringify(tree.toJSON())).toContain('Автоматический режим: обнаружен официальный agy CLI')
+      const addTermBtn = findBtn('Добавить через терминал')!
+      const addCodeBtn = findBtn('Добавить по коду CLI')!
+      expect(addTermBtn).toBeDefined()
+      expect(addTermBtn.props['data-variant']).toBe('primary')
+      expect(addCodeBtn).toBeDefined()
+      expect(addCodeBtn.props['data-variant']).toBeUndefined()
+      expect(findBtn('Войти через терминал')).toBeDefined()
+      expect(findBtn('Войти по коду CLI')).toBeDefined()
+      expect(findBtn('Добавить аккаунт')).toBeUndefined()
+      expect(findBtn('Войти заново')).toBeUndefined()
+
+      await act(async () => { addTermBtn.props.onClick() })
+      await act(async () => { addCodeBtn.props.onClick() })
+      expect(start.mock.calls).toEqual([
+        [{ mode: 'add', terminal: true }],
+        [{ mode: 'add', noBrowser: true }],
+      ])
+    } finally {
+      await act(async () => tree?.unmount())
+    }
+  })
+
+  it('auto с resolvedBackend=cli (только noBrowser) делает primary «Добавить по коду CLI» и скрывает терминал', async () => {
+    const testCard = { id: 'existing', alias: 'Web Профиль', active: true, ready: true, system: false, createdAt: 1 }
+    const state: AccountsResult = {
+      accounts: [testCard],
+      activeAccountId: testCard.id,
+      cliInstalled: true,
+      runtimeAvailable: true,
+      resolvedBackend: 'cli',
+      terminalLoginAvailable: false,
+      noBrowserLoginAvailable: true,
+      auth: { phase: 'idle' },
+    }
+    const { slots } = loadClientBundleWithService({
+      listAccounts: async () => state,
+      listModels: async () => ({ status: 'ok', models: [] }),
+      readQuota: async () => ({ status: 'ok', updatedAt: 'test', groups: [] }),
+    }, 'auto')
+    const slot = slots.get('antigravity-acp')!
+    let tree!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }))
+      })
+      const btnText = (b: TestRenderer.ReactTestInstance) => b.children.filter((c): c is string => typeof c === 'string').join('')
+      const findBtn = (label: string) => tree.root.findAllByType('button').find(b => btnText(b) === label)
+
+      const addCodeBtn = findBtn('Добавить по коду CLI')!
+      expect(addCodeBtn).toBeDefined()
+      expect(addCodeBtn.props['data-variant']).toBe('primary')
+      expect(findBtn('Войти по коду CLI')).toBeDefined()
+      expect(findBtn('Добавить через терминал')).toBeUndefined()
+      expect(findBtn('Войти через терминал')).toBeUndefined()
+      expect(findBtn('Добавить аккаунт')).toBeUndefined()
+      expect(findBtn('Войти заново')).toBeUndefined()
+    } finally {
+      await act(async () => tree?.unmount())
+    }
+  })
+
+  it('auto с resolvedBackend=standalone показывает браузерный вход и скрывает кнопки CLI', async () => {
+    const testCard = { id: 'existing', alias: 'Standalone Профиль', active: true, ready: true, system: false, createdAt: 1 }
+    const state: AccountsResult = {
+      accounts: [testCard],
+      activeAccountId: testCard.id,
+      cliInstalled: false,
+      runtimeAvailable: true,
+      resolvedBackend: 'standalone',
+      terminalLoginAvailable: false,
+      noBrowserLoginAvailable: false,
+      auth: { phase: 'idle' },
+    }
+    const { slots } = loadClientBundleWithService({
+      listAccounts: async () => state,
+      listModels: async () => ({ status: 'ok', models: [] }),
+      readQuota: async () => ({ status: 'ok', updatedAt: 'test', groups: [] }),
+    }, 'auto')
+    const slot = slots.get('antigravity-acp')!
+    let tree!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }))
+      })
+      const btnText = (b: TestRenderer.ReactTestInstance) => b.children.filter((c): c is string => typeof c === 'string').join('')
+      const findBtn = (label: string) => tree.root.findAllByType('button').find(b => btnText(b) === label)
+
+      expect(JSON.stringify(tree.toJSON())).toContain('Автоматический режим: обнаружен отдельный ACP-сервер')
+      expect(findBtn('Добавить аккаунт')).toBeDefined()
+      expect(findBtn('Войти заново')).toBeDefined()
+      expect(findBtn('Добавить через терминал')).toBeUndefined()
+      expect(findBtn('Добавить по коду CLI')).toBeUndefined()
+      expect(findBtn('Войти через терминал')).toBeUndefined()
+      expect(findBtn('Войти по коду CLI')).toBeUndefined()
+    } finally {
+      await act(async () => tree?.unmount())
+    }
+  })
+
+  it.each([
+    ['standalone', 'Отдельный ACP-сервер (agy_acp_server) не найден'],
+    ['cli', 'Официальный agy CLI не найден'],
+  ] as const)('режим %s без доступного бэкенда показывает адресное предупреждение и отключает добавление', async (backend, expectedNotice) => {
+    const state: AccountsResult = {
+      accounts: [],
+      activeAccountId: '',
+      auth: { phase: 'idle' },
+      cliInstalled: false,
+      runtimeAvailable: false,
+      resolvedBackend: 'none',
+    }
+    const { slots } = loadClientBundleWithService({
+      listAccounts: async () => state,
+      listModels: async () => ({ status: 'ok', models: [] }),
+    }, backend)
+    const slot = slots.get('antigravity-acp')!
+    let tree!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }))
+      })
+      const btnText = (b: TestRenderer.ReactTestInstance) => b.children.filter((c): c is string => typeof c === 'string').join('')
+      const addBtn = tree.root.findAllByType('button').find(b => btnText(b) === 'Добавить аккаунт')!
+      expect(addBtn.props.disabled).toBe(true)
+      expect(JSON.stringify(tree.toJSON())).toContain(expectedNotice)
     } finally {
       await act(async () => tree?.unmount())
     }

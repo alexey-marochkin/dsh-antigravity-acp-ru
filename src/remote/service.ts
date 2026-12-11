@@ -26,6 +26,7 @@ import type {
   ModelsResult,
   QuotaSnapshot,
   ReadQuotaRequest,
+  ResolvedAcpBackend,
   StartLoginRequest,
   SubmitCallbackRequest,
 } from '../shared/rpc-contract.js'
@@ -84,9 +85,10 @@ export interface AntigravityRemoteOptions {
   isCliInstalled?: () => boolean
   isCliAutoInstallAvailable?: () => boolean
   cliDownloadUrl?: string
+  resolveRuntimeBackend?: () => Promise<ResolvedAcpBackend> | ResolvedAcpBackend
   isRuntimeAvailable?: () => Promise<boolean> | boolean
-  isTerminalLoginAvailable?: () => boolean
-  isNoBrowserLoginAvailable?: () => boolean
+  isTerminalLoginAvailable?: () => Promise<boolean> | boolean
+  isNoBrowserLoginAvailable?: () => Promise<boolean> | boolean
   log?: { info(message: string): void; warn(message: string, error?: unknown): void }
 }
 
@@ -130,8 +132,8 @@ export class AntigravityRemoteService extends TypertRemoteService {
 
   async startAccountLogin(request?: StartLoginRequest): Promise<AccountsResult> {
     const parsed = parseStartLoginRequest(request)
-    if (parsed.terminal && !this._options.isTerminalLoginAvailable?.()) throw new Error('Вход через терминал недоступен. Выберите официальный CLI на хосте Windows с доступной интерактивной консолью.')
-    if (parsed.noBrowser && !this._options.isNoBrowserLoginAvailable?.()) throw new Error('Вход по коду CLI недоступен. Выберите официальный CLI (agy) и убедитесь, что он установлен.')
+    if (parsed.terminal && !(await this._options.isTerminalLoginAvailable?.())) throw new Error('Вход через терминал недоступен. Убедитесь, что активен официальный CLI (agy) на хосте Windows с доступной интерактивной консолью.')
+    if (parsed.noBrowser && !(await this._options.isNoBrowserLoginAvailable?.())) throw new Error('Вход по коду CLI недоступен. Убедитесь, что активен и установлен официальный CLI (agy).')
     const outcome = await this._options.accounts.startLogin(parsed)
     return { ...outcome.snapshot, ...(await this.loginCapabilities()), message: outcome.message }
   }
@@ -225,16 +227,20 @@ export class AntigravityRemoteService extends TypertRemoteService {
   /** Возвращает флаги доступности CLI, автоустановки, ссылки скачивания и исполняемого ACP-бэкенда. */
   private async loginCapabilities() {
     const cliAutoInstallAvailable = this._options.isCliAutoInstallAvailable?.()
+    const resolvedBackend = this._options.resolveRuntimeBackend
+      ? await this._options.resolveRuntimeBackend()
+      : undefined
     const runtimeAvailable = this._options.isRuntimeAvailable
       ? await this._options.isRuntimeAvailable()
-      : undefined
+      : (resolvedBackend === undefined ? undefined : resolvedBackend !== 'none')
     return {
       cliInstalled: this._options.isCliInstalled?.() === true,
       ...(cliAutoInstallAvailable === undefined ? {} : { cliAutoInstallAvailable }),
       ...(this._options.cliDownloadUrl ? { cliDownloadUrl: this._options.cliDownloadUrl } : {}),
       ...(runtimeAvailable === undefined ? {} : { runtimeAvailable }),
-      terminalLoginAvailable: this._options.isTerminalLoginAvailable?.() === true,
-      noBrowserLoginAvailable: this._options.isNoBrowserLoginAvailable?.() === true,
+      ...(resolvedBackend === undefined ? {} : { resolvedBackend }),
+      terminalLoginAvailable: (await this._options.isTerminalLoginAvailable?.()) === true,
+      noBrowserLoginAvailable: (await this._options.isNoBrowserLoginAvailable?.()) === true,
     }
   }
 
