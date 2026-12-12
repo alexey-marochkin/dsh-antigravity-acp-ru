@@ -119,6 +119,44 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     } finally { await accounts.dispose() }
   })
 
+  it('при переключении аккаунта сбрасывает кэш предыдущей карточки, сохраняя свежий кэш новой', async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agy-cache-switch-'))
+    dirs.push(baseDir)
+    saveAccountsFile(baseDir, {
+      version: 1,
+      activeAccountId: 'cardA',
+      accounts: ['cardA', 'cardB'].map((id) => ({ id, alias: id, dir: join(baseDir, id), createdAt: 1 })),
+    })
+    const accounts = new AccountsManager({ baseDir })
+    const readFileImpl = vi.fn(async () => JSON.stringify({ token: 'fixture', expiry: '2099-01-01T00:00:00Z' }))
+    const fetchImpl = vi.fn<typeof fetch>(async (url) => Response.json(
+      String(url).endsWith(':loadCodeAssist') ? { cloudaicompanionProject: 'fixture' } : { groups: [] },
+    ))
+    const svc = new AntigravityRemoteService(new Context(), {
+      accounts,
+      listModels: vi.fn(),
+      installCli: vi.fn(),
+      deps: { fetchImpl, readFileImpl },
+    })
+    try {
+      await svc.readQuota({ accountId: 'cardA' })
+      await svc.readQuota({ accountId: 'cardB' })
+      expect(fetchImpl).toHaveBeenCalledTimes(4)
+
+      accounts.activate('cardB')
+
+      // Кэш нового активного аккаунта cardB сохранён (0 новых HTTP-запросов).
+      await svc.readQuota({ accountId: 'cardB' })
+      expect(fetchImpl).toHaveBeenCalledTimes(4)
+
+      // Кэш прежнего аккаунта cardA инвалидирован (+2 HTTP-запроса: loadCodeAssist + retrieveUserQuotaSummary).
+      await svc.readQuota({ accountId: 'cardA' })
+      expect(fetchImpl).toHaveBeenCalledTimes(6)
+    } finally {
+      await accounts.dispose()
+    }
+  })
+
   it('registers host Typert contribution and wires apply() cleanly', async () => {
     const registeredContributions: unknown[] = []
     const cleanups: Array<() => void | Promise<void>> = []

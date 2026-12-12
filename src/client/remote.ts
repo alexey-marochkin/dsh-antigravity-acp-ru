@@ -7,10 +7,12 @@
 import {
   ANTIGRAVITY_REMOTE_INVOCATIONS,
   PACKAGE_NAME,
+  PROVIDER_ID,
   REMOTE_SERVICE_NAME,
 } from '../shared/rpc-contract.js'
 import type {
   AccountIdRequest,
+  AccountView,
   AccountsResult,
   ImportRefreshTokenRequest,
   InstallCliResult,
@@ -77,16 +79,29 @@ interface RawRemoteFace {
   installCli?(): Promise<unknown>
 }
 
+export interface ActiveAccountSummary {
+  readonly id: string
+  readonly alias: string
+  readonly email?: string
+  readonly duplicateEmailLocalPart?: boolean
+}
+
+export interface CurrentQuotaSnapshot extends QuotaSnapshot {
+  readonly account?: ActiveAccountSummary
+}
+
 export interface AntigravityClientApi {
   /** 读取当前账号额度并广播给额度药丸。 */
-  readCurrentQuota(req?: Omit<ReadQuotaRequest, 'accountId'>): Promise<QuotaSnapshot | null>
+  readCurrentQuota(req?: Omit<ReadQuotaRequest, 'accountId'>): Promise<CurrentQuotaSnapshot | null>
   /** 读取指定账号额度（不广播给药丸，用于设置页逐账号卡片）。 */
   readAccountQuota(accountId: string, force?: boolean): Promise<QuotaSnapshot>
   /** 订阅当前账号最新额度（药丸用）。 */
-  subscribeCurrentQuota(listener: (snapshot: QuotaSnapshot) => void): () => void
+  subscribeCurrentQuota(listener: (snapshot: CurrentQuotaSnapshot) => void): () => void
   /** 账号切换/登录/删除后通知药丸重新取数。 */
   notifyAccountChanged(): void
   subscribeAccountChanged(listener: () => void): () => void
+  /** Подписывается на события хоста (`llm/models-updated`) для live-синхронизации смены аккаунта. */
+  connectHostSync(): () => void
 
   listModels(force?: boolean): Promise<ModelsResult>
   listAccounts(): Promise<AccountsResult>
@@ -124,10 +139,29 @@ export function mountAntigravityRemote(ctx: ClientContextLike): () => void {
   })
 }
 
+function summarizeActiveAccount(accounts: readonly AccountView[], account: AccountView): ActiveAccountSummary {
+  const email = account.email?.trim()
+  const localPart = email && email.includes('@') ? email.slice(0, email.indexOf('@')).toLowerCase() : undefined
+  const duplicateEmailLocalPart = localPart !== undefined && accounts.some((row) => {
+    if (row.system || row.id === account.id || !row.email) return false
+    const other = row.email.trim()
+    const at = other.indexOf('@')
+    if (at <= 0) return false
+    return other.slice(0, at).toLowerCase() === localPart && other.toLowerCase() !== email!.toLowerCase()
+  })
+  return {
+    id: account.id,
+    alias: account.alias,
+    ...(email ? { email } : {}),
+    ...(duplicateEmailLocalPart ? { duplicateEmailLocalPart: true } : {}),
+  }
+}
+
 export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityClientApi {
-  const quotaListeners = new Set<(snapshot: QuotaSnapshot) => void>()
+  const quotaListeners = new Set<(snapshot: CurrentQuotaSnapshot) => void>()
   const accountListeners = new Set<() => void>()
   let accountVersion = 0
+  let lastKnownActiveAccountId: string | undefined
 
   const call = async <T>(
     invoke: (face: RawRemoteFace) => Promise<unknown> | undefined,
@@ -139,21 +173,34 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
     return unwrapEnvelope<T>(await withTimeout(raw, timeoutMs, 'Таймаут запроса к Host; повторите попытку позже') as T | RemoteEnvelope<T>)
   }
 
+  const callAccountAction = async (invoke: (face: RawRemoteFace) => Promise<unknown> | undefined): Promise<AccountsResult> => {
+    const result = await call<AccountsResult>(invoke)
+    lastKnownActiveAccountId = result.activeAccountId
+    return result
+  }
+
   return {
     async readCurrentQuota(req) {
       // Не запрашиваем квоту без ID: старые хосты в этом случае используют системный CLI.
       const version = accountVersion
-      const { accounts, activeAccountId } = await call<AccountsResult>((face) => face.listAccounts?.())
+      const { accounts, activeAccountId } = await callAccountAction((face) => face.listAccounts?.())
       const account = accounts.find(row => row.id === activeAccountId && !row.system)
       if (!account || version !== accountVersion) return null
-      if (!account.ready) return { status: 'error', groups: [], updatedAt: new Date().toISOString(),
-        error: { code: 'token-missing', message: 'Нажмите «Войти заново» на активной карточке в настройках Antigravity ACP.' } }
+      const summary = summarizeActiveAccount(accounts, account)
+      if (!account.ready) return {
+        status: 'error',
+        groups: [],
+        updatedAt: new Date().toISOString(),
+        account: summary,
+        error: { code: 'token-missing', message: 'Нажмите «Войти заново» на активной карточке в настройках Antigravity ACP.' },
+      }
       const snapshot = await call<QuotaSnapshot>((face) => face.readQuota?.({ ...req, accountId: account.id }))
       if (version !== accountVersion) return null
-      if (snapshot.status === 'ok') {
-        for (const listener of quotaListeners) listener(snapshot)
+      const enriched: CurrentQuotaSnapshot = { ...snapshot, account: summary }
+      if (enriched.status === 'ok') {
+        for (const listener of quotaListeners) listener(enriched)
       }
-      return snapshot
+      return enriched
     },
     async readAccountQuota(accountId, force = false) {
       return call<QuotaSnapshot>((face) => face.readQuota?.({ accountId, force }))
@@ -170,14 +217,50 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       accountListeners.add(listener)
       return () => { accountListeners.delete(listener) }
     },
+    connectHostSync() {
+      if (typeof ctx.remote?.$on !== 'function') return () => undefined
+      let checking = false
+      let rerun = false
+      const sync = async () => {
+        if (checking) {
+          rerun = true
+          return
+        }
+        checking = true
+        try {
+          do {
+            rerun = false
+            const result = await call<AccountsResult>((face) => face.listAccounts?.())
+            const prev = lastKnownActiveAccountId
+            lastKnownActiveAccountId = result.activeAccountId
+            if (prev !== undefined && result.activeAccountId !== prev) {
+              accountVersion++
+              for (const listener of accountListeners) listener()
+            }
+          } while (rerun)
+        } catch {
+          // Игнорируем временный сбой фоновой проверки активного аккаунта
+        } finally {
+          checking = false
+        }
+      }
+      const off = ctx.remote.$on('llm/models-updated', (providerId) => {
+        if (providerId !== undefined && providerId !== PROVIDER_ID) return
+        if (accountListeners.size === 0) return
+        void sync()
+      })
+      return () => {
+        if (typeof off === 'function') off()
+      }
+    },
     listModels: (force = false) => call<ModelsResult>((face) => face.listModels?.({ force })),
-    listAccounts: () => call<AccountsResult>((face) => face.listAccounts?.()),
-    startAccountLogin: (req) => call<AccountsResult>((face) => face.startAccountLogin?.(req)),
-    importAccountRefreshToken: (req) => call<AccountsResult>((face) => face.importAccountRefreshToken?.(req)),
-    submitAccountCallback: (callbackUrl) => call<AccountsResult>((face) => face.submitAccountCallback?.({ callbackUrl })),
-    cancelAccountLogin: () => call<AccountsResult>((face) => face.cancelAccountLogin?.()),
-    activateAccount: (id) => call<AccountsResult>((face) => face.activateAccount?.({ id })),
-    removeAccount: (id) => call<AccountsResult>((face) => face.removeAccount?.({ id })),
+    listAccounts: () => callAccountAction((face) => face.listAccounts?.()),
+    startAccountLogin: (req) => callAccountAction((face) => face.startAccountLogin?.(req)),
+    importAccountRefreshToken: (req) => callAccountAction((face) => face.importAccountRefreshToken?.(req)),
+    submitAccountCallback: (callbackUrl) => callAccountAction((face) => face.submitAccountCallback?.({ callbackUrl })),
+    cancelAccountLogin: () => callAccountAction((face) => face.cancelAccountLogin?.()),
+    activateAccount: (id) => callAccountAction((face) => face.activateAccount?.({ id })),
+    removeAccount: (id) => callAccountAction((face) => face.removeAccount?.({ id })),
     installCli: () => call<InstallCliResult>((face) => face.installCli?.(), 180_000),
   }
 }

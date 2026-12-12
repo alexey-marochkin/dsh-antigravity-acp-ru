@@ -46,6 +46,7 @@ const clientPlugin = {
     }
 
     const api = createAntigravityClientApi(ctx)
+    ctx.effect(() => api.connectHostSync(), 'antigravity-acp: host account sync')
 
     registerProviderSettings(
       ctx,

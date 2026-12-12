@@ -24,6 +24,7 @@ import type {
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import type { AnyRequest, McpServer as AcpMcpServer, RequestPermissionRequest, SessionConfigOption, SessionNotification } from '@agentclientprotocol/sdk'
+import type { QuotaFailoverRequest, QuotaFailoverResult } from '../accounts/failover.js'
 import { AgentLinkError, AGY_LINK_ERROR, type AgentLink, type AgentLinkHandlers } from '../protocol/agent-link.js'
 import { BRIDGE_MCP_SERVER_NAME, McpToolBridge } from '../bridge/mcp-bridge.js'
 import type { BridgeToolResult } from '../bridge/mcp-bridge.js'
@@ -80,6 +81,8 @@ export interface AntigravityAdapterOptions {
   getLink: (handlers: AgentLinkHandlers, signal?: AbortSignal) => Promise<AgentLink>
   recycleLink: (link: AgentLink) => Promise<void>
   resolveAccount?: () => AdapterAccountRef | undefined
+  /** Переключает аккаунт на другой с максимальным остатком квоты при ошибке 429 / RESOURCE_EXHAUSTED. */
+  failoverAccountOnQuota?: (request: QuotaFailoverRequest) => Promise<QuotaFailoverResult | undefined>
   /** 查询指定 DSH 会话是否为分叉/种子会话（`session.header.isSeeded === true`），用于首轮允许平滑 `reset-fresh`。 */
   isSeededSession?: (dshSessionId: string) => boolean
   onLinkIdle?: (link: AgentLink) => void
@@ -92,6 +95,7 @@ export interface AntigravityAdapterOptions {
     idleRecycleMs?: number
     promptTimeoutMs?: number
     bridgeParkSettleMs?: number
+    autoSwitchAccountOnQuota?: boolean
   }
   readImage?: ImageReader
   canReadImages?: () => boolean
@@ -103,6 +107,7 @@ interface ActiveConversation {
   link: AgentLink
   continuation: ContinuationState
   routeModel: string
+  accountId?: string
   unsubBridge: () => void
   ephemeralParkTimer?: ReturnType<typeof setTimeout>
 }
@@ -342,6 +347,9 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   async *#streamSerialized(lockKey: string, options: GenerateOptions): AsyncGenerator<StreamChunk> {
     if (this.#disposed) throw new LlmError('Адаптер Antigravity ACP выгружен', 'AGY_LINK_CLOSED')
 
+    const attemptedAccounts = new Set<string>()
+    let skipUnmatchedToolGuard = false
+
     // 1. Проверяем, является ли запрос продолжением текущего хода с возвратом результатов инструментов
     const existing = this.#turnsByKey.get(lockKey)
     if (existing && !existing.turn.terminated && !existing.turn.promptSettled) {
@@ -349,23 +357,35 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       const matched = existing.continuation.matchParkedContinuation(options, parkedIds)
       if (matched.ok) {
         rotateContinuation(existing, options)
-        yield* this.#runContinuation(lockKey, existing, options, matched.toolResults, matched.followupMessages)
-        return
+        const outcome = yield* this.#runContinuation(
+          lockKey,
+          existing,
+          options,
+          matched.toolResults,
+          matched.followupMessages,
+          attemptedAccounts,
+        )
+        if (outcome !== 'quota-failover') return
+        skipUnmatchedToolGuard = true
+      } else {
+        // Продолжение невозможно: завершаем прежний ход и начинаем новый
+        existing.turn.abort('Входные данные отклонились от текущего цикла инструментов; предыдущий ход прерван')
+        this.#cleanupActive(lockKey, existing)
       }
-      // Продолжение невозможно: завершаем прежний ход и начинаем новый
-      existing.turn.abort('Входные данные отклонились от текущего цикла инструментов; предыдущий ход прерван')
-      this.#cleanupActive(lockKey, existing)
     }
 
     // Результат инструмента принимается только живым ходом с тем же набором ожидающих ID,
     // кроме случая переключения на Antigravity ACP посреди хода другого провайдера (где инструменты вызывал тот провайдер).
-    const last = options.messages.findLast((message) => !isAmbientStepContext(message))
-    if (!options.purpose && last?.role === 'tool' && !lastAssistantFromOtherProvider(options.messages, options.provider)) {
-      throw new LlmError('Не найден ожидающий вызов для результата инструмента. Отправьте новое сообщение в этот чат.', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+    if (!skipUnmatchedToolGuard) {
+      const last = options.messages.findLast((message) => !isAmbientStepContext(message))
+      if (!options.purpose && last?.role === 'tool' && !lastAssistantFromOtherProvider(options.messages, options.provider)) {
+        throw new LlmError('Не найден ожидающий вызов для результата инструмента. Отправьте новое сообщение в этот чат.', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+      }
     }
 
     // Повтор остаётся под той же блокировкой чата и получает исходную историю DSH.
-    if (yield* this.#runNewRound(lockKey, options, true)) {
+    let allowExecutorRetry = true
+    for (;;) {
       if (options.signal?.aborted) {
         yield {
           type: 'finish',
@@ -373,12 +393,19 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         }
         return
       }
-      yield* this.#runNewRound(lockKey, options, false)
+      const retryKind = yield* this.#runNewRound(lockKey, options, allowExecutorRetry, attemptedAccounts)
+      if (retryKind === 'none') return
+      if (retryKind === 'executor-retry') allowExecutorRetry = false
     }
   }
 
-  // Возвращает true только если попытка завершилась до публикации чанков и требует новой ACP-сессии.
-  async *#runNewRound(lockKey: string, options: GenerateOptions, allowExecutorRetry: boolean): AsyncGenerator<StreamChunk, boolean> {
+  // Возвращает код причины повтора, если попытка завершилась до публикации чанков и требует новой ACP-сессии.
+  async *#runNewRound(
+    lockKey: string,
+    options: GenerateOptions,
+    allowExecutorRetry: boolean,
+    attemptedAccounts: Set<string>,
+  ): AsyncGenerator<StreamChunk, 'none' | 'executor-retry' | 'quota-failover'> {
     const settings = this.#options.readSettings()
     const account = this.#options.resolveAccount?.()
     if (this.#options.resolveAccount && !account) {
@@ -561,7 +588,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     })
 
     const unsubBridge = this.#bridge.onParked(bridgeOwner, (call) => turn.handleParkedCall(call))
-    const active: ActiveConversation = { turn, link, continuation, routeModel: options.model, unsubBridge }
+    const active: ActiveConversation = {
+      turn,
+      link,
+      continuation,
+      routeModel: options.model,
+      ...(account?.id ? { accountId: account.id } : {}),
+      unsubBridge,
+    }
     this.#turnsBySession.set(sessionId, active)
     this.#turnsByKey.set(lockKey, active)
 
@@ -607,36 +641,56 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
       turn.startPrompt(promptContent, options.signal)
       const emitted: ContentBlock[] = []
-      // Задерживаем только возможное уведомление Antigravity, не буферизуя обычный ответ.
-      let pending: StreamChunk[] | undefined = allowExecutorRetry && reused ? [] : undefined
+      const allowQuotaFailover = Boolean(this.#options.failoverAccountOnQuota)
+        && settings.autoSwitchAccountOnQuota !== false
+        && canAutoSwitchForPurpose(options.purpose)
+      const allowExecutor = allowExecutorRetry && reused
+      // Задерживаем только возможное уведомление Antigravity/429, не буферизуя обычный ответ.
+      let pending: StreamChunk[] | undefined = allowExecutor || allowQuotaFailover ? [] : undefined
       let noticePrefix = ''
       for await (const chunk of drainTurn(turn)) {
-        if (chunk.type === 'block-end') {
-          continuation.emitted(chunk.block)
-          emitted.push(structuredClone(chunk.block))
-        }
-        if (pending) {
-          if (chunk.type === 'finish' && turn.executorRetrySafe && live && !options.signal?.aborted) {
-            this.#coordinator.drop(live.key, DROP.executorRetry, { allowFreshRetry: true })
-            this.#bridge.invalidateScope(bridgeOwner, 'Сбой подготовки инструментов ACP')
-            if (!link.closed) await link.closeSession(sessionId, { timeoutMs: 2_000 }).catch(() => undefined)
-            this.#options.log?.info('antigravity-acp: сбой исполнителя до генерации, повторяем запрос в новой ACP-сессии')
-            return true
+        if (pending !== undefined) {
+          if (chunk.type === 'finish') {
+            if (allowExecutor && turn.executorRetrySafe && live && !options.signal?.aborted) {
+              this.#coordinator.drop(live.key, DROP.executorRetry, { allowFreshRetry: true })
+              this.#bridge.invalidateScope(bridgeOwner, 'Сбой подготовки инструментов ACP')
+              if (!link.closed) await link.closeSession(sessionId, { timeoutMs: 2_000 }).catch(() => undefined)
+              this.#options.log?.info('antigravity-acp: сбой исполнителя до генерации, повторяем запрос в новой ACP-сессии')
+              return 'executor-retry'
+            }
+            if (allowQuotaFailover && turn.quotaExhausted && !options.signal?.aborted) {
+              const switched = await this.#tryQuotaFailover({
+                failedAccountId: account?.id,
+                model: options.model,
+                attemptedAccounts,
+                signal: options.signal,
+                chatKey,
+                liveKey: live?.key,
+                bridgeOwner,
+                sessionId,
+                link,
+              })
+              if (switched) return 'quota-failover'
+            }
+            for (const buffered of pending) {
+              recordEmittedBlock(continuation, emitted, buffered)
+              yield buffered
+            }
+            pending = undefined
+          } else {
+            if (chunk.type === 'text-delta') noticePrefix += chunk.text
+            if (isTextStreamChunk(chunk) && pending.length < 128 && mayBeInterceptableNotice(noticePrefix, allowExecutor, allowQuotaFailover)) {
+              pending.push(chunk)
+              continue
+            }
+            for (const buffered of pending) {
+              recordEmittedBlock(continuation, emitted, buffered)
+              yield buffered
+            }
+            pending = undefined
           }
-          if (chunk.type === 'text-delta') noticePrefix += chunk.text
-          const mayBeNotice = (chunk.type === 'text-delta' ||
-            (chunk.type === 'block-start' && chunk.blockType === 'text') ||
-            (chunk.type === 'block-end' && chunk.block.type === 'text'))
-            && ACP_EXECUTOR_JSON_NOTICE.startsWith(noticePrefix.trim())
-            && noticePrefix.length <= ACP_EXECUTOR_JSON_NOTICE.length + 64
-            && pending.length < 64
-          if (mayBeNotice) {
-            pending.push(chunk)
-            continue
-          }
-          yield* pending
-          pending = undefined
         }
+        recordEmittedBlock(continuation, emitted, chunk)
         if (chunk.type === 'finish' && live) {
           const outcome = classifyTurnOutcome(chunk.reason.kind, turn.promptSettled, {
             reused,
@@ -672,7 +726,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
       this.#releaseLinkStream(link)
     }
-    return false
+    return 'none'
   }
 
   async *#runContinuation(
@@ -681,8 +735,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     options: GenerateOptions,
     tail: readonly Extract<RequestMessage, { role: 'tool' }>[],
     followupMessages: readonly RequestMessage[] = [],
-  ): AsyncGenerator<StreamChunk> {
+    attemptedAccounts: Set<string> = new Set<string>(),
+  ): AsyncGenerator<StreamChunk, 'done' | 'quota-failover'> {
     const { turn, link } = active
+    const settings = this.#options.readSettings()
     if (active.ephemeralParkTimer) {
       clearTimeout(active.ephemeralParkTimer)
       active.ephemeralParkTimer = undefined
@@ -733,11 +789,51 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
 
       const emitted: ContentBlock[] = []
+      const allowQuotaFailover = Boolean(this.#options.failoverAccountOnQuota)
+        && settings.autoSwitchAccountOnQuota !== false
+        && canAutoSwitchForPurpose(options.purpose)
+      let pending: StreamChunk[] | undefined = allowQuotaFailover ? [] : undefined
+      let noticePrefix = ''
       for await (const chunk of drainTurn(turn)) {
-        if (chunk.type === 'block-end') {
-          active.continuation.emitted(chunk.block)
-          emitted.push(structuredClone(chunk.block))
+        if (pending !== undefined) {
+          if (chunk.type === 'finish') {
+            if (allowQuotaFailover && turn.quotaExhausted && !options.signal?.aborted) {
+              const failedId = active.accountId ?? this.#options.resolveAccount?.()?.id
+              const switched = await this.#tryQuotaFailover({
+                failedAccountId: failedId,
+                model: options.model,
+                attemptedAccounts,
+                signal: options.signal,
+                chatKey,
+                liveKey: live?.key,
+                bridgeOwner: turn.bridgeOwner,
+                sessionId: turn.sessionId,
+                link,
+              })
+              if (switched) {
+                this.#cleanupActive(lockKey, active)
+                return 'quota-failover'
+              }
+            }
+            for (const buffered of pending) {
+              recordEmittedBlock(active.continuation, emitted, buffered)
+              yield buffered
+            }
+            pending = undefined
+          } else {
+            if (chunk.type === 'text-delta') noticePrefix += chunk.text
+            if (isTextStreamChunk(chunk) && pending.length < 128 && mayBeInterceptableNotice(noticePrefix, false, allowQuotaFailover)) {
+              pending.push(chunk)
+              continue
+            }
+            for (const buffered of pending) {
+              recordEmittedBlock(active.continuation, emitted, buffered)
+              yield buffered
+            }
+            pending = undefined
+          }
         }
+        recordEmittedBlock(active.continuation, emitted, chunk)
         if (chunk.type === 'finish' && live) {
           const outcome = classifyTurnOutcome(chunk.reason.kind, turn.promptSettled, {
             reused: true,
@@ -771,11 +867,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           if (!link.closed) void link.closeSession(turn.sessionId).catch(() => undefined)
         }
       } else if (chatKey === undefined) {
-        const settings = this.#options.readSettings()
         this.#armEphemeralParkTimeout(lockKey, active, settings.promptTimeoutMs ?? 1_800_000)
       }
       this.#releaseLinkStream(link)
     }
+    return 'done'
   }
 
   /* ── 取消宽限追踪 ────────────────────────────────────────────────── */
@@ -1230,6 +1326,76 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }, idleMs)
     this.#idleTimer.unref?.()
   }
+
+  async #tryQuotaFailover(input: {
+    failedAccountId?: string
+    model: string
+    attemptedAccounts: Set<string>
+    signal?: AbortSignal
+    chatKey?: string
+    liveKey?: string
+    bridgeOwner: string
+    sessionId: string
+    link: AgentLink
+  }): Promise<boolean> {
+    if (!this.#options.failoverAccountOnQuota) return false
+    if (input.failedAccountId) input.attemptedAccounts.add(input.failedAccountId)
+    const switched = await this.#options.failoverAccountOnQuota({
+      failedAccountId: input.failedAccountId,
+      model: input.model,
+      excludeAccountIds: input.attemptedAccounts,
+      signal: input.signal,
+    })
+    if (!switched) return false
+    const dropKey = input.chatKey ?? input.liveKey
+    if (dropKey !== undefined) {
+      this.#coordinator.drop(dropKey, DROP.accountChanged, { allowFreshRetry: true })
+    }
+    this.#bridge.invalidateScope(input.bridgeOwner, 'Переключение аккаунта при исчерпании квоты')
+    if (!input.link.closed) {
+      await input.link.closeSession(input.sessionId, { timeoutMs: 2_000 }).catch(() => undefined)
+    }
+    return true
+  }
+}
+
+const QUOTA_NOTICE_PREFIX_RE = /^[A-Z][A-Z0-9_]*\s*\(?(?:c(?:o(?:d(?:e(?:\s+\d{0,3}(?:\)(?::.*)?)?)?)?)?)?)?$/
+
+/** Проверяет, может ли потоковый текстовый префикс оказаться перехватываемым системным уведомлением (JSON-сбой или 429). */
+export function mayBeInterceptableNotice(prefix: string, allowExecutor: boolean, allowQuota: boolean): boolean {
+  const trimmedStart = prefix.trimStart()
+  if (trimmedStart === '') return prefix.length <= 32
+  if (
+    allowExecutor
+    && ACP_EXECUTOR_JSON_NOTICE.startsWith(trimmedStart)
+    && prefix.length <= ACP_EXECUTOR_JSON_NOTICE.length + 64
+  ) {
+    return true
+  }
+  if (allowQuota && trimmedStart.startsWith('⚠') && !trimmedStart.includes('\n') && trimmedStart.length <= 2048) {
+    const afterIcon = trimmedStart.slice(1)
+    if (afterIcon === '' || /^\s*$/.test(afterIcon)) return true
+    const body = afterIcon.trimStart()
+    if (/^[A-Z][A-Z0-9_]*$/.test(body)) return true
+    return QUOTA_NOTICE_PREFIX_RE.test(body)
+  }
+  return false
+}
+
+function canAutoSwitchForPurpose(purpose: GenerateOptions['purpose']): boolean {
+  return purpose === undefined || purpose === 'compaction'
+}
+
+function isTextStreamChunk(chunk: StreamChunk): boolean {
+  return chunk.type === 'text-delta'
+    || (chunk.type === 'block-start' && chunk.blockType === 'text')
+    || (chunk.type === 'block-end' && chunk.block.type === 'text')
+}
+
+function recordEmittedBlock(continuation: ContinuationState, emitted: ContentBlock[], chunk: StreamChunk): void {
+  if (chunk.type !== 'block-end') return
+  continuation.emitted(chunk.block)
+  emitted.push(structuredClone(chunk.block))
 }
 
 async function* drainTurn(turn: PromptTurn): AsyncGenerator<StreamChunk> {

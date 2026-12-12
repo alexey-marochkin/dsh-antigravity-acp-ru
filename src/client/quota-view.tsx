@@ -7,6 +7,7 @@
 import React from 'react'
 import { ComposerQuotaPill, KeyValueRow, Notice, QuotaProgressBar, resolveQuotaTone } from 'dsh-provider-ui'
 import {
+  bucketPercentage,
   groupedQuotas as groupQuotaEntries,
   matchQuotaGroupForModel,
   modelDisplayGroup,
@@ -19,23 +20,14 @@ import { createStaticTranslator, useClientTranslator } from './i18n.js'
 import type { ClientLocaleServiceLike, TranslateFn } from './i18n.js'
 import { DEFAULT_HOST_LOCALIZE, useHostMessageLocalizer } from './host-message.js'
 import type { HostMessageLocalizer } from './host-message.js'
-import type { AntigravityClientApi } from './remote.js'
+import type { ActiveAccountSummary, AntigravityClientApi, CurrentQuotaSnapshot } from './remote.js'
 
 const POLL_INTERVAL_MS = 180_000
 const DEFAULT_T = createStaticTranslator('ru')
+const GENERATED_ALIAS_RE = /^(?:\u8d26\u53f7|Аккаунт|Account)\s+(\d+)$/i
 
-export { matchQuotaGroupForModel, resolveQuotaGroupForModel }
+export { bucketPercentage, matchQuotaGroupForModel, resolveQuotaGroupForModel }
 export type { GroupedQuotaEntry, QuotaGroupMatch }
-
-export function bucketPercentage(bucket: QuotaBucket): number | undefined {
-  if (typeof bucket.remainingPct === 'number' && Number.isFinite(bucket.remainingPct)) {
-    return Math.max(0, Math.min(100, bucket.remainingPct))
-  }
-  if (typeof bucket.remainingFraction === 'number' && Number.isFinite(bucket.remainingFraction)) {
-    return Math.max(0, Math.min(100, bucket.remainingFraction * 100))
-  }
-  return undefined
-}
 
 export function windowLabel(bucket: QuotaBucket, t: TranslateFn = DEFAULT_T): string {
   const win = bucket.window?.toLowerCase()
@@ -163,6 +155,54 @@ export interface ModelDirectoryStoreLike {
   getSnapshot(): { current?: { provider?: string; model?: string } } | undefined
 }
 
+/** Короткий идентификатор активного аккаунта для компактной плашки квоты у поля ввода. */
+export function formatPillAccountLabel(
+  account: ActiveAccountSummary | undefined,
+  t: TranslateFn = DEFAULT_T,
+): string | undefined {
+  if (!account) return undefined
+  const alias = account.alias.trim()
+  const email = account.email?.trim()
+  const shortEmail = (raw: string): string => {
+    const at = raw.indexOf('@')
+    if (at <= 0) return raw
+    const local = raw.slice(0, at)
+    const domain = raw.slice(at + 1)
+    if (account.duplicateEmailLocalPart && domain) {
+      const domainHead = domain.split('.')[0] || domain
+      return `${local}@${domainHead}`
+    }
+    return local
+  }
+  if (alias && !GENERATED_ALIAS_RE.test(alias) && !alias.includes('@')) {
+    return alias
+  }
+  if (email && email.includes('@')) {
+    return shortEmail(email)
+  }
+  if (alias && alias.includes('@')) {
+    return shortEmail(alias)
+  }
+  const num = GENERATED_ALIAS_RE.exec(alias)?.[1]
+  if (num) return t('quota.accountShortNumber', { number: num })
+  return alias || account.id.slice(0, 8)
+}
+
+/** Полное отображаемое имя активного аккаунта для всплывающей подсказки и поповера квоты. */
+export function formatFullAccountLabel(
+  account: ActiveAccountSummary | undefined,
+  t: TranslateFn = DEFAULT_T,
+): string | undefined {
+  if (!account) return undefined
+  const alias = account.alias.trim()
+  const num = GENERATED_ALIAS_RE.exec(alias)?.[1]
+  const displayAlias = num ? t('accounts.numbered', { number: num }) : alias
+  if (account.email && displayAlias && displayAlias.toLowerCase() !== account.email.toLowerCase()) {
+    return `${displayAlias} (${account.email})`
+  }
+  return account.email || displayAlias || account.id
+}
+
 export function AgYQuotaPill({
   store,
   api,
@@ -177,7 +217,7 @@ export function AgYQuotaPill({
   const snapshot = React.useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
   const isAcp = snapshot?.current?.provider === PROVIDER_ID
   const model = snapshot?.current?.model
-  const [data, setData] = React.useState<QuotaSnapshot | null>(null)
+  const [data, setData] = React.useState<CurrentQuotaSnapshot | null>(null)
   const [refreshing, setRefreshing] = React.useState(false)
   const [noAccount, setNoAccount] = React.useState(false)
   const loadRef = React.useRef<((force: boolean) => Promise<void>) | undefined>(undefined)
@@ -213,7 +253,7 @@ export function AgYQuotaPill({
     loadRef.current = load
     void load(false)
     const offQuota = api.subscribeCurrentQuota((next) => { if (alive) setData(next) })
-    const offAccount = api.subscribeAccountChanged(() => { setData(null); setNoAccount(false); void load(true) })
+    const offAccount = api.subscribeAccountChanged(() => { setNoAccount(false); void load(false) })
     const timer = setInterval(() => { void load(false) }, POLL_INTERVAL_MS)
     return () => {
       alive = false
@@ -237,6 +277,31 @@ export function AgYQuotaPill({
   const failed = data?.status === 'error'
   const familyName = localize(group?.name
     ?? (activeModel ? modelDisplayGroup(activeModel, t('quota.windowDefault')).name : t('quota.windowDefault')))
+  const accountChip = formatPillAccountLabel(data?.account, t)
+  const accountFull = formatFullAccountLabel(data?.account, t)
+  const pillLabel = accountChip ? (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', minWidth: 0, maxWidth: '100%' }}>
+      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>
+        {familyName}
+      </span>
+      <span aria-hidden="true" style={{ opacity: 0.45, flexShrink: 0 }}>·</span>
+      <span
+        className="antigravity-usage-account"
+        style={{
+          fontWeight: 500,
+          opacity: 0.78,
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          whiteSpace: 'nowrap',
+          maxWidth: '96px',
+          flexShrink: 1,
+          minWidth: '28px',
+        }}
+      >
+        {accountChip}
+      </span>
+    </span>
+  ) : familyName
   const value = failed
     ? t('quota.readFailed')
     : !data
@@ -249,14 +314,15 @@ export function AgYQuotaPill({
   const tone = failed ? 'error' : resolveQuotaTone(worst)
   const fallbackSuffix = matched?.matchKind === 'family-fallback' ? ` (${t('quota.fallbackHint')})` : ''
   const errorText = data?.error?.message ? localize(data.error.message) : ''
+  const accountTitlePrefix = accountFull ? `${accountFull} · ` : ''
   const label = failed
-    ? `${familyName} ${t('quota.readFailed')}${errorText ? `：${errorText}` : ''}`
-    : `${familyName}${fallbackSuffix} ${value}${buckets.length ? ` · ${buckets.map((b) => `${localize(windowLabel(b, t))} ${b.disabled ? t('quota.disabled') : bucketPercentage(b) === undefined ? t('quota.unknown') : `${Math.round(bucketPercentage(b)!)}%`}`).join(' · ')}` : ''}`
+    ? `${accountTitlePrefix}${familyName} ${t('quota.readFailed')}${errorText ? `：${errorText}` : ''}`
+    : `${accountTitlePrefix}${familyName}${fallbackSuffix} ${value}${buckets.length ? ` · ${buckets.map((b) => `${localize(windowLabel(b, t))} ${b.disabled ? t('quota.disabled') : bucketPercentage(b) === undefined ? t('quota.unknown') : `${Math.round(bucketPercentage(b)!)}%`}`).join(' · ')}` : ''}`
 
   return (
     <ComposerQuotaPill
       className="antigravity-usage-pill"
-      label={familyName}
+      label={pillLabel}
       value={value}
       ariaLabel={label}
       title={label}
@@ -274,6 +340,11 @@ export function AgYQuotaPill({
       refreshingLabel={t('accounts.refreshing')}
       closeLabel={t('quota.close')}
     >
+      {accountFull ? (
+        <div style={{ paddingBottom: '6px', borderBottom: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.16))' }}>
+          <KeyValueRow label={<strong>{t('quota.accountLabel')}</strong>} value={accountFull} />
+        </div>
+      ) : null}
       <QuotaDetails data={data} showCredits={true} t={t} localize={localize} />
     </ComposerQuotaPill>
   )

@@ -15,8 +15,10 @@ import { LlmError } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
+import { AccountQuotaFailover } from './accounts/failover.js'
 import { AccountsManager } from './accounts/manager.js'
 import { resolveAccountsDir } from './accounts/paths.js'
+import { fetchManagedQuotaSnapshot } from './auth/code-assist.js'
 import { OAUTH_AUTHORIZE_URL } from './auth/oauth-client.js'
 import { AntigravityRemoteService, registerAntigravityRemote } from './remote/service.js'
 import { AcpRuntimeManager } from './runtime/acp-runtime.js'
@@ -100,6 +102,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   let runtimeRef: AcpRuntimeManager | undefined
   let catalogRef: CatalogStore | undefined
   let adapterRef: AntigravityAcpAdapter | undefined
+  let remoteServiceRef: AntigravityRemoteService | undefined
 
   // Не смешиваем модели и идентификаторы сессий CLI (в том числе при автовыборе) со standalone.
   const isEffectiveCli = (): boolean =>
@@ -173,11 +176,35 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   })
   runtimeRef = runtime
 
+  const quotaFailover = new AccountQuotaFailover({
+    accounts,
+    fetchQuota: async (accountId, opts) => {
+      if (remoteServiceRef) {
+        return remoteServiceRef.readQuota({ accountId, force: opts?.force !== false })
+      }
+      const resolved = accounts.resolve(accountId)
+      if (!resolved) {
+        return {
+          status: 'error',
+          updatedAt: new Date().toISOString(),
+          groups: [],
+          error: { code: 'token-missing', message: 'Аккаунт не найден.' },
+        }
+      }
+      return fetchManagedQuotaSnapshot(resolved.home, { fetchImpl: pluginFetch })
+    },
+    invalidateQuotaCache: (accountId) => {
+      remoteServiceRef?.invalidateQuotaCache(accountId)
+    },
+    log,
+  })
+
   const adapter = new AntigravityAcpAdapter({
     catalog,
     getLink: (handlers, signal) => runtime.getLink(handlers, signal),
     recycleLink: (link) => runtime.recycle(link),
     resolveAccount: () => scopedAccount(activeAccount()),
+    failoverAccountOnQuota: (req) => quotaFailover.failover(req),
     isSeededSession: (dshSessionId) => {
       const sessions = ctx.get('sessions') as { get?(id: string): { header?: { isSeeded?: boolean } } | undefined } | undefined
       return sessions?.get?.(dshSessionId)?.header?.isSeeded === true
@@ -193,6 +220,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       idleRecycleMs: config.idleRecycleMs,
       promptTimeoutMs: config.promptTimeoutMs,
       bridgeParkSettleMs: config.bridgeParkSettleMs,
+      autoSwitchAccountOnQuota: config.autoSwitchAccountOnQuota,
     }),
     canReadImages: () => attachmentStore !== undefined,
     readImage: (ref, signal) => {
@@ -265,6 +293,8 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   ctx.plugin(AntigravityRemoteService, {
     accounts,
     deps: { fetchImpl: pluginFetch },
+    onReady: (svc) => { remoteServiceRef = svc },
+    onDispose: (svc) => { if (remoteServiceRef === svc) remoteServiceRef = undefined },
     isCliInstalled: () => Boolean(findCli()),
     isCliAutoInstallAvailable: () => isAgyCliAutoInstallSupported(),
     cliDownloadUrl: resolveAgyCliDownloadUrl(),

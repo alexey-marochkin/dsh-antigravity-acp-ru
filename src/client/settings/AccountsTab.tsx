@@ -213,7 +213,8 @@ export function AccountsTab({
   React.useEffect(() => {
     if (!active) return
     void refresh()
-  }, [active, backend, refresh])
+    return api.subscribeAccountChanged(() => { void refresh() })
+  }, [active, api, backend, refresh])
 
   React.useEffect(() => {
     if (cliRefreshVersion > 0) void refresh()

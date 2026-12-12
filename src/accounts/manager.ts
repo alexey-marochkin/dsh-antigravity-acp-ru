@@ -138,6 +138,7 @@ export function extractRefreshTokenInput(raw: string): string {
 export interface AccountChangeEvent {
   readonly kind: 'activate' | 'remove' | 'login'
   readonly accountId: string
+  readonly previousAccountId?: string
 }
 
 export class AccountsManager {
@@ -447,10 +448,15 @@ export class AccountsManager {
     this.syncFromDisk()
     const record = this.file.accounts.find(row => row.id === id)
     if (!record) throw new Error('Аккаунт не найден или был удалён')
+    const previousAccountId = this.activeRecordId()
     record.lastUsedAt = this.now()
     this.file.activeAccountId = id
     this.persist()
-    this.emitChange({ kind: 'activate', accountId: id })
+    this.emitChange({
+      kind: 'activate',
+      accountId: id,
+      ...(previousAccountId && previousAccountId !== id ? { previousAccountId } : {}),
+    })
     return { snapshot: this.snapshot(), message: 'Текущий аккаунт переключён (применится при следующем подключении)' }
   }
 

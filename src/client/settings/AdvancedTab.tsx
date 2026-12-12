@@ -17,6 +17,7 @@ export interface AdvancedSettingsDraft {
   agentMode: string
   agyCliPath: string
   resumeSessions: boolean
+  autoSwitchAccountOnQuota: boolean
   idleRecycleMs: string
   cancelGraceMs: string
 }
@@ -34,6 +35,7 @@ export function extractAdvancedSettings(value: Record<string, unknown> | undefin
     agentMode: typeof value?.agentMode === 'string' ? value.agentMode : '',
     agyCliPath: typeof value?.agyCliPath === 'string' ? value.agyCliPath : '',
     resumeSessions: value?.resumeSessions !== false,
+    autoSwitchAccountOnQuota: value?.autoSwitchAccountOnQuota !== false,
     idleRecycleMs: idleRaw,
     cancelGraceMs: graceRaw,
   }
@@ -46,6 +48,7 @@ export function sameAdvancedSettings(a: AdvancedSettingsDraft, b: AdvancedSettin
     && a.agentMode.trim() === b.agentMode.trim()
     && a.agyCliPath.trim() === b.agyCliPath.trim()
     && a.resumeSessions === b.resumeSessions
+    && a.autoSwitchAccountOnQuota === b.autoSwitchAccountOnQuota
     && a.idleRecycleMs.trim() === b.idleRecycleMs.trim()
     && a.cancelGraceMs.trim() === b.cancelGraceMs.trim()
   )
@@ -129,6 +132,14 @@ export function AdvancedTab({
         checked={draft.resumeSessions}
         disabled={disabled}
         onChange={(checked) => onChange({ ...draft, resumeSessions: checked })}
+      />
+
+      <SwitchRow
+        label={t('advanced.autoSwitchAccountOnQuota.label')}
+        description={t('advanced.autoSwitchAccountOnQuota.desc')}
+        checked={draft.autoSwitchAccountOnQuota}
+        disabled={disabled}
+        onChange={(checked) => onChange({ ...draft, autoSwitchAccountOnQuota: checked })}
       />
 
       <div className="dpui-grid-2">

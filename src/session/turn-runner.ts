@@ -15,6 +15,7 @@ import type {
   SessionUpdate,
   StopReason,
 } from '@agentclientprotocol/sdk'
+import { AgentLinkError, AGY_LINK_ERROR } from '../protocol/agent-link.js'
 import type { AgentLink, RequestTimerControl } from '../protocol/agent-link.js'
 import type { BridgeParkedCall, BridgeToolResult, McpToolBridge } from '../bridge/mcp-bridge.js'
 import { BRIDGE_MCP_SERVER_NAME } from '../bridge/mcp-bridge.js'
@@ -93,9 +94,12 @@ export class PromptTurn {
   #terminated = false
   #hasOutput = false
   #nativeRefusals = 0
-  readonly #textParts: string[] = []
+  #roundTextParts: string[] = []
   #toolCallSeen = false
+  #roundToolCallSeen = false
+  #roundReasoningSeen = false
   #executorRetrySafe = false
+  #quotaExhausted = false
   #reportedUsage = false
   readonly #permissionIds = new Set<string>()
   #deferred: Array<{ kind: 'call'; call: BridgeParkedCall } | { kind: 'update'; update: SessionUpdate }> = []
@@ -119,6 +123,7 @@ export class PromptTurn {
   get promptStarted(): boolean { return this.#promptStarted }
   get terminated(): boolean { return this.#terminated }
   get executorRetrySafe(): boolean { return this.#executorRetrySafe }
+  get quotaExhausted(): boolean { return this.#quotaExhausted }
   get parkedCalls(): readonly BridgeParkedCall[] { return this.#parked }
   get awaitingToolResults(): boolean {
     return !this.#terminated && this.#roundEnded && this.#parked.some((call) => this.#bridge.hasPending(call.callId))
@@ -213,6 +218,10 @@ export class PromptTurn {
     this.#producerDone = false
     this.#nextIndex = 0
     this.#open = undefined
+    this.#roundTextParts = []
+    this.#roundToolCallSeen = false
+    this.#roundReasoningSeen = false
+    this.#quotaExhausted = false
     this.#abortCleanup?.()
     this.#abortCleanup = undefined
     if (signal) this.#attachAbort(signal)
@@ -337,10 +346,15 @@ export class PromptTurn {
       this.#finishWith(response)
     } catch (error) {
       this.#markPromptSettled()
+      const cleanQuotaError = isQuotaExhaustedError(error)
+        && !this.#roundToolCallSeen
+        && !this.#roundReasoningSeen
+        && this.#roundTextParts.join('').trim() === ''
+      if (cleanQuotaError) this.#quotaExhausted = true
       this.#fail({
         code: readErrorCode(error),
         message: error instanceof Error ? error.message : String(error),
-      })
+      }, cleanQuotaError)
     }
   }
 
@@ -374,13 +388,14 @@ export class PromptTurn {
       return
     }
     if (response.stopReason === 'end_turn') {
-      const text = this.#textParts.join('')
-      const notice = describeUpstreamErrorNotice(text, this.#toolCallSeen)
+      const text = this.#roundTextParts.join('')
+      const notice = describeUpstreamErrorNotice(text, this.#roundToolCallSeen)
       if (notice !== undefined) {
         // Повтор безопасен только для точного уведомления без признаков генерации или запроса инструментов.
         this.#executorRetrySafe = text.trim() === ACP_EXECUTOR_JSON_NOTICE
           && !this.#reportedUsage && response.usage == null
-          && this.#permissionIds.size === 0 && this.#nativeRefusals === 0
+          && this.#permissionIds.size === 0 && !this.#toolCallSeen && this.#nativeRefusals === 0
+        this.#quotaExhausted = isQuotaExhaustedNotice(text) && !this.#roundReasoningSeen
         this.#fail({ code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE, message: notice }, true)
         return
       }
@@ -447,6 +462,7 @@ export class PromptTurn {
       case 'tool_call':
       case 'tool_call_update':
         this.#toolCallSeen = true
+        this.#roundToolCallSeen = true
         return
       default:
         return
@@ -460,8 +476,9 @@ export class PromptTurn {
     }
     const text = renderContentText(content)
     if (text === undefined) return
-    if (blockType === 'text') this.#textParts.push(text)
+    if (blockType === 'text') this.#roundTextParts.push(text)
     if (blockType === 'text' && text.trim().length > 0) this.#hasOutput = true
+    if (blockType === 'reasoning' && text.trim().length > 0) this.#roundReasoningSeen = true
     if (this.#open && (this.#open.blockType !== blockType || this.#open.messageId !== messageId)) {
       this.closeOpenBlock()
     }
@@ -478,6 +495,7 @@ export class PromptTurn {
   #emitToolCallBlock(call: BridgeParkedCall): void {
     this.#hasOutput = true
     this.#toolCallSeen = true
+    this.#roundToolCallSeen = true
     this.closeOpenBlock()
     const index = this.#nextIndex++
     this.#push({ type: 'block-start', index, blockType: 'tool-call' })
@@ -511,6 +529,52 @@ export class PromptTurn {
   }
 }
 
+const UPSTREAM_STATUS_NOTICE_RE = /^\s*⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\n]*?)\s*$/
+const QUOTA_EXHAUSTED_STATUSES = new Set(['RESOURCE_EXHAUSTED', 'QUOTA_EXHAUSTED', 'RATE_LIMIT_EXCEEDED'])
+const QUOTA_EXHAUSTED_ERROR_RE = /\bRESOURCE_EXHAUSTED\b|\bQUOTA_EXHAUSTED\b|\bRATE_LIMIT_EXCEEDED\b|\b(?:http|status|code)\s*[:=]?\s*429\b|\b429\b[^\n]{0,80}(?:too many requests|resource_exhausted|quota|rate.?limit)|(?:quota|rate.?limit)[^\n]{0,80}(?:exceeded|exhausted)/i
+
+/** Проверяет, является ли текстовое уведомление upstream ACP сообщением об исчерпании квоты (429 / RESOURCE_EXHAUSTED). */
+export function isQuotaExhaustedNotice(text: string): boolean {
+  const match = UPSTREAM_STATUS_NOTICE_RE.exec(text)
+  if (match === null) return false
+  const status = match[1] ?? ''
+  const code = match[2] ?? ''
+  return code === '429' || QUOTA_EXHAUSTED_STATUSES.has(status)
+}
+
+/** Определяет, вызвана ли ошибка JSON-RPC / исключения исчерпанием квоты (429 / RESOURCE_EXHAUSTED). */
+export function isQuotaExhaustedError(error: unknown): boolean {
+  if (!error) return false
+  const code = readErrorCode(error)
+  if (
+    code === AGY_LINK_ERROR.LINK_CLOSED
+    || code === AGY_LINK_ERROR.REQUEST_TIMEOUT
+    || code === AGY_TURN_ERROR.ABORTED
+    || code === 'AGY_ACCOUNT_AUTH_REQUIRED'
+  ) {
+    return false
+  }
+  const parts: string[] = []
+  if (error instanceof Error) parts.push(error.message)
+  else parts.push(String(error))
+
+  const jsonRpc = error instanceof AgentLinkError
+    ? error.jsonRpc
+    : (typeof error === 'object' && error !== null && 'jsonRpc' in error
+      ? (error as { jsonRpc?: { code?: number; message?: string; data?: unknown } }).jsonRpc
+      : undefined)
+  if (jsonRpc) {
+    if (jsonRpc.code === -32000) return false
+    if (jsonRpc.code === 429) return true
+    if (typeof jsonRpc.message === 'string') parts.push(jsonRpc.message)
+    if (typeof jsonRpc.data === 'string') parts.push(jsonRpc.data)
+    else if (jsonRpc.data !== undefined) {
+      try { parts.push(JSON.stringify(jsonRpc.data)) } catch { /* игнорируем несериализуемое поле */ }
+    }
+  }
+  return QUOTA_EXHAUSTED_ERROR_RE.test(parts.join('\n'))
+}
+
 export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean): string | undefined {
   if (toolCallSeen) return undefined
   if (text.trim() === ACP_EXECUTOR_JSON_NOTICE) return `Antigravity ACP не выполнил запрос. ${ACP_EXECUTOR_JSON_NOTICE}`
@@ -518,7 +582,7 @@ export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean)
     return 'Вышестоящий сервис Google Antigravity требует подтверждения аккаунта (Verification Required). '
       + 'Войдите в этот аккаунт Google в браузере или выполните повторный вход на вкладке «Аккаунты».'
   }
-  const match = /^\s*⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\n]*?)\s*$/.exec(text)
+  const match = UPSTREAM_STATUS_NOTICE_RE.exec(text)
   if (match === null) return undefined
   const status = match[1] ?? ''
   const code = match[2] ?? ''

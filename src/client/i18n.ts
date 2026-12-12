@@ -115,6 +115,8 @@ export const CLIENT_LOCALE_ZH: Record<string, string> = {
   'advanced.agyCliPath.placeholder': '留空依次查 AGY_CLI_BIN、PATH 和默认安装目录',
   'advanced.resumeSessions.label': '跨进程恢复会话（resumeSessions）',
   'advanced.resumeSessions.desc': '重启或空闲回收后通过 session/resume 接回原 ACP 会话。',
+  'advanced.autoSwitchAccountOnQuota.label': '额度耗尽时自动切换账号',
+  'advanced.autoSwitchAccountOnQuota.desc': '遇到 429 / RESOURCE_EXHAUSTED 时，自动切换到剩余额度最多的其他账号并无缝重试当前步骤。',
   'advanced.idleRecycleMs.label': '空闲回收时长（毫秒）',
   'advanced.idleRecycleMs.desc': '默认 900000（15 分钟），范围 0–3600000；0 表示不自动回收。',
   'advanced.cancelGraceMs.label': '取消宽限等待（毫秒）',
@@ -148,6 +150,8 @@ export const CLIENT_LOCALE_ZH: Record<string, string> = {
   'quota.remainingSuffix': '剩余额度',
   'quota.noBuckets': '暂无窗口数据',
   'quota.fallbackHint': '共享额度组',
+  'quota.accountLabel': '账号',
+  'quota.accountShortNumber': '账号{number}',
 }
 
 export const CLIENT_LOCALE_EN: Record<string, string> = {
@@ -251,6 +255,8 @@ export const CLIENT_LOCALE_EN: Record<string, string> = {
   'advanced.agyCliPath.placeholder': 'Empty checks AGY_CLI_BIN, PATH, and default install directories',
   'advanced.resumeSessions.label': 'Resume sessions across restarts (resumeSessions)',
   'advanced.resumeSessions.desc': 'Reconnects prior ACP sessions via session/resume after restart or idle recycle.',
+  'advanced.autoSwitchAccountOnQuota.label': 'Auto-switch account on quota exhaustion',
+  'advanced.autoSwitchAccountOnQuota.desc': 'On HTTP 429 / RESOURCE_EXHAUSTED, automatically switch to another account with the highest remaining quota and retry the current step.',
   'advanced.idleRecycleMs.label': 'Idle recycle timeout (ms)',
   'advanced.idleRecycleMs.desc': 'Default 900000 (15 min), range 0–3600000; 0 disables auto-recycle.',
   'advanced.cancelGraceMs.label': 'Cancel grace period (ms)',
@@ -284,6 +290,8 @@ export const CLIENT_LOCALE_EN: Record<string, string> = {
   'quota.remainingSuffix': ' remaining',
   'quota.noBuckets': 'No quota windows',
   'quota.fallbackHint': 'Shared quota group',
+  'quota.accountLabel': 'Account',
+  'quota.accountShortNumber': 'Acc {number}',
 }
 
 export const CLIENT_LOCALE_RU: Record<string, string> = {
@@ -387,6 +395,8 @@ export const CLIENT_LOCALE_RU: Record<string, string> = {
   'advanced.agyCliPath.placeholder': 'Пусто — искать в AGY_CLI_BIN, PATH и каталогах установки по умолчанию',
   'advanced.resumeSessions.label': 'Восстанавливать сессии между запусками (resumeSessions)',
   'advanced.resumeSessions.desc': 'Подключает прежние сессии ACP через session/resume после перезапуска или освобождения по простою.',
+  'advanced.autoSwitchAccountOnQuota.label': 'Автопереключение аккаунта при исчерпании квоты',
+  'advanced.autoSwitchAccountOnQuota.desc': 'При ошибке 429 / RESOURCE_EXHAUSTED автоматически переключаться на другой аккаунт с максимальным остатком квоты и повторять текущий шаг.',
   'advanced.idleRecycleMs.label': 'Таймаут освобождения по простою (мс)',
   'advanced.idleRecycleMs.desc': 'По умолчанию 900000 (15 минут), диапазон 0–3600000; 0 отключает автоматическое освобождение.',
   'advanced.cancelGraceMs.label': 'Период ожидания после отмены (мс)',
@@ -420,6 +430,8 @@ export const CLIENT_LOCALE_RU: Record<string, string> = {
   'quota.remainingSuffix': ' осталось',
   'quota.noBuckets': 'Нет окон квоты',
   'quota.fallbackHint': 'Общая группа квоты',
+  'quota.accountLabel': 'Аккаунт',
+  'quota.accountShortNumber': 'Акк. {number}',
 }
 
 export type TranslateFn = (key: string, params?: Record<string, string | number>) => string

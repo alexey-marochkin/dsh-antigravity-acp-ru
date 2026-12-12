@@ -43,6 +43,8 @@ export interface AntigravityHostConfig {
   cancelGraceMs?: number
   /** 空闲 ACP 进程保留时长（毫秒）；超时回收，下次按 `session/resume` 接回。0 表示不回收。 */
   idleRecycleMs?: number
+  /** Автоматически переключаться на аккаунт с максимальным остатком квоты при исчерпании лимита (429 / RESOURCE_EXHAUSTED). */
+  autoSwitchAccountOnQuota?: boolean
 }
 
 export const LIVE_SETTING_KEYS = [
@@ -54,6 +56,7 @@ export const LIVE_SETTING_KEYS = [
   'resumeSessions',
   'cancelGraceMs',
   'idleRecycleMs',
+  'autoSwitchAccountOnQuota',
 ] as const
 
 export type LiveSettingKey = (typeof LIVE_SETTING_KEYS)[number]
@@ -85,6 +88,7 @@ export function liveHostConfig(config: AntigravityPluginConfig): AntigravityHost
     get resumeSessions() { return readSetting(config.resumeSessions) },
     get cancelGraceMs() { return readSetting(config.cancelGraceMs) },
     get idleRecycleMs() { return readSetting(config.idleRecycleMs) },
+    get autoSwitchAccountOnQuota() { return readSetting(config.autoSwitchAccountOnQuota) },
   }
 }
 
@@ -105,5 +109,6 @@ export const Config = Schema.object({
   resumeSessions: Schema.boolean().default(true).volatile().description('Восстанавливать прежнюю сессию ACP через session/resume после перезапуска'),
   cancelGraceMs: Schema.natural().max(60_000).default(30_000).volatile().description('Таймаут ожидания подтверждения остановки агента после отмены (мс); 0 — немедленный сброс процесса'),
   idleRecycleMs: Schema.natural().max(3_600_000).default(900_000).volatile().description('Время удержания простаивающего процесса ACP (мс); по умолчанию 15 минут, 0 — не завершать'),
+  autoSwitchAccountOnQuota: Schema.boolean().default(true).volatile().description('Автоматически переключаться на другой аккаунт с максимальным остатком квоты при исчерпании лимита (HTTP 429 / RESOURCE_EXHAUSTED)'),
   cliQuotaEnabled: Schema.boolean().hidden(),
 })

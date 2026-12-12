@@ -231,6 +231,9 @@ export function AntigravitySettingsCard({
     if (advDraft.resumeSessions !== advBaseline.resumeSessions) {
       ops.push({ op: 'set', path: ['resumeSessions'], value: advDraft.resumeSessions })
     }
+    if (advDraft.autoSwitchAccountOnQuota !== advBaseline.autoSwitchAccountOnQuota) {
+      ops.push({ op: 'set', path: ['autoSwitchAccountOnQuota'], value: advDraft.autoSwitchAccountOnQuota })
+    }
     if (advDraft.idleRecycleMs.trim() !== advBaseline.idleRecycleMs.trim()) {
       ops.push({ op: 'set', path: ['idleRecycleMs'], value: idleParsed })
     }
@@ -244,6 +247,7 @@ export function AntigravitySettingsCard({
       agentMode: advDraft.agentMode.trim(),
       agyCliPath: advDraft.agyCliPath.trim(),
       resumeSessions: advDraft.resumeSessions,
+      autoSwitchAccountOnQuota: advDraft.autoSwitchAccountOnQuota,
       idleRecycleMs: String(idleParsed),
       cancelGraceMs: String(graceParsed),
     }

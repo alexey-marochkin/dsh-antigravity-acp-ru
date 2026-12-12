@@ -270,3 +270,143 @@ export function matchQuotaGroupForModel(
 ): GroupedQuotaEntry | undefined {
   return resolveQuotaGroupForModel(groups, model)?.group
 }
+
+/** Вычисляет процент остатка квоты для отдельного окна (`0..100`) или `undefined`, если данных нет. */
+export function bucketPercentage(bucket: QuotaBucket): number | undefined {
+  if (typeof bucket.remainingPct === 'number' && Number.isFinite(bucket.remainingPct)) {
+    return Math.max(0, Math.min(100, bucket.remainingPct))
+  }
+  if (typeof bucket.remainingFraction === 'number' && Number.isFinite(bucket.remainingFraction)) {
+    return Math.max(0, Math.min(100, bucket.remainingFraction * 100))
+  }
+  return undefined
+}
+
+export type ModelQuotaStatus = 'ok' | 'exhausted' | 'disabled' | 'auth-error' | 'unknown'
+
+export interface ModelQuotaAssessment {
+  readonly status: ModelQuotaStatus
+  readonly remainingPct?: number
+  readonly averagePct?: number
+  readonly matchedGroup: boolean
+}
+
+export interface RankedQuotaCandidate {
+  readonly assessment: ModelQuotaAssessment
+  readonly index: number
+}
+
+const AUTH_ERROR_CODES = new Set([
+  'invalid_grant',
+  'token-missing',
+  'refresh-unavailable',
+  'refresh-failed',
+  'storage',
+])
+
+/**
+ * Оценивает пригодность аккаунта и остаток его квоты для заданной модели.
+ *
+ * - Если для модели найдена профильная группа квоты, оценка строится по её узкому горлышку (`min`);
+ * - Если модель не сопоставлена ни с одной группой, проверяются доступные группы целиком,
+ *   и только если все они на нуле/отключены, кандидат помечается непригодным.
+ */
+export function evaluateModelQuota(
+  snapshot: QuotaSnapshot | null | undefined,
+  model: string | undefined,
+  options?: { treatExpiredAsUnknown?: boolean },
+): ModelQuotaAssessment {
+  if (!snapshot) return { status: 'unknown', matchedGroup: false }
+  if (snapshot.status === 'error') {
+    const code = snapshot.error?.code
+    if (code === 'token-expired') {
+      return {
+        status: options?.treatExpiredAsUnknown === true ? 'unknown' : 'auth-error',
+        matchedGroup: false,
+      }
+    }
+    if (code && AUTH_ERROR_CODES.has(code)) {
+      return { status: 'auth-error', matchedGroup: false }
+    }
+    return { status: 'unknown', matchedGroup: false }
+  }
+
+  const groups = groupedQuotas(snapshot)
+  if (groups.length === 0) return { status: 'unknown', matchedGroup: false }
+
+  const matched = resolveQuotaGroupForModel(groups, model)
+  if (matched) {
+    const usablePcts = matched.group.buckets
+      .filter((bucket) => !bucket.disabled)
+      .map(bucketPercentage)
+      .filter((pct): pct is number => pct !== undefined)
+    if (usablePcts.length === 0) {
+      return {
+        status: matched.group.buckets.some((bucket) => bucket.disabled) ? 'disabled' : 'unknown',
+        matchedGroup: true,
+      }
+    }
+    const minPct = Math.min(...usablePcts)
+    const avgPct = usablePcts.reduce((sum, value) => sum + value, 0) / usablePcts.length
+    if (minPct <= 0) {
+      return { status: 'exhausted', remainingPct: 0, averagePct: avgPct, matchedGroup: true }
+    }
+    return { status: 'ok', remainingPct: minPct, averagePct: avgPct, matchedGroup: true }
+  }
+
+  const groupMins: number[] = []
+  let hasDisabledBuckets = false
+  for (const group of groups) {
+    if (group.buckets.some((bucket) => bucket.disabled)) hasDisabledBuckets = true
+    const usablePcts = group.buckets
+      .filter((bucket) => !bucket.disabled)
+      .map(bucketPercentage)
+      .filter((pct): pct is number => pct !== undefined)
+    if (usablePcts.length > 0) {
+      groupMins.push(Math.min(...usablePcts))
+    }
+  }
+  if (groupMins.length === 0) {
+    return { status: hasDisabledBuckets ? 'disabled' : 'unknown', matchedGroup: false }
+  }
+  if (Math.max(...groupMins) <= 0) {
+    return { status: 'exhausted', remainingPct: 0, averagePct: 0, matchedGroup: false }
+  }
+  const avgGroupMin = groupMins.reduce((sum, value) => sum + value, 0) / groupMins.length
+  return {
+    status: 'ok',
+    remainingPct: avgGroupMin,
+    averagePct: avgGroupMin,
+    matchedGroup: false,
+  }
+}
+
+/** Определяет, может ли кандидат рассматриваться при автопереключении аккаунта. */
+export function isQuotaCandidateUsable(assessment: ModelQuotaAssessment): boolean {
+  return assessment.status === 'ok' || assessment.status === 'unknown'
+}
+
+/** Сравнивает двух кандидатов автопереключения: приоритет у подтверждённой максимальной квоты по модели. */
+export function compareQuotaCandidates(a: RankedQuotaCandidate, b: RankedQuotaCandidate): number {
+  const aUsable = isQuotaCandidateUsable(a.assessment) ? 1 : 0
+  const bUsable = isQuotaCandidateUsable(b.assessment) ? 1 : 0
+  if (aUsable !== bUsable) return bUsable - aUsable
+
+  const aOk = a.assessment.status === 'ok' ? 1 : 0
+  const bOk = b.assessment.status === 'ok' ? 1 : 0
+  if (aOk !== bOk) return bOk - aOk
+
+  if (aOk === 1) {
+    const aMatched = a.assessment.matchedGroup ? 1 : 0
+    const bMatched = b.assessment.matchedGroup ? 1 : 0
+    if (aMatched !== bMatched) return bMatched - aMatched
+
+    const pctDiff = (b.assessment.remainingPct ?? -1) - (a.assessment.remainingPct ?? -1)
+    if (pctDiff !== 0) return pctDiff
+
+    const avgDiff = (b.assessment.averagePct ?? -1) - (a.assessment.averagePct ?? -1)
+    if (avgDiff !== 0) return avgDiff
+  }
+
+  return a.index - b.index
+}

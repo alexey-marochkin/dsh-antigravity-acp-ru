@@ -93,6 +93,7 @@ function loadClientBundleWithService(service?: object, acpBackend: 'auto' | 'cli
   const mountCalls: Array<{ package: string; descriptors: InvocationDescriptor[] }> = []
   const injectDecls: string[][] = [plugin.inject]
   const slots = new Map<string, RegisteredSlot>()
+  const remoteListeners = new Map<string, Set<(...args: unknown[]) => void>>()
   let mountedFace: Record<string, (...args: unknown[]) => Promise<unknown>> | undefined
 
   const ctx = {
@@ -108,7 +109,15 @@ function loadClientBundleWithService(service?: object, acpBackend: 'auto' | 'cli
         if (service) mountedFace = bindRealServiceWithGatewayValidation(spec.descriptors, service)
         return () => { mountedFace = undefined }
       },
-      $on: () => () => {},
+      $on: (event: string, listener: (...args: unknown[]) => void) => {
+        let set = remoteListeners.get(event)
+        if (!set) {
+          set = new Set()
+          remoteListeners.set(event, set)
+        }
+        set.add(listener)
+        return () => { set?.delete(listener) }
+      },
       settings: {
         describe: async () => ({
           ok: true,
@@ -139,7 +148,10 @@ function loadClientBundleWithService(service?: object, acpBackend: 'auto' | 'cli
   }
 
   plugin.apply(ctx)
-  return { plugin, ctx, mountCalls, injectDecls, slots, getMountedFace: () => mountedFace }
+  const emitRemote = (event: string, ...args: unknown[]) => {
+    for (const listener of remoteListeners.get(event) ?? []) listener(...args)
+  }
+  return { plugin, ctx, mountCalls, injectDecls, slots, getMountedFace: () => mountedFace, emitRemote }
 }
 
 describe('dist/client.js bundled TSX client', () => {
@@ -654,6 +666,117 @@ describe('dist/client.js bundled TSX client', () => {
       const addBtn = tree.root.findAllByType('button').find(b => btnText(b) === 'Добавить аккаунт')!
       expect(addBtn.props.disabled).toBe(true)
       expect(JSON.stringify(tree.toJSON())).toContain(expectedNotice)
+    } finally {
+      await act(async () => tree?.unmount())
+    }
+  })
+
+  it('плашка квоты лаконично показывает активный аккаунт, раскрывает его в поповере и обновляется при переключении на хосте', async () => {
+    let activeId = 'acc_1'
+    const accounts: AccountsResult['accounts'] = [
+      { id: 'acc_1', alias: 'Аккаунт 1', email: 'alexey@gmail.com', system: false, active: true, ready: true, createdAt: 1 },
+      { id: 'acc_2', alias: 'Рабочий', email: 'second@company.ru', system: false, active: false, ready: true, createdAt: 2 },
+      { id: 'acc_3', alias: 'Аккаунт 3', email: 'alexey@work.ru', system: false, active: false, ready: true, createdAt: 3 },
+      { id: 'acc_4', alias: 'Аккаунт 4', system: false, active: false, ready: true, createdAt: 4 },
+    ]
+    const readQuota = vi.fn(async (req: ReadQuotaRequest) => ({
+      status: 'ok' as const,
+      updatedAt: '2026-12-12T00:00:00Z',
+      plan: req.accountId === 'acc_2' ? 'Pro' : 'Free',
+      groups: [{
+        name: 'Gemini Models',
+        buckets: [{ name: '5h', window: '5h', remainingPct: req.accountId === 'acc_2' ? 91 : 12, disabled: false }],
+      }],
+    }))
+    const listAccounts = vi.fn(async (): Promise<AccountsResult> => ({
+      accounts: accounts.map((row) => ({ ...row, active: row.id === activeId })),
+      activeAccountId: activeId,
+      auth: { phase: 'idle' },
+      cliInstalled: true,
+    }))
+
+    const loaded = loadClientBundleWithService({
+      listAccounts,
+      readQuota,
+      listModels: async () => ({ status: 'ok', models: [] }),
+    })
+    const pill = loaded.slots.get('antigravity-quota')!
+    const locale = { getSnapshot: () => ({ active: 'ru' }) }
+    let tree!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(React.createElement(pill.component, { ...pill.row.inject!('chat-1'), locale }))
+      })
+      const pillBtn = tree.root.findByType('button')
+      expect(pillBtn.props.title).toContain('Аккаунт 1 (alexey@gmail.com)')
+      // Одинаковый local-part у acc_1 (gmail.com) и acc_3 (work.ru) -> добавляется первая часть домена.
+      expect(JSON.stringify(tree.toJSON())).toContain('alexey@gmail')
+      expect(JSON.stringify(tree.toJSON())).toContain('12%')
+
+      // Событие другого провайдера игнорируется; событие от antigravity-acp без смены activeId не перезапрашивает квоту.
+      const readsBeforeSame = readQuota.mock.calls.length
+      await act(async () => { loaded.emitRemote('llm/models-updated', 'other-provider') })
+      await act(async () => { loaded.emitRemote('llm/models-updated', 'antigravity-acp') })
+      expect(readQuota).toHaveBeenCalledTimes(readsBeforeSame)
+
+      // Переключение на номерной аккаунт без email -> компактная форма «Акк. 4».
+      activeId = 'acc_4'
+      await act(async () => { loaded.emitRemote('llm/models-updated', 'antigravity-acp') })
+      expect(JSON.stringify(tree.toJSON())).toContain('Акк. 4')
+      expect(tree.root.findByType('button').props.title).toContain('Аккаунт 4')
+
+      // Автопереключение на аккаунт с пользовательской меткой -> live-обновление плашки и поповера.
+      activeId = 'acc_2'
+      await act(async () => { loaded.emitRemote('llm/models-updated', 'antigravity-acp') })
+      const updatedBtn = tree.root.findByType('button')
+      expect(updatedBtn.props.title).toContain('Рабочий (second@company.ru)')
+      expect(JSON.stringify(tree.toJSON())).toContain('Рабочий')
+      expect(JSON.stringify(tree.toJSON())).toContain('91%')
+
+      // Открытие поповера показывает строку «Аккаунт» с полным идентификатором.
+      await act(async () => { updatedBtn.props.onClick() })
+      const popoverJson = JSON.stringify(tree.toJSON())
+      expect(popoverJson).toContain('Аккаунт')
+      expect(popoverJson).toContain('Рабочий (second@company.ru)')
+    } finally {
+      await act(async () => tree?.unmount())
+    }
+  })
+
+  it('вкладка «Подключение и доп. настройки» сохраняет отключение autoSwitchAccountOnQuota через settings.mutate', async () => {
+    const loaded = loadClientBundleWithService({
+      listAccounts: async () => ({ accounts: [], activeAccountId: '', auth: { phase: 'idle' }, cliInstalled: true }),
+      listModels: async () => ({ status: 'ok', models: [] }),
+    })
+    const mutate = vi.fn(async () => ({ ok: true, value: {} }))
+    loaded.ctx.remote.settings.mutate = mutate
+    const slot = loaded.slots.get('antigravity-acp')!
+    const locale = { getSnapshot: () => ({ active: 'ru' }) }
+    let tree!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => {
+        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale }))
+      })
+      const hasText = (node: TestRenderer.ReactTestInstance, text: string): boolean =>
+        node.children.some(c => typeof c === 'string' ? c.includes(text) : hasText(c, text))
+
+      const advTabBtn = tree.root.findAllByType('button').find(b => hasText(b, 'Подключение и доп. настройки'))!
+      await act(async () => { advTabBtn.props.onClick() })
+
+      const switchBtn = tree.root.findAllByType('button').find(
+        (b) => b.props.role === 'switch' && b.props['aria-label'] === 'Автопереключение аккаунта при исчерпании квоты',
+      )!
+      expect(switchBtn.props['aria-checked']).toBe(true)
+      await act(async () => { switchBtn.props.onClick() })
+
+      const saveBtn = tree.root.findAllByType('button').find(b => hasText(b, 'Сохранить доп. настройки'))!
+      await act(async () => { saveBtn.props.onClick() })
+
+      expect(mutate).toHaveBeenCalledWith(
+        'llm-antigravity-acp',
+        [{ op: 'set', path: ['autoSwitchAccountOnQuota'], value: false }],
+        1,
+      )
     } finally {
       await act(async () => tree?.unmount())
     }

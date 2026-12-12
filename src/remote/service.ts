@@ -89,6 +89,8 @@ export interface AntigravityRemoteOptions {
   isRuntimeAvailable?: () => Promise<boolean> | boolean
   isTerminalLoginAvailable?: () => Promise<boolean> | boolean
   isNoBrowserLoginAvailable?: () => Promise<boolean> | boolean
+  onReady?: (service: AntigravityRemoteService) => void
+  onDispose?: (service: AntigravityRemoteService) => void
   log?: { info(message: string): void; warn(message: string, error?: unknown): void }
 }
 
@@ -110,9 +112,15 @@ export class AntigravityRemoteService extends TypertRemoteService {
     const unsub = options.accounts.subscribe((event) => {
       if (event.kind === 'remove' || event.kind === 'login') {
         this.invalidateQuotaCache(event.accountId)
+      } else if (event.kind === 'activate' && event.previousAccountId) {
+        this.invalidateQuotaCache(event.previousAccountId)
       }
     })
-    ctx.effect(() => unsub)
+    options.onReady?.(this)
+    ctx.effect(() => () => {
+      unsub()
+      options.onDispose?.(this)
+    })
   }
 
   /** 清理指定账号（或全部）额度缓存，防止重登后返回旧快照或已删账号常驻内存。 */

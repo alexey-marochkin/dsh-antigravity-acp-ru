@@ -31,17 +31,23 @@ describe('v1.0 settings schema & shared contracts', () => {
     expect(live.acpBackend).toBe('auto')
     expect(live).not.toHaveProperty('cliQuotaEnabled')
     expect(live.resumeSessions).toBe(true)
+    expect(live.autoSwitchAccountOnQuota).toBe(true)
 
-    const next = Config({ hiddenModels: ['model-b'], acpBackend: 'cli', cliQuotaEnabled: true })
+    const next = Config({ hiddenModels: ['model-b'], acpBackend: 'cli', autoSwitchAccountOnQuota: false, cliQuotaEnabled: true })
     if (isVolatile(parsed.hiddenModels) && isVolatile(next.hiddenModels)) {
       updateVolatile(parsed.hiddenModels, next.hiddenModels)
     }
     if (isVolatile(parsed.acpBackend) && isVolatile(next.acpBackend)) {
       updateVolatile(parsed.acpBackend, next.acpBackend)
     }
+    if (isVolatile(parsed.autoSwitchAccountOnQuota) && isVolatile(next.autoSwitchAccountOnQuota)) {
+      updateVolatile(parsed.autoSwitchAccountOnQuota, next.autoSwitchAccountOnQuota)
+    }
     expect(live.hiddenModels).toEqual(['model-b'])
     expect(live.acpBackend).toBe('cli')
+    expect(live.autoSwitchAccountOnQuota).toBe(false)
     expect(LIVE_SETTING_KEYS).toContain('acpBackend')
+    expect(LIVE_SETTING_KEYS).toContain('autoSwitchAccountOnQuota')
     expect(liveHostConfig(next)).not.toHaveProperty('cliQuotaEnabled')
     expect(LIVE_SETTING_KEYS).not.toContain('cliQuotaEnabled')
     expect(LIVE_SETTING_KEYS).not.toContain('proxyBypass')
