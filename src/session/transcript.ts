@@ -8,6 +8,7 @@ import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh
 import type { ContentBlock, TextContent } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { withAbort } from '../runtime/abort.js'
+import { isAmbientStepContext, isTurnTriggerUserMessage } from './session-reuse.js'
 import { renderToolSignatures } from './tool-args.js'
 
 const MESSAGE_OPEN_PREFIX = '<dsh-message role="'
@@ -118,9 +119,8 @@ export function encodeMessage(message: RequestMessage): string {
 export function latestUserRequest(messages: readonly RequestMessage[]): RequestMessage | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index]
-    if (!message || message.role !== 'user') continue
-    const source = (message as { readonly source?: { readonly kind?: unknown } }).source
-    if (source === undefined || source.kind === 'user') return message
+    if (!message) continue
+    if (isTurnTriggerUserMessage(message)) return message
   }
   return undefined
 }
@@ -128,6 +128,8 @@ export function latestUserRequest(messages: readonly RequestMessage[]): RequestM
 export function currentRequestBlock(messages: readonly RequestMessage[]): ContentBlock | undefined {
   const latest = latestUserRequest(messages)
   if (!latest) return undefined
+  const lastEffective = messages.findLast((message) => !isAmbientStepContext(message))
+  const midTurnHandoff = lastEffective?.role === 'tool'
   const parts: string[] = []
   for (const block of latest.content) {
     if (block.type === 'text') parts.push(block.text)
@@ -135,10 +137,13 @@ export function currentRequestBlock(messages: readonly RequestMessage[]): Conten
     else parts.push(`[К этому сообщению приложено содержимое типа ${block.type}, см. соответствующий блок выше]`)
   }
   const body = parts.join('\n').trim()
+  const handoffNotice = midTurnHandoff
+    ? '\n[Примечание: модель была переключена во время выполнения этого запроса; последние результаты инструментов уже добавлены в конец истории выше — продолжи выполнение текущего шага с их учётом.]'
+    : ''
   return textBlock([
     CURRENT_REQUEST_OPEN,
     CURRENT_REQUEST_NOTICE_TEXT,
-    body === '' ? '(В этом сообщении нет текстового содержимого)' : body,
+    `${body === '' ? '(В этом сообщении нет текстового содержимого)' : body}${handoffNotice}`,
     CURRENT_REQUEST_CLOSE,
   ].join('\n'))
 }

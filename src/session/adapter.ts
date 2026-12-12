@@ -36,6 +36,8 @@ import type { LiveSession, TurnDeliveryOutcome } from './session-coordinator.js'
 import {
   ContinuationState,
   incrementalMessages,
+  isAmbientStepContext,
+  messageSourceKind,
   reusableSessionKey,
   rotateContinuation,
   routeBaseFingerprint,
@@ -102,6 +104,7 @@ interface ActiveConversation {
   continuation: ContinuationState
   routeModel: string
   unsubBridge: () => void
+  ephemeralParkTimer?: ReturnType<typeof setTimeout>
 }
 
 interface PendingCancel {
@@ -261,8 +264,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     if (unsupported.length > 0) {
       this.#options.log?.warn(`antigravity-acp: игнорируются неподдерживаемые параметры запроса ${unsupported.join(', ')} (в ACP v1 нет соответствующего канала)`)
     }
-    if (options.signal?.aborted) {
-      const chatKey = reusableSessionKey(options)
+    // Изолируем фоновые одноразовые вызовы сторонних плагинов (например dsh-saynext), которые передают
+    // sessionId живого чата без purpose, но со своим системным промптом и без истории/инструментов.
+    let effectiveOptions = this.#isAuxiliarySidecarSync(options)
+      ? { ...options, purpose: 'auxiliary' as GenerateOptions['purpose'] }
+      : options
+    if (effectiveOptions.signal?.aborted) {
+      const chatKey = reusableSessionKey(effectiveOptions)
       if (chatKey !== undefined && !this.#locks.has(chatKey)) {
         const parked = this.#turnsByKey.get(chatKey)
         if (parked && !parked.turn.terminated && !parked.turn.promptSettled) {
@@ -276,14 +284,20 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       return
     }
 
-    const lockKey = reusableSessionKey(options) ?? `ephemeral:${randomUUID()}`
-    const releaseLock = await this.#acquireConversationLock(lockKey, options.signal)
+    if (effectiveOptions.purpose === undefined && await this.#isAuxiliarySidecarAsync(effectiveOptions)) {
+      effectiveOptions = { ...effectiveOptions, purpose: 'auxiliary' as GenerateOptions['purpose'] }
+    }
+
+    const lockKey = reusableSessionKey(effectiveOptions)
+      ?? this.#resolveEphemeralContinuationKey(effectiveOptions)
+      ?? `ephemeral:${randomUUID()}`
+    const releaseLock = await this.#acquireConversationLock(lockKey, effectiveOptions.signal)
     this.#activeStreams += 1
     this.#clearIdleTimer()
 
     let handedOff = false
     try {
-      for await (const chunk of this.#streamSerialized(lockKey, options)) {
+      for await (const chunk of this.#streamSerialized(lockKey, effectiveOptions)) {
         if (chunk.type === 'finish') handedOff = true
         yield chunk
       }
@@ -309,6 +323,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
     this.#pendingCancels.clear()
     for (const active of [...this.#turnsBySession.values()]) {
+      if (active.ephemeralParkTimer) {
+        clearTimeout(active.ephemeralParkTimer)
+        active.ephemeralParkTimer = undefined
+      }
       active.turn.abort('Адаптер выгружен')
       active.unsubBridge()
     }
@@ -327,10 +345,11 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     // 1. Проверяем, является ли запрос продолжением текущего хода с возвратом результатов инструментов
     const existing = this.#turnsByKey.get(lockKey)
     if (existing && !existing.turn.terminated && !existing.turn.promptSettled) {
-      const tail = trailingToolResults(options.messages, existing.continuation)
-      if (matchesParkedCalls(existing.turn, tail, this.#bridge) && existing.continuation.accepts(options, tail.length)) {
+      const parkedIds = parkedCallIdSet(existing.turn, this.#bridge)
+      const matched = existing.continuation.matchParkedContinuation(options, parkedIds)
+      if (matched.ok) {
         rotateContinuation(existing, options)
-        yield* this.#runContinuation(lockKey, existing, options, tail)
+        yield* this.#runContinuation(lockKey, existing, options, matched.toolResults, matched.followupMessages)
         return
       }
       // Продолжение невозможно: завершаем прежний ход и начинаем новый
@@ -338,9 +357,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       this.#cleanupActive(lockKey, existing)
     }
 
-    // Результат инструмента принимается только живым ходом с тем же набором ожидающих ID.
-    const last = options.messages.findLast(message => message.role !== 'system' && (message.role !== 'user' || message.source?.kind === 'user'))
-    if (!options.purpose && last?.role === 'tool') {
+    // Результат инструмента принимается только живым ходом с тем же набором ожидающих ID,
+    // кроме случая переключения на Antigravity ACP посреди хода другого провайдера (где инструменты вызывал тот провайдер).
+    const last = options.messages.findLast((message) => !isAmbientStepContext(message))
+    if (!options.purpose && last?.role === 'tool' && !lastAssistantFromOtherProvider(options.messages, options.provider)) {
       throw new LlmError('Не найден ожидающий вызов для результата инструмента. Отправьте новое сообщение в этот чат.', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
     }
 
@@ -647,6 +667,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           this.#coordinator.drop(chatKey, false)
           if (!link.closed) void link.closeSession(sessionId).catch(() => undefined)
         }
+      } else if (chatKey === undefined) {
+        this.#armEphemeralParkTimeout(lockKey, active, settings.promptTimeoutMs ?? 1_800_000)
       }
       this.#releaseLinkStream(link)
     }
@@ -657,9 +679,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     lockKey: string,
     active: ActiveConversation,
     options: GenerateOptions,
-    tail: readonly RequestMessage[],
+    tail: readonly Extract<RequestMessage, { role: 'tool' }>[],
+    followupMessages: readonly RequestMessage[] = [],
   ): AsyncGenerator<StreamChunk> {
     const { turn, link } = active
+    if (active.ephemeralParkTimer) {
+      clearTimeout(active.ephemeralParkTimer)
+      active.ephemeralParkTimer = undefined
+    }
     this.#retainLinkStream(link)
     let failed = false
     try {
@@ -676,10 +703,28 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       const imageOpts = this.#imageOptions(options.signal)
       const results: BridgeToolResult[] = []
       for (const message of tail) {
-        if (message.role !== 'tool') continue
         const content = await buildToolResultContent(message.content, imageOpts)
         const text = content.filter((b): b is { type: 'text'; text: string } => b.type === 'text').map((b) => b.text).join('\n')
         results.push({ callId: message.toolCallId, text, content, isError: message.isError === true })
+      }
+      if (followupMessages.length > 0 && results.length > 0) {
+        const notices: string[] = []
+        for (const msg of followupMessages) {
+          const kind = messageSourceKind(msg) ?? 'user'
+          const body = msg.content
+            .map((block) => (block.type === 'text' ? block.text : `[содержимое типа ${block.type}]`))
+            .join('\n')
+            .trim()
+          if (body !== '') {
+            notices.push(`<dsh-followup-message source="${kind}">\n${body}\n</dsh-followup-message>`)
+          }
+        }
+        if (notices.length > 0) {
+          const suffix = `\n\n${notices.join('\n\n')}`
+          const lastResult = results[results.length - 1]!
+          lastResult.text = `${lastResult.text}${suffix}`
+          lastResult.content = [...(lastResult.content ?? []), { type: 'text', text: suffix }]
+        }
       }
 
       turn.resume(options.signal)
@@ -718,8 +763,16 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       }
       throw error
     } finally {
+      const chatKey = reusableSessionKey(options)
       if (failed || turn.promptSettled || turn.terminated) {
         this.#cleanupActive(lockKey, active)
+        if (chatKey === undefined) {
+          this.#bridge.releaseScope(turn.bridgeOwner)
+          if (!link.closed) void link.closeSession(turn.sessionId).catch(() => undefined)
+        }
+      } else if (chatKey === undefined) {
+        const settings = this.#options.readSettings()
+        this.#armEphemeralParkTimeout(lockKey, active, settings.promptTimeoutMs ?? 1_800_000)
       }
       this.#releaseLinkStream(link)
     }
@@ -1048,6 +1101,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   }
 
   #cleanupActive(lockKey: string, active: ActiveConversation): void {
+    if (active.ephemeralParkTimer) {
+      clearTimeout(active.ephemeralParkTimer)
+      active.ephemeralParkTimer = undefined
+    }
     active.unsubBridge()
     if (this.#turnsBySession.get(active.turn.sessionId) === active) {
       this.#turnsBySession.delete(active.turn.sessionId)
@@ -1056,6 +1113,81 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       this.#turnsByKey.delete(lockKey)
     }
     this.#notifyIdleIfUnused(active.link)
+  }
+
+  #isAuxiliarySidecarCandidate(options: GenerateOptions): string | undefined {
+    if (options.purpose !== undefined || !options.sessionId) return undefined
+    if ((options.tools?.length ?? 0) > 0) return undefined
+    if (hasPriorConversation(options.messages)) return undefined
+    return `${options.sessionId}::chat`
+  }
+
+  #isAuxiliarySidecarSync(options: GenerateOptions): boolean {
+    const candidateKey = this.#isAuxiliarySidecarCandidate(options)
+    if (!candidateKey) return false
+    const incomingSystem = routeSystemFingerprint(options)
+    const active = this.#turnsByKey.get(candidateKey)
+    if (active && !active.turn.terminated && !active.turn.promptSettled && active.continuation.routeSystem !== incomingSystem) {
+      return true
+    }
+    const liveSystem = this.#coordinator.peekLiveRouteSystem(candidateKey)
+    if (liveSystem !== undefined && liveSystem !== incomingSystem) {
+      return true
+    }
+    if (
+      typeof options.system === 'string'
+      && options.system.trim() !== ''
+      && options.maxTokens !== undefined
+      && options.messages.length === 1
+      && options.messages[0]?.role === 'user'
+      && !options.messages.some((message) => message.role === 'system')
+    ) {
+      return true
+    }
+    return false
+  }
+
+  async #isAuxiliarySidecarAsync(options: GenerateOptions): Promise<boolean> {
+    const candidateKey = this.#isAuxiliarySidecarCandidate(options)
+    if (!candidateKey) return false
+    const incomingSystem = routeSystemFingerprint(options)
+    const storedSystem = await this.#coordinator.peekRouteSystem(candidateKey)
+    return storedSystem !== undefined && storedSystem !== incomingSystem
+  }
+
+  #resolveEphemeralContinuationKey(options: GenerateOptions): string | undefined {
+    if (reusableSessionKey(options) !== undefined) return undefined
+    for (let index = options.messages.length - 1; index >= 0; index -= 1) {
+      const message = options.messages[index]
+      if (!message) continue
+      if (message.role === 'assistant') break
+      if (message.role !== 'tool') continue
+      const owner = this.#bridge.ownerOfPending(message.toolCallId)
+      if (owner && owner.startsWith('ephemeral:') && this.#turnsByKey.has(owner)) {
+        return owner
+      }
+    }
+    return undefined
+  }
+
+  #armEphemeralParkTimeout(lockKey: string, active: ActiveConversation, promptTimeoutMs: number): void {
+    if (active.ephemeralParkTimer) {
+      clearTimeout(active.ephemeralParkTimer)
+      active.ephemeralParkTimer = undefined
+    }
+    const timeoutMs = Math.min(Math.max(promptTimeoutMs, 10_000), 120_000)
+    const timer = setTimeout(() => {
+      active.ephemeralParkTimer = undefined
+      if (this.#turnsByKey.get(lockKey) !== active) return
+      if (!active.turn.terminated && !active.turn.promptSettled) {
+        active.turn.abort('Истекло время ожидания возврата инструмента для эфемерного запроса без sessionId')
+      }
+      this.#cleanupActive(lockKey, active)
+      this.#bridge.releaseScope(active.turn.bridgeOwner)
+      if (!active.link.closed) void active.link.closeSession(active.turn.sessionId).catch(() => undefined)
+    }, timeoutMs)
+    timer.unref?.()
+    active.ephemeralParkTimer = timer
   }
 
   async #acquireConversationLock(key: string, signal?: AbortSignal): Promise<() => void> {
@@ -1127,26 +1259,15 @@ export function classifyTurnOutcome(
 }
 
 function purposeTimeoutMs(purpose: string | undefined, fallback: number): number {
-  if (purpose === 'session-title') return Math.min(fallback, 90_000)
+  if (purpose === 'session-title' || purpose === 'auxiliary') return Math.min(fallback, 90_000)
   if (purpose === 'compaction') return Math.min(fallback, 600_000)
   return fallback
 }
 
-function trailingToolResults(messages: readonly RequestMessage[], state: ContinuationState): RequestMessage[] {
-  const trimmed = state.trimTrailingHostContext(messages)
-  const tail: RequestMessage[] = []
-  for (let index = trimmed.length - 1; index >= 0; index -= 1) {
-    const message = trimmed[index]
-    if (!message || message.role !== 'tool') break
-    tail.unshift(message)
+function parkedCallIdSet(turn: PromptTurn, bridge: McpToolBridge): Set<string> {
+  const ids = new Set<string>()
+  for (const call of turn.parkedCalls) {
+    if (bridge.hasPending(call.callId)) ids.add(call.callId)
   }
-  return tail
-}
-
-function matchesParkedCalls(turn: PromptTurn, tail: readonly RequestMessage[], bridge: McpToolBridge): boolean {
-  if (tail.length === 0) return false
-  const parked = turn.parkedCalls.filter((call) => bridge.hasPending(call.callId))
-  if (parked.length !== tail.length) return false
-  const remaining = new Set(parked.map((call) => call.callId))
-  return tail.every((message) => message.role === 'tool' && remaining.delete(message.toolCallId))
+  return ids
 }

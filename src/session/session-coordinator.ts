@@ -15,6 +15,7 @@ import type { AgentLink } from '../protocol/agent-link.js'
 import {
   hasCompactionCheckpoint,
   incrementalMessages,
+  isTurnTriggerUserMessage,
   looksLikeInterruptedTurn,
   outputHash,
   outputMatches,
@@ -92,7 +93,9 @@ export function evaluateRecordContinuity(
   currentAccountId?: string,
 ): { ok: true; needsConfigUpdate: boolean } | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; deleteReason: SessionDeleteReason; reason: string } {
   if (record.inFlight === true) {
-    const last = options.messages.findLastIndex(message => message.role === 'assistant' || message.role === 'tool' || (message.role === 'user' && message.source?.kind === 'user'))
+    const last = options.messages.findLastIndex(
+      (message) => message.role === 'assistant' || message.role === 'tool' || isTurnTriggerUserMessage(message),
+    )
     const newRequest = !options.purpose && last >= record.sentCount && options.messages[last]?.role === 'user'
       && prefixMatches(options.messages, record.sentCount, record.sentHash)
     return { ok: false, kind: newRequest ? 'reset-fresh' : 'unrecoverable', deleteReason: DROP.inFlight,
@@ -162,6 +165,17 @@ export class SessionCoordinator {
 
   getLive(key: string): LiveSession | undefined {
     return this.#live.get(key)
+  }
+
+  peekLiveRouteSystem(key: string): string | undefined {
+    return this.#live.get(key)?.routeSystem
+  }
+
+  async peekRouteSystem(key: string): Promise<string | undefined> {
+    const live = this.#live.get(key)
+    if (live?.routeSystem !== undefined) return live.routeSystem
+    const entry = await this.#store?.get(key)
+    return entry?.routeSystem
   }
 
   findBySessionId(sessionId: string): LiveSession | undefined {
@@ -282,9 +296,11 @@ export class SessionCoordinator {
       if (lastAssistantForeign) {
         return { kind: 'reset-fresh', reason: 'Переключение с другого провайдера без привязки сессии; продолжаем в новой сессии (с сохранением истории)' }
       }
-      // После потери привязки начинаем новый ACP-диалог только для нового запроса пользователя.
-      // Результат инструмента или служебное продолжение не должны повторно запускать незавершённый ход.
-      const lastTurn = [...options.messages].reverse().find(message => message.role === 'assistant' || message.role === 'tool' || (message.role === 'user' && message.source?.kind === 'user'))
+      // После потери привязки начинаем новый ACP-диалог только для нового запроса/триггера хода.
+      // Голый результат инструмента не должен повторно запускать незавершённый ход.
+      const lastTurn = [...options.messages].reverse().find(
+        (message) => message.role === 'assistant' || message.role === 'tool' || isTurnTriggerUserMessage(message),
+      )
       if (!options.purpose && lastTurn?.role === 'user') {
         return { kind: 'reset-fresh', reason: 'Привязка ACP отсутствует; продолжаем новый запрос с историей DSH' }
       }

@@ -25,6 +25,48 @@ export function messageSourceKind(message: RequestMessage): string | undefined {
   return source && typeof source.kind === 'string' ? source.kind : undefined
 }
 
+export function messageSourceForm(message: RequestMessage): string | undefined {
+  const source = (message as { readonly source?: { readonly form?: unknown } }).source
+  return source && typeof source.form === 'string' ? source.form : undefined
+}
+
+/**
+ * Определяет тип пассивного контекстного слота хоста DSH (`role === 'user'`),
+ * который хост автоматически подставляет или обновляет на месте между шагами
+ * (`time-context`, `runtime-context`, `skill-catalog`, `agent-instructions`, `dsh-mnemon`, `model-selection`, `compact-checkpoint`).
+ */
+export function ambientStepContextKind(message: RequestMessage): string | undefined {
+  if (message.role !== 'user') return undefined
+  const kind = messageSourceKind(message)
+  if (kind === 'compact-checkpoint') return 'compact-checkpoint'
+  const form = messageSourceForm(message)
+  if (form === 'snapshot' || form === 'instructions' || form === 'catalog' || form === 'memory-snapshot') {
+    return `${kind ?? 'host'}:${form}`
+  }
+  if (kind === 'model-selection' || kind === 'project-memory' || kind === 'tool-goal') {
+    return kind
+  }
+  return undefined
+}
+
+/** Сообщение является фоновым системным/контекстным блоком шага, а не событием диалога. */
+export function isAmbientStepContext(message: RequestMessage): boolean {
+  return message.role === 'system' || ambientStepContextKind(message) !== undefined
+}
+
+/**
+ * Сообщение `role === 'user'` представляет реальный входящий запрос или событие
+ * (сообщение пользователя, `user-approval`, раунд `/goal`, ответ субагента или сигнал фоновой задачи),
+ * способное инициировать новый ход или доставляться в активный цикл инструментов.
+ */
+export function isTurnTriggerUserMessage(message: RequestMessage): boolean {
+  return message.role === 'user' && !isAmbientStepContext(message)
+}
+
+export function toolEnvelopeValue(message: Extract<RequestMessage, { role: 'tool' }>): unknown {
+  return { role: message.role, toolCallId: message.toolCallId, isError: message.isError === true }
+}
+
 export function messageValue(message: RequestMessage): unknown {
   return message.role === 'tool'
     ? { role: message.role, content: message.content, toolCallId: message.toolCallId, isError: message.isError === true }
@@ -114,6 +156,15 @@ export function messageFingerprint(message: RequestMessage): string {
   // `role === 'system'` 消息（换新 id 与微调段落）。此处仅锚定槽位角色，避免把宿主动态
   // 刷新系统提示误判为前缀改写/上下文压缩，从而触发破坏性的全量冷重放。
   if (message.role === 'system') return stableJson({ role: 'system' })
+  const ambient = ambientStepContextKind(message)
+  if (ambient !== undefined && ambient !== 'compact-checkpoint') {
+    return stableJson({ role: 'user', ambient })
+  }
+  // При `compaction/prune` хост DSH укорачивает `content` старых больших `tool/result`,
+  // сохраняя их `id`, `toolCallId` и `isError`; это не должно сбрасывать живую ACP-сессию.
+  if (message.role === 'tool' && messageId(message) !== '') {
+    return stableJson({ id: messageId(message), value: toolEnvelopeValue(message) })
+  }
   return stableJson({ id: messageId(message), value: messageValue(message) })
 }
 
@@ -173,9 +224,7 @@ export function incrementalMessages(
     if (id !== '') seen.add(id)
     result.push(message)
   }
-  const latestUser = result.findLastIndex((message) =>
-    message.role === 'user' && (messageSourceKind(message) === undefined || messageSourceKind(message) === 'user'),
-  )
+  const latestUser = result.findLastIndex((message) => isTurnTriggerUserMessage(message))
   if (latestUser >= 0 && latestUser < result.length - 1) result.push(...result.splice(latestUser, 1))
   return result
 }
@@ -186,7 +235,17 @@ interface HistoryEntry {
   id: string
   role: RequestMessage['role']
   value: string
+  ambientKind?: string
+  toolEnvelope?: string
 }
+
+export type ParkedContinuationMatch =
+  | {
+      ok: true
+      toolResults: Array<Extract<RequestMessage, { role: 'tool' }>>
+      followupMessages: RequestMessage[]
+    }
+  | { ok: false }
 
 export class ContinuationState {
   readonly #routeSystem: string
@@ -199,12 +258,21 @@ export class ContinuationState {
     // во время выполнения инструмента не должна обрывать активный ACP prompt.
     // Новые параметры применятся на следующем новом ходе через session/set_config_option.
     this.#routeSystem = routeSystemFingerprint(options)
-    this.#history = options.messages.map((message) => ({
-      id: messageId(message),
-      role: message.role,
-      value: stableJson(messageValue(message)),
-    }))
+    this.#history = options.messages.map((message) => {
+      const ambient = ambientStepContextKind(message)
+      return {
+        id: messageId(message),
+        role: message.role,
+        value: stableJson(messageValue(message)),
+        ...(ambient !== undefined && ambient !== 'compact-checkpoint' ? { ambientKind: ambient } : {}),
+        ...(message.role === 'tool' ? { toolEnvelope: stableJson(toolEnvelopeValue(message)) } : {}),
+      }
+    })
     this.#knownIds = new Set(this.#history.map((entry) => entry.id))
+  }
+
+  get routeSystem(): string {
+    return this.#routeSystem
   }
 
   emitted(block: ContentBlock): void {
@@ -214,7 +282,8 @@ export class ContinuationState {
   isHostContext(message: RequestMessage): boolean {
     if (message.role === 'system') return !this.#knownIds.has(messageId(message))
     if (message.role !== 'user') return false
-    if (messageSourceKind(message) === 'user') return false
+    const kind = messageSourceKind(message)
+    if (kind === undefined || kind === 'user' || kind === 'user-approval' || kind === 'goal') return false
     return !this.#knownIds.has(messageId(message))
   }
 
@@ -224,22 +293,100 @@ export class ContinuationState {
     return end === messages.length ? messages : messages.slice(0, end)
   }
 
+  #matchesPrefix(prefix: readonly RequestMessage[]): boolean {
+    if (prefix.length >= this.#history.length) {
+      let prefixOk = true
+      for (const [index, entry] of this.#history.entries()) {
+        const message = prefix[index]
+        if (message === undefined) { prefixOk = false; break }
+        // Обновление системных сообщений и фоновых контекстных снимков хостом на месте не должно рвать продолжение.
+        if (entry.role === 'system' && message.role === 'system') continue
+        if (entry.ambientKind !== undefined && entry.ambientKind === ambientStepContextKind(message)) continue
+        if (messageId(message) !== entry.id) { prefixOk = false; break }
+        // При compaction/prune хост DSH укорачивает content старых больших tool/result между шагами одного хода,
+        // сохраняя их id, toolCallId и isError.
+        if (
+          entry.role === 'tool'
+          && message.role === 'tool'
+          && entry.id !== ''
+          && entry.toolEnvelope === stableJson(toolEnvelopeValue(message))
+        ) {
+          continue
+        }
+        if (stableJson(messageValue(message)) !== entry.value) { prefixOk = false; break }
+      }
+      if (prefixOk) {
+        const appended = prefix.slice(this.#history.length).filter((message) => !this.isHostContext(message))
+        if (!appended.some((message) => message.role !== 'assistant')) {
+          if (stableJson(appended.flatMap((message) => [...message.content])) === stableJson(this.#emitted)) {
+            return true
+          }
+        }
+      }
+    }
+
+    // Если прямо между шагами активного хода сработало полное авто-сжатие DSH (новый compact-checkpoint),
+    // префикс стал короче #history, но в его хвосте остаётся только что сгенерированный assistant-блок этого хода.
+    const hasFreshCheckpoint = prefix.some(
+      (message) =>
+        messageSourceKind(message) === 'compact-checkpoint'
+        && (messageId(message) === '' || !this.#knownIds.has(messageId(message))),
+    )
+    if (!hasFreshCheckpoint || this.#emitted.length === 0) return false
+    const tailAssistants: RequestMessage[] = []
+    for (let index = prefix.length - 1; index >= 0; index -= 1) {
+      const message = prefix[index]!
+      if (message.role === 'assistant') {
+        tailAssistants.unshift(message)
+        continue
+      }
+      if (this.isHostContext(message) || isAmbientStepContext(message)) continue
+      break
+    }
+    return tailAssistants.length > 0
+      && stableJson(tailAssistants.flatMap((message) => [...message.content])) === stableJson(this.#emitted)
+  }
+
   accepts(options: GenerateOptions, resultCount: number): boolean {
+    if (resultCount < 0) return false
     if (routeSystemFingerprint(options) !== this.#routeSystem) return false
     const current = this.trimTrailingHostContext(options.messages)
-    const prefix = current.slice(0, -resultCount)
-    if (prefix.length < this.#history.length) return false
-    for (const [index, entry] of this.#history.entries()) {
-      const message = prefix[index]
-      if (message === undefined) return false
-      // Обновление системных сообщений хостом на месте во время ожидания инструмента не должно рвать продолжение.
-      if (entry.role === 'system' && message.role === 'system') continue
-      if (messageId(message) !== entry.id) return false
-      if (stableJson(messageValue(message)) !== entry.value) return false
+    const prefix = resultCount === 0 ? current : current.slice(0, -resultCount)
+    return this.#matchesPrefix(prefix)
+  }
+
+  matchParkedContinuation(
+    options: GenerateOptions,
+    parkedCallIds: ReadonlySet<string>,
+  ): ParkedContinuationMatch {
+    if (parkedCallIds.size === 0) return { ok: false }
+    if (routeSystemFingerprint(options) !== this.#routeSystem) return { ok: false }
+    let lastAssistantIndex = -1
+    for (let index = options.messages.length - 1; index >= 0; index -= 1) {
+      if (options.messages[index]?.role === 'assistant') {
+        lastAssistantIndex = index
+        break
+      }
     }
-    const appended = prefix.slice(this.#history.length).filter((message) => !this.isHostContext(message))
-    if (appended.some((message) => message.role !== 'assistant')) return false
-    return stableJson(appended.flatMap((message) => [...message.content])) === stableJson(this.#emitted)
+    if (lastAssistantIndex < 0) return { ok: false }
+    const afterAssistant = options.messages.slice(lastAssistantIndex + 1)
+    const toolResults: Array<Extract<RequestMessage, { role: 'tool' }>> = []
+    const remaining = new Set(parkedCallIds)
+    const followupMessages: RequestMessage[] = []
+    for (const message of afterAssistant) {
+      if (message.role === 'tool') {
+        if (!remaining.delete(message.toolCallId)) return { ok: false }
+        toolResults.push(message)
+      } else if (
+        isTurnTriggerUserMessage(message)
+        && (messageId(message) === '' || !this.#knownIds.has(messageId(message)))
+      ) {
+        followupMessages.push(message)
+      }
+    }
+    if (remaining.size !== 0 || toolResults.length !== parkedCallIds.size) return { ok: false }
+    if (!this.#matchesPrefix(options.messages.slice(0, lastAssistantIndex + 1))) return { ok: false }
+    return { ok: true, toolResults, followupMessages }
   }
 }
 

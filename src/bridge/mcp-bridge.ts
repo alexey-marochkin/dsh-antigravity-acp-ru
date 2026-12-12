@@ -218,6 +218,10 @@ export class McpToolBridge {
     return this.#callOwners.has(callId)
   }
 
+  ownerOfPending(callId: string): string | undefined {
+    return this.#callOwners.get(callId)
+  }
+
   async deliverResults(results: readonly BridgeToolResult[]): Promise<void> {
     if (this.#closed) throw new Error(`${AGY_BRIDGE_ERROR.CLOSED}: MCP-мост закрыт, невозможно вернуть результаты инструментов`)
     for (const result of results) {
@@ -276,6 +280,10 @@ export class McpToolBridge {
           if (!res.writableEnded) res.end()
         })
       })
+      // Отключаем 5-минутный requestTimeout Node.js для долгих запаркованных MCP-вызовов (job_output, pwsh и др.).
+      http.requestTimeout = 0
+      http.timeout = 0
+      http.keepAliveTimeout = 120_000
       http.on('error', (error: Error) => { this.#httpError = error })
       try {
         await new Promise<void>((resolve, reject) => {
