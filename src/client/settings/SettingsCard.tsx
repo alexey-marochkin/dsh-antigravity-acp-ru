@@ -234,6 +234,12 @@ export function AntigravitySettingsCard({
     if (advDraft.autoSwitchAccountOnQuota !== advBaseline.autoSwitchAccountOnQuota) {
       ops.push({ op: 'set', path: ['autoSwitchAccountOnQuota'], value: advDraft.autoSwitchAccountOnQuota })
     }
+    if (advDraft.quotaPillPlacement !== advBaseline.quotaPillPlacement) {
+      ops.push({ op: 'set', path: ['quotaPillPlacement'], value: advDraft.quotaPillPlacement })
+    }
+    if (advDraft.quotaPillStyle !== advBaseline.quotaPillStyle) {
+      ops.push({ op: 'set', path: ['quotaPillStyle'], value: advDraft.quotaPillStyle })
+    }
     if (advDraft.idleRecycleMs.trim() !== advBaseline.idleRecycleMs.trim()) {
       ops.push({ op: 'set', path: ['idleRecycleMs'], value: idleParsed })
     }
@@ -248,6 +254,8 @@ export function AntigravitySettingsCard({
       agyCliPath: advDraft.agyCliPath.trim(),
       resumeSessions: advDraft.resumeSessions,
       autoSwitchAccountOnQuota: advDraft.autoSwitchAccountOnQuota,
+      quotaPillPlacement: advDraft.quotaPillPlacement,
+      quotaPillStyle: advDraft.quotaPillStyle,
       idleRecycleMs: String(idleParsed),
       cancelGraceMs: String(graceParsed),
     }
@@ -255,6 +263,10 @@ export function AntigravitySettingsCard({
       advBaselineRef.current = normalized
       setAdvBaseline(normalized)
       setAdvDraft(normalized)
+      api.updateQuotaPillSettings?.({
+        placement: normalized.quotaPillPlacement,
+        style: normalized.quotaPillStyle,
+      })
       if (ops.some((op) => op.path[0] === 'acpBackend' || op.path[0] === 'agyCliPath')) {
         setCliRefreshVersion((v) => v + 1)
       }

@@ -9,6 +9,8 @@ import Schema from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cordis'
 import { ACP_BACKEND_MODES, DEFAULT_ACP_SERVER_VERSION } from './runtime/binary.js'
 import type { AcpBackendMode } from './runtime/binary.js'
+import { QUOTA_PILL_PLACEMENTS, QUOTA_PILL_STYLES } from './shared/rpc-contract.js'
+import type { QuotaPillPlacement, QuotaPillStyle } from './shared/rpc-contract.js'
 
 export interface AntigravityHostConfig {
   /** 隐藏的模型 ID 列表（不出现在 DSH 模型选择器中；进行中的会话不受影响）。 */
@@ -45,6 +47,10 @@ export interface AntigravityHostConfig {
   idleRecycleMs?: number
   /** Автоматически переключаться на аккаунт с максимальным остатком квоты при исчерпании лимита (429 / RESOURCE_EXHAUSTED). */
   autoSwitchAccountOnQuota?: boolean
+  /** Расположение плашки квоты: в поле ввода (input-right) или в нижней панели статуса (composer-dock). */
+  quotaPillPlacement?: QuotaPillPlacement
+  /** Вид плашки квоты: пилюля с линейками и процентами (bars), компактная строка с кольцами (inline) или только процент (compact). */
+  quotaPillStyle?: QuotaPillStyle
 }
 
 export const LIVE_SETTING_KEYS = [
@@ -57,6 +63,8 @@ export const LIVE_SETTING_KEYS = [
   'cancelGraceMs',
   'idleRecycleMs',
   'autoSwitchAccountOnQuota',
+  'quotaPillPlacement',
+  'quotaPillStyle',
 ] as const
 
 export type LiveSettingKey = (typeof LIVE_SETTING_KEYS)[number]
@@ -89,6 +97,8 @@ export function liveHostConfig(config: AntigravityPluginConfig): AntigravityHost
     get cancelGraceMs() { return readSetting(config.cancelGraceMs) },
     get idleRecycleMs() { return readSetting(config.idleRecycleMs) },
     get autoSwitchAccountOnQuota() { return readSetting(config.autoSwitchAccountOnQuota) },
+    get quotaPillPlacement() { return readSetting(config.quotaPillPlacement) },
+    get quotaPillStyle() { return readSetting(config.quotaPillStyle) },
   }
 }
 
@@ -110,5 +120,7 @@ export const Config = Schema.object({
   cancelGraceMs: Schema.natural().max(60_000).default(30_000).volatile().description('Таймаут ожидания подтверждения остановки агента после отмены (мс); 0 — немедленный сброс процесса'),
   idleRecycleMs: Schema.natural().max(3_600_000).default(900_000).volatile().description('Время удержания простаивающего процесса ACP (мс); по умолчанию 15 минут, 0 — не завершать'),
   autoSwitchAccountOnQuota: Schema.boolean().default(true).volatile().description('Автоматически переключаться на другой аккаунт с максимальным остатком квоты при исчерпании лимита (HTTP 429 / RESOURCE_EXHAUSTED)'),
+  quotaPillPlacement: Schema.union(QUOTA_PILL_PLACEMENTS).default('input-right').volatile().description('Расположение плашки квоты: input-right (в поле ввода рядом с моделью) или composer-dock (в нижней панели статуса под полем ввода)'),
+  quotaPillStyle: Schema.union(QUOTA_PILL_STYLES).default('bars').volatile().description('Вид плашки квоты: bars (пилюля с линейками и процентами), inline (строка с кольцевыми индикаторами) или compact (компактная с одним процентом)'),
   cliQuotaEnabled: Schema.boolean().hidden(),
 })

@@ -709,9 +709,11 @@ describe('dist/client.js bundled TSX client', () => {
       })
       const pillBtn = tree.root.findByType('button')
       expect(pillBtn.props.title).toContain('Аккаунт 1 (alexey@gmail.com)')
-      // Одинаковый local-part у acc_1 (gmail.com) и acc_3 (work.ru) -> добавляется первая часть домена.
-      expect(JSON.stringify(tree.toJSON())).toContain('alexey@gmail')
-      expect(JSON.stringify(tree.toJSON())).toContain('12%')
+      // В закрытой плашке аккаунт не показывается — только группа и мелкий процент у каждой линейки.
+      const closedBtnText = JSON.stringify((tree.toJSON() as { children?: unknown })?.children)
+      expect(closedBtnText).not.toContain('alexey@gmail')
+      expect(closedBtnText).toContain('Gemini Models')
+      expect(closedBtnText).toContain('12%')
 
       // Событие другого провайдера игнорируется; событие от antigravity-acp без смены activeId не перезапрашивает квоту.
       const readsBeforeSame = readQuota.mock.calls.length
@@ -719,19 +721,20 @@ describe('dist/client.js bundled TSX client', () => {
       await act(async () => { loaded.emitRemote('llm/models-updated', 'antigravity-acp') })
       expect(readQuota).toHaveBeenCalledTimes(readsBeforeSame)
 
-      // Переключение на номерной аккаунт без email -> компактная форма «Акк. 4».
+      // Переключение на номерной аккаунт без email -> обновляется title, кнопка остаётся без аккаунта.
       activeId = 'acc_4'
       await act(async () => { loaded.emitRemote('llm/models-updated', 'antigravity-acp') })
-      expect(JSON.stringify(tree.toJSON())).toContain('Акк. 4')
-      expect(tree.root.findByType('button').props.title).toContain('Аккаунт 4')
+      const acc4Btn = tree.root.findByType('button')
+      expect(acc4Btn.props.title).toContain('Аккаунт 4')
+      expect(JSON.stringify((tree.toJSON() as { children?: unknown })?.children)).not.toContain('Акк. 4')
 
-      // Автопереключение на аккаунт с пользовательской меткой -> live-обновление плашки и поповера.
+      // Автопереключение на аккаунт с пользовательской меткой -> live-обновление квоты, title и поповера.
       activeId = 'acc_2'
       await act(async () => { loaded.emitRemote('llm/models-updated', 'antigravity-acp') })
       const updatedBtn = tree.root.findByType('button')
       expect(updatedBtn.props.title).toContain('Рабочий (second@company.ru)')
-      expect(JSON.stringify(tree.toJSON())).toContain('Рабочий')
-      expect(JSON.stringify(tree.toJSON())).toContain('91%')
+      expect(JSON.stringify((tree.toJSON() as { children?: unknown })?.children)).not.toContain('Рабочий')
+      expect(JSON.stringify((tree.toJSON() as { children?: unknown })?.children)).toContain('91%')
 
       // Открытие поповера показывает строку «Аккаунт» с полным идентификатором.
       await act(async () => { updatedBtn.props.onClick() })
@@ -740,6 +743,87 @@ describe('dist/client.js bundled TSX client', () => {
       expect(popoverJson).toContain('Рабочий (second@company.ru)')
     } finally {
       await act(async () => tree?.unmount())
+    }
+  })
+
+  it('плашка квоты поддерживает смену расположения (input-right / composer-dock) и вида (bars / inline / compact)', async () => {
+    let settingsValue = {
+      hiddenModels: [] as never[],
+      acpBackend: 'auto' as const,
+      quotaPillPlacement: 'input-right' as 'input-right' | 'composer-dock',
+      quotaPillStyle: 'bars' as 'bars' | 'inline' | 'compact',
+    }
+    const loaded = loadClientBundleWithService({
+      listAccounts: async () => ({
+        accounts: [{ id: 'acc_1', alias: 'Аккаунт 1', email: 'user@gmail.com', active: true, ready: true, system: false }],
+        activeAccountId: 'acc_1',
+        auth: { phase: 'idle' },
+        cliInstalled: true,
+      }),
+      readQuota: async () => ({
+        status: 'ok',
+        updatedAt: '2026-12-12T00:00:00.000Z',
+        plan: 'Google AI Pro',
+        groups: [{
+          name: 'Gemini Models',
+          buckets: [
+            { name: 'Weekly', window: 'weekly', remainingPct: 10, disabled: false },
+            { name: '5h', window: '5h', remainingPct: 11, disabled: false },
+          ],
+        }],
+      }),
+      listModels: async () => ({ status: 'ok', models: [] }),
+    })
+    loaded.ctx.remote.settings.describe = vi.fn(async () => ({
+      ok: true,
+      value: {
+        writable: true,
+        namespaces: [{ ns: 'llm-antigravity-acp', revision: 1, value: settingsValue }],
+      },
+    }))
+    const inputSlot = loaded.slots.get('antigravity-quota')!
+    const dockSlot = loaded.slots.get('antigravity-quota-dock')!
+    expect(dockSlot).toBeDefined()
+    expect(dockSlot.row.name).toBe('conversation.composer.dock')
+
+    const locale = { getSnapshot: () => ({ active: 'ru' }) }
+    let inputTree!: TestRenderer.ReactTestRenderer
+    let dockTree!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => {
+        inputTree = TestRenderer.create(React.createElement(inputSlot.component, { ...inputSlot.row.inject!('chat-1'), locale }))
+        dockTree = TestRenderer.create(React.createElement(dockSlot.component, { ...dockSlot.row.inject!('chat-1'), locale }))
+      })
+      // По умолчанию рендерится input-right в стиле bars с мелким % для каждой из двух линеек.
+      expect(dockTree.toJSON()).toBeNull()
+      const barsJson = JSON.stringify(inputTree.toJSON())
+      expect(barsJson).toContain('"data-style":"bars"')
+      expect(barsJson).toContain('10%')
+      expect(barsJson).toContain('11%')
+
+      // Переключаем в composer-dock + inline (как Kimi на картинке 2).
+      settingsValue = { ...settingsValue, quotaPillPlacement: 'composer-dock', quotaPillStyle: 'inline' }
+      await act(async () => { loaded.emitRemote('settings/document-updated', 'llm-antigravity-acp') })
+      expect(inputTree.toJSON()).toBeNull()
+      const inlineJson = JSON.stringify(dockTree.toJSON())
+      expect(inlineJson).toContain('"data-style":"inline"')
+      expect(inlineJson).toContain('Gemini')
+      expect(inlineJson).toContain('Н')
+      expect(inlineJson).toContain('10%')
+      expect(inlineJson).toContain('5ч')
+      expect(inlineJson).toContain('11%')
+
+      // Переключаем в compact в нижней панели.
+      settingsValue = { ...settingsValue, quotaPillPlacement: 'composer-dock', quotaPillStyle: 'compact' }
+      await act(async () => { loaded.emitRemote('settings/document-updated', 'llm-antigravity-acp') })
+      const compactJson = JSON.stringify(dockTree.toJSON())
+      expect(compactJson).toContain('"data-style":"compact"')
+      expect(compactJson).toContain('10%')
+    } finally {
+      await act(async () => {
+        inputTree?.unmount()
+        dockTree?.unmount()
+      })
     }
   })
 

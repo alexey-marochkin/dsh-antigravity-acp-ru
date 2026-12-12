@@ -20,6 +20,20 @@ export function normalizeAcpBackend(raw: unknown): AcpBackendOption {
   return raw === 'standalone' || raw === 'cli' ? raw : 'auto'
 }
 
+export const QUOTA_PILL_PLACEMENTS = ['input-right', 'composer-dock'] as const
+export type QuotaPillPlacement = (typeof QUOTA_PILL_PLACEMENTS)[number]
+
+export function normalizeQuotaPillPlacement(raw: unknown): QuotaPillPlacement {
+  return raw === 'composer-dock' ? 'composer-dock' : 'input-right'
+}
+
+export const QUOTA_PILL_STYLES = ['bars', 'inline', 'compact'] as const
+export type QuotaPillStyle = (typeof QUOTA_PILL_STYLES)[number]
+
+export function normalizeQuotaPillStyle(raw: unknown): QuotaPillStyle {
+  return raw === 'inline' || raw === 'compact' ? raw : 'bars'
+}
+
 export interface SettingsNamespaceLike {
   ns?: string
   patchId?: string

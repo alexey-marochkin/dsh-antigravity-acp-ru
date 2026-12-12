@@ -57,7 +57,7 @@ import {
 } from './transcript.js'
 import type { ImageReader } from './transcript.js'
 import { SESSION_DELETE_REASON as DROP } from './session-map-journal.js'
-import { ACP_EXECUTOR_JSON_NOTICE, AGY_TURN_ERROR, PromptTurn } from './turn-runner.js'
+import { ACP_EXECUTOR_JSON_NOTICE, AGY_TURN_ERROR, PromptTurn, isQuotaReachedTextNotice } from './turn-runner.js'
 import type { PromptContent } from './turn-runner.js'
 
 export const AGY_PROVIDER_ID = PROVIDER_ID
@@ -1372,12 +1372,17 @@ export function mayBeInterceptableNotice(prefix: string, allowExecutor: boolean,
   ) {
     return true
   }
-  if (allowQuota && trimmedStart.startsWith('⚠') && !trimmedStart.includes('\n') && trimmedStart.length <= 2048) {
+  if (allowQuota && trimmedStart.startsWith('⚠') && !trimmedStart.trimEnd().includes('\n') && trimmedStart.length <= 2048) {
     const afterIcon = trimmedStart.slice(1)
     if (afterIcon === '' || /^\s*$/.test(afterIcon)) return true
     const body = afterIcon.trimStart()
     if (/^[A-Z][A-Z0-9_]*$/.test(body)) return true
-    return QUOTA_NOTICE_PREFIX_RE.test(body)
+    if (QUOTA_NOTICE_PREFIX_RE.test(body)) return true
+    // Полное уведомление вида «⚠ Individual quota reached…» или «⚠ 5-hour third-party usage limit reached…».
+    if (isQuotaReachedTextNotice(trimmedStart)) return true
+    // Промежуточный потоковый префикс первого предложения (латиница/цифры/пробелы/дефисы до точки или двоеточия).
+    if (body.length <= 80 && /^[A-Za-z0-9][A-Za-z0-9 -]*$/.test(body)) return true
+    return false
   }
   return false
 }

@@ -228,6 +228,8 @@ describe('Детекторы 429 / RESOURCE_EXHAUSTED и буферизация 
   it('распознаёт уведомления, ошибки JSON-RPC и не перехватывает обычный текст с ⚠', () => {
     expect(isQuotaExhaustedNotice('⚠ RESOURCE_EXHAUSTED (code 429): Quota exceeded')).toBe(true)
     expect(isQuotaExhaustedNotice('⚠ QUOTA_EXHAUSTED (code 503): Limit')).toBe(true)
+    expect(isQuotaExhaustedNotice('\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h4m33s.\n')).toBe(true)
+    expect(isQuotaExhaustedNotice('\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h57m10s.\n')).toBe(true)
     expect(isQuotaExhaustedNotice('⚠ Verification Required')).toBe(false)
 
     expect(isQuotaExhaustedError(new AgentLinkError(AGY_LINK_ERROR.AGENT_REFUSED, 'HTTP 429', {
@@ -240,8 +242,13 @@ describe('Детекторы 429 / RESOURCE_EXHAUSTED и буферизация 
 
     expect(mayBeInterceptableNotice('⚠ ', false, true)).toBe(true)
     expect(mayBeInterceptableNotice('⚠ RESOURCE_EXHAUSTED (code 429): Too many', false, true)).toBe(true)
+    expect(mayBeInterceptableNotice('\n⚠ Individual', false, true)).toBe(true)
+    expect(mayBeInterceptableNotice('\n⚠ Individual quota reached. Please upgrade your subscription. Resets in 4h4m33s.\n', false, true)).toBe(true)
+    expect(mayBeInterceptableNotice('\n⚠ 5-hour third-party ', false, true)).toBe(true)
+    expect(mayBeInterceptableNotice('\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models. Resets in 4h57m10s.\n', false, true)).toBe(true)
     expect(mayBeInterceptableNotice('⚠ Внимание: ', false, true)).toBe(false)
     expect(mayBeInterceptableNotice('⚠ Note: ', false, true)).toBe(false)
+    expect(mayBeInterceptableNotice('⚠ Something else. Next sentence', false, true)).toBe(false)
   })
 })
 

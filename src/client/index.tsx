@@ -7,6 +7,7 @@
  * - `remote.antigravity` 绝不写进 `inject`（贡献型 remote 须在 `$mount` 后按需查询）。
  */
 import {
+  mountProviderUiStyles,
   registerComposerQuotaSlot,
   registerProviderSettings,
   setPortalRequire,
@@ -69,9 +70,25 @@ const clientPlugin = {
             store: scope.modelDirectories!.directoryFor(sessionId).store,
             api,
             locale: getLocale(),
+            slotPlacement: 'input-right' as const,
           }),
         },
         AgYQuotaPill,
+      )
+      scope.effect(() => mountProviderUiStyles(), 'antigravity-quota-dock: provider-ui styles')
+      scope.effect(
+        () => scope.slots.inject('conversation.composer.dock', () => scope.slots.register({
+          name: 'conversation.composer.dock',
+          id: 'antigravity-quota-dock',
+          order: 1002,
+          inject: (sessionId: string) => ({
+            store: scope.modelDirectories!.directoryFor(sessionId).store,
+            api,
+            locale: getLocale(),
+            slotPlacement: 'composer-dock' as const,
+          }),
+        }, AgYQuotaPill)),
+        'antigravity-quota-dock: composer dock quota pill',
       )
     })
   },

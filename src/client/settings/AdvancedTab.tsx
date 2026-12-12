@@ -4,12 +4,16 @@
  */
 import React from 'react'
 import { Field, SegmentedControl, SwitchRow, TextInput } from 'dsh-provider-ui'
-import { normalizeAcpBackend } from '../../shared/rpc-contract.js'
-import type { AcpBackendOption } from '../../shared/rpc-contract.js'
+import {
+  normalizeAcpBackend,
+  normalizeQuotaPillPlacement,
+  normalizeQuotaPillStyle,
+} from '../../shared/rpc-contract.js'
+import type { AcpBackendOption, QuotaPillPlacement, QuotaPillStyle } from '../../shared/rpc-contract.js'
 import type { TranslateFn } from '../i18n.js'
 
 export type AcpBackendDraft = AcpBackendOption
-export { normalizeAcpBackend }
+export { normalizeAcpBackend, normalizeQuotaPillPlacement, normalizeQuotaPillStyle }
 
 export interface AdvancedSettingsDraft {
   acpBackend: AcpBackendDraft
@@ -18,6 +22,8 @@ export interface AdvancedSettingsDraft {
   agyCliPath: string
   resumeSessions: boolean
   autoSwitchAccountOnQuota: boolean
+  quotaPillPlacement: QuotaPillPlacement
+  quotaPillStyle: QuotaPillStyle
   idleRecycleMs: string
   cancelGraceMs: string
 }
@@ -36,6 +42,8 @@ export function extractAdvancedSettings(value: Record<string, unknown> | undefin
     agyCliPath: typeof value?.agyCliPath === 'string' ? value.agyCliPath : '',
     resumeSessions: value?.resumeSessions !== false,
     autoSwitchAccountOnQuota: value?.autoSwitchAccountOnQuota !== false,
+    quotaPillPlacement: normalizeQuotaPillPlacement(value?.quotaPillPlacement),
+    quotaPillStyle: normalizeQuotaPillStyle(value?.quotaPillStyle),
     idleRecycleMs: idleRaw,
     cancelGraceMs: graceRaw,
   }
@@ -49,6 +57,8 @@ export function sameAdvancedSettings(a: AdvancedSettingsDraft, b: AdvancedSettin
     && a.agyCliPath.trim() === b.agyCliPath.trim()
     && a.resumeSessions === b.resumeSessions
     && a.autoSwitchAccountOnQuota === b.autoSwitchAccountOnQuota
+    && a.quotaPillPlacement === b.quotaPillPlacement
+    && a.quotaPillStyle === b.quotaPillStyle
     && a.idleRecycleMs.trim() === b.idleRecycleMs.trim()
     && a.cancelGraceMs.trim() === b.cancelGraceMs.trim()
   )
@@ -141,6 +151,37 @@ export function AdvancedTab({
         disabled={disabled}
         onChange={(checked) => onChange({ ...draft, autoSwitchAccountOnQuota: checked })}
       />
+
+      <Field
+        label={t('advanced.quotaPillPlacement.label')}
+        description={t(`advanced.quotaPillPlacement.desc.${draft.quotaPillPlacement}`)}
+      >
+        <SegmentedControl<QuotaPillPlacement>
+          ariaLabel={t('advanced.quotaPillPlacement.label')}
+          value={draft.quotaPillPlacement}
+          onChange={(quotaPillPlacement) => onChange({ ...draft, quotaPillPlacement })}
+          options={[
+            { value: 'input-right', label: t('advanced.quotaPillPlacement.input-right'), disabled },
+            { value: 'composer-dock', label: t('advanced.quotaPillPlacement.composer-dock'), disabled },
+          ]}
+        />
+      </Field>
+
+      <Field
+        label={t('advanced.quotaPillStyle.label')}
+        description={t(`advanced.quotaPillStyle.desc.${draft.quotaPillStyle}`)}
+      >
+        <SegmentedControl<QuotaPillStyle>
+          ariaLabel={t('advanced.quotaPillStyle.label')}
+          value={draft.quotaPillStyle}
+          onChange={(quotaPillStyle) => onChange({ ...draft, quotaPillStyle })}
+          options={[
+            { value: 'bars', label: t('advanced.quotaPillStyle.bars'), disabled },
+            { value: 'inline', label: t('advanced.quotaPillStyle.inline'), disabled },
+            { value: 'compact', label: t('advanced.quotaPillStyle.compact'), disabled },
+          ]}
+        />
+      </Field>
 
       <div className="dpui-grid-2">
         <Field

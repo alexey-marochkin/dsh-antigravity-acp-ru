@@ -531,10 +531,37 @@ export class PromptTurn {
 
 const UPSTREAM_STATUS_NOTICE_RE = /^\s*⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\n]*?)\s*$/
 const QUOTA_EXHAUSTED_STATUSES = new Set(['RESOURCE_EXHAUSTED', 'QUOTA_EXHAUSTED', 'RATE_LIMIT_EXCEEDED'])
-const QUOTA_EXHAUSTED_ERROR_RE = /\bRESOURCE_EXHAUSTED\b|\bQUOTA_EXHAUSTED\b|\bRATE_LIMIT_EXCEEDED\b|\b(?:http|status|code)\s*[:=]?\s*429\b|\b429\b[^\n]{0,80}(?:too many requests|resource_exhausted|quota|rate.?limit)|(?:quota|rate.?limit)[^\n]{0,80}(?:exceeded|exhausted)/i
+const QUOTA_EXHAUSTED_ERROR_RE = /\bRESOURCE_EXHAUSTED\b|\bQUOTA_EXHAUSTED\b|\bRATE_LIMIT_EXCEEDED\b|\b(?:http|status|code)\s*[:=]?\s*429\b|\b429\b[^\n]{0,80}(?:too many requests|resource_exhausted|quota|rate.?limit)|(?:quota|usage\s+limit|rate.?limit)[^\n]{0,80}(?:reached|exceeded|exhausted)/i
+
+/**
+ * Текстовые уведомления Antigravity об исчерпании квоты без HTTP-кода,
+ * например:
+ * - «⚠ Individual quota reached. Please upgrade your subscription… Resets in 4h4m33s.»
+ * - «⚠ 5-hour third-party usage limit reached. Switch to Gemini models… Resets in 4h57m10s.»
+ */
+export const QUOTA_REACHED_PHRASES = [
+  'individual quota reached',
+  'quota reached',
+  'quota exceeded',
+  'quota exhausted',
+  'usage limit reached',
+  'usage limit exceeded',
+  'rate limit reached',
+  'rate limit exceeded',
+] as const
+const QUOTA_REACHED_NOTICE_RE = new RegExp(
+  `^\\s*⚠\\s+(?:[^\\n.:]{0,60}\\b)?(?:${QUOTA_REACHED_PHRASES.map((p) => p.replace(/ /g, '\\s+')).join('|')})\\b[^\\n]*\\s*$`,
+  'i',
+)
+
+/** Проверяет текстовое уведомление «⚠ … quota reached …» без HTTP-кода. */
+export function isQuotaReachedTextNotice(text: string): boolean {
+  return QUOTA_REACHED_NOTICE_RE.test(text)
+}
 
 /** Проверяет, является ли текстовое уведомление upstream ACP сообщением об исчерпании квоты (429 / RESOURCE_EXHAUSTED). */
 export function isQuotaExhaustedNotice(text: string): boolean {
+  if (isQuotaReachedTextNotice(text)) return true
   const match = UPSTREAM_STATUS_NOTICE_RE.exec(text)
   if (match === null) return false
   const status = match[1] ?? ''
@@ -581,6 +608,11 @@ export function describeUpstreamErrorNotice(text: string, toolCallSeen: boolean)
   if (/^\s*⚠\s+Verification Required\s*$/i.test(text)) {
     return 'Вышестоящий сервис Google Antigravity требует подтверждения аккаунта (Verification Required). '
       + 'Войдите в этот аккаунт Google в браузере или выполните повторный вход на вкладке «Аккаунты».'
+  }
+  if (isQuotaReachedTextNotice(text)) {
+    const detail = text.trim().replace(/^⚠\s*/, '')
+    return `Квота аккаунта Antigravity исчерпана: ${detail.length > 240 ? `${detail.slice(0, 240)}…` : detail} `
+      + 'Добавьте или выберите другой аккаунт на вкладке «Аккаунты», либо выберите модель другой группы квоты.'
   }
   const match = UPSTREAM_STATUS_NOTICE_RE.exec(text)
   if (match === null) return undefined

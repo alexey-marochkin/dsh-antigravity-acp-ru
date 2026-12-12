@@ -9,6 +9,10 @@ import {
   PACKAGE_NAME,
   PROVIDER_ID,
   REMOTE_SERVICE_NAME,
+  SETTINGS_ENTRY_ID,
+  matchSettingsNamespace,
+  normalizeQuotaPillPlacement,
+  normalizeQuotaPillStyle,
 } from '../shared/rpc-contract.js'
 import type {
   AccountIdRequest,
@@ -18,8 +22,11 @@ import type {
   InstallCliResult,
   ListModelsRequest,
   ModelsResult,
+  QuotaPillPlacement,
+  QuotaPillStyle,
   QuotaSnapshot,
   ReadQuotaRequest,
+  SettingsNamespaceLike,
   StartLoginRequest,
   SubmitCallbackRequest,
 } from '../shared/rpc-contract.js'
@@ -90,6 +97,16 @@ export interface CurrentQuotaSnapshot extends QuotaSnapshot {
   readonly account?: ActiveAccountSummary
 }
 
+export interface QuotaPillSettings {
+  readonly placement: QuotaPillPlacement
+  readonly style: QuotaPillStyle
+}
+
+export const DEFAULT_QUOTA_PILL_SETTINGS: QuotaPillSettings = {
+  placement: 'input-right',
+  style: 'bars',
+}
+
 export interface AntigravityClientApi {
   /** 读取当前账号额度并广播给额度药丸。 */
   readCurrentQuota(req?: Omit<ReadQuotaRequest, 'accountId'>): Promise<CurrentQuotaSnapshot | null>
@@ -100,7 +117,11 @@ export interface AntigravityClientApi {
   /** 账号切换/登录/删除后通知药丸重新取数。 */
   notifyAccountChanged(): void
   subscribeAccountChanged(listener: () => void): () => void
-  /** Подписывается на события хоста (`llm/models-updated`) для live-синхронизации смены аккаунта. */
+  /** Текущие настройки расположения и вида плашки квоты (реактивно обновляются из настроек). */
+  getQuotaPillSettings?(): QuotaPillSettings
+  subscribeQuotaPillSettings?(listener: () => void): () => void
+  updateQuotaPillSettings?(next: Partial<QuotaPillSettings>): void
+  /** Подписывается на события хоста (`llm/models-updated`, `settings/document-updated`) для live-синхронизации. */
   connectHostSync(): () => void
 
   listModels(force?: boolean): Promise<ModelsResult>
@@ -160,8 +181,34 @@ function summarizeActiveAccount(accounts: readonly AccountView[], account: Accou
 export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityClientApi {
   const quotaListeners = new Set<(snapshot: CurrentQuotaSnapshot) => void>()
   const accountListeners = new Set<() => void>()
+  const pillSettingsListeners = new Set<() => void>()
+  let pillSettings: QuotaPillSettings = DEFAULT_QUOTA_PILL_SETTINGS
   let accountVersion = 0
   let lastKnownActiveAccountId: string | undefined
+
+  const applyPillSettings = (next: Partial<QuotaPillSettings>): void => {
+    const placement = next.placement !== undefined ? normalizeQuotaPillPlacement(next.placement) : pillSettings.placement
+    const style = next.style !== undefined ? normalizeQuotaPillStyle(next.style) : pillSettings.style
+    if (placement === pillSettings.placement && style === pillSettings.style) return
+    pillSettings = { placement, style }
+    for (const listener of pillSettingsListeners) listener()
+  }
+
+  const syncPillSettingsFromHost = async (): Promise<void> => {
+    if (typeof ctx.remote?.settings?.describe !== 'function') return
+    try {
+      const doc = unwrapEnvelope(await ctx.remote.settings.describe()) as { namespaces?: SettingsNamespaceLike[] }
+      const ns = matchSettingsNamespace(doc?.namespaces)
+      const val = ns?.value
+      if (!val) return
+      applyPillSettings({
+        placement: normalizeQuotaPillPlacement(val.quotaPillPlacement),
+        style: normalizeQuotaPillStyle(val.quotaPillStyle),
+      })
+    } catch {
+      // Игнорируем временный сбой чтения настроек плашки квоты
+    }
+  }
 
   const call = async <T>(
     invoke: (face: RawRemoteFace) => Promise<unknown> | undefined,
@@ -217,7 +264,18 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
       accountListeners.add(listener)
       return () => { accountListeners.delete(listener) }
     },
+    getQuotaPillSettings() {
+      return pillSettings
+    },
+    subscribeQuotaPillSettings(listener) {
+      pillSettingsListeners.add(listener)
+      return () => { pillSettingsListeners.delete(listener) }
+    },
+    updateQuotaPillSettings(next) {
+      applyPillSettings(next)
+    },
     connectHostSync() {
+      void syncPillSettingsFromHost()
       if (typeof ctx.remote?.$on !== 'function') return () => undefined
       let checking = false
       let rerun = false
@@ -244,13 +302,18 @@ export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityC
           checking = false
         }
       }
-      const off = ctx.remote.$on('llm/models-updated', (providerId) => {
+      const offModels = ctx.remote.$on('llm/models-updated', (providerId) => {
         if (providerId !== undefined && providerId !== PROVIDER_ID) return
         if (accountListeners.size === 0) return
         void sync()
       })
+      const offSettings = ctx.remote.$on('settings/document-updated', (ns) => {
+        if (ns && ns !== SETTINGS_ENTRY_ID && !ns.endsWith(`:${SETTINGS_ENTRY_ID}`)) return
+        void syncPillSettingsFromHost()
+      })
       return () => {
-        if (typeof off === 'function') off()
+        if (typeof offModels === 'function') offModels()
+        if (typeof offSettings === 'function') offSettings()
       }
     },
     listModels: (force = false) => call<ModelsResult>((face) => face.listModels?.({ force })),
