@@ -113,8 +113,11 @@ describe('宿主兼容性声明', () => {
       for (const version of ['0.2.1-alpha.4', '0.2.1-alpha.9', '0.2.1-alpha.10', '0.2.1', '0.2.2']) {
         expect(satisfies(version, range), `${name} 应满足 ${version}`).toBe(true)
       }
-      for (const version of ['0.3.0-0', '0.3.0', '1.0.0']) {
-        expect(satisfies(version, range), `${name} 不应满足 ${version}`).toBe(false)
+      for (const version of ['0.3.0-rc.1', '0.3.0', '0.3.1-alpha.1']) {
+        expect(satisfies(version, range), `${name}: ${version}`).toBe(true)
+      }
+      for (const version of ['0.3.0-alpha.1', '0.4.0-0', '1.0.0', '2.0.0-rc.1']) {
+        expect(satisfies(version, range), `${name}: ${version}`).toBe(true)
       }
     }
   })
@@ -123,7 +126,7 @@ describe('宿主兼容性声明', () => {
     for (const [name, range] of peers) {
       expect(range, `${name} 不应使用 || 枚举精确版本`).not.toMatch(/\|\|\s*\d/)
       expect(range).toMatch(/>=/)
-      expect(range).toMatch(/</)
+      expect(range).not.toContain('<')
     }
   })
 
@@ -155,7 +158,9 @@ describe('宿主兼容性声明', () => {
     for (const version of ['0.2.1-alpha.4', '0.2.2', '0.2.3-alpha.2']) {
       expect(satisfies(version, manifest.engines!.dsh!)).toBe(true)
     }
-    expect(satisfies('0.3.0', manifest.engines!.dsh!)).toBe(false)
+    expect(satisfies('0.3.0-rc.1', manifest.engines!.dsh!)).toBe(true)
+    expect(satisfies('0.4.0-alpha.1', manifest.engines!.dsh!)).toBe(true)
+    for (const [, range] of peers) expect(range).toBe(manifest.engines!.dsh)
 
     expect(manifest.icon).toBe('./icon.svg')
     expect(manifest.exports?.['./icon']).toBe('./icon.svg')

@@ -157,6 +157,33 @@ describe('AntigravityRemoteService & plugin composition root', () => {
     }
   })
 
+  it('сообщает о недостающих методах до регистрации моделей', () => {
+    const ctx = { llm: {}, subprocess: { spawn: true } } as unknown as Context
+    expect(() => apply(ctx)).toThrow(/llm\.registerAdapter.*subprocess\.spawn/)
+  })
+
+  it('сохраняет текстовые модели при изменении API вложений и настроек', async () => {
+    const cleanup: Array<() => unknown> = []
+    const registerAdapter = vi.fn((_ids: string[], _adapter: { listModels(id: string): Promise<unknown> }) => vi.fn())
+    const ctx = {
+      llm: { registerAdapter }, subprocess: { spawn: vi.fn() }, attachments: {},
+      get: () => ({}), on: vi.fn(), plugin: vi.fn(), logger: { warn: vi.fn() },
+      inject: (deps: string[], fn: (scope: unknown) => void) => {
+        if (deps.includes('attachments') || deps.includes('settings')) fn(ctx)
+      },
+      effect: (fn: () => Generator<() => unknown>) => cleanup.push(...fn()),
+    } as unknown as Context
+    try {
+      apply(ctx)
+      const adapter = registerAdapter.mock.calls[0]![1]
+      expect(await adapter.listModels('antigravity-acp')).toBeInstanceOf(Array)
+      expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining('attachments.readImage'))
+      expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining('settings.configure'))
+    } finally {
+      for (const release of cleanup.reverse()) await release()
+    }
+  })
+
   it('registers host Typert contribution and wires apply() cleanly', async () => {
     const registeredContributions: unknown[] = []
     const cleanups: Array<() => void | Promise<void>> = []

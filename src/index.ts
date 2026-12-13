@@ -71,7 +71,24 @@ export async function openOAuthBrowser(
   }
 }
 
+// Проверяем используемые методы до создания хранилищ и запуска ACP, независимо от версии DSH.
+function checkHostApi(ctx: Context): void {
+  const methods = {
+    'llm.registerAdapter': ctx.llm?.registerAdapter,
+    'subprocess.spawn': ctx.subprocess?.spawn,
+    'ctx.effect': ctx.effect,
+    'ctx.on': ctx.on,
+    'ctx.get': ctx.get,
+    'ctx.inject': ctx.inject,
+    'ctx.plugin': ctx.plugin,
+  }
+  const missing = Object.entries(methods).filter(([, method]) => typeof method !== 'function').map(([key]) => key)
+  if (missing.length) throw new Error(`Antigravity ACP: в API DSH отсутствуют методы: ${missing.join(', ')}`)
+}
+
+// Подключает адаптер и доступные дополнительные сервисы DSH.
 export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): void {
+  checkHostApi(ctx)
   const config = liveHostConfig(rawConfig)
   const cacheDir = resolveCacheDir()
   const acpVersion = config.acpVersion ?? DEFAULT_ACP_SERVER_VERSION
@@ -234,6 +251,10 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   // 弱依赖附件服务：动态感知图像输入能力。
   ctx.inject(['attachments'], (scope) => {
     const store = scope.attachments
+    if (typeof store?.readImage !== 'function') {
+      log.warn('antigravity-acp: нет attachments.readImage, изображения отключены')
+      return
+    }
     attachmentStore = store
     notifyCatalogChanged()
     scope.effect(() => () => {
@@ -350,6 +371,10 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   ctx.inject(['settings'], (settingsCtx) => {
     const settings = settingsCtx.get('settings') as {
       configure: (opts: { auto: boolean }, fiber: unknown) => () => void
+    }
+    if (typeof settings?.configure !== 'function') {
+      log.warn('antigravity-acp: нет settings.configure, оставлена стандартная форма настроек')
+      return
     }
     settingsCtx.effect(() => settings.configure({ auto: false }, ctx.fiber), 'antigravity-acp: custom settings card')
   })

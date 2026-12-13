@@ -1,6 +1,6 @@
 {
   "name": "@devos-dsh/dsh-antigravity-acp-ru",
-  "version": "1.2.12",
+  "version": "1.2.13",
   "description": "Официальный агент Google Antigravity через ACP для DeepSeek Harness: сессии, модели и инструменты DSH. Русский интерфейс.",
   "displayName": "Antigravity ACP",
   "keywords": [
@@ -35,7 +35,7 @@
   },
   "engines": {
     "node": ">=22.19",
-    "dsh": ">=0.2.0-rc.1 <0.2.1-0 || >=0.2.1-0 <0.3.0-0"
+    "dsh": ">=0.0.0-0"
   },
   "dsh": {
     "bundle": {
@@ -67,9 +67,9 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.0.4 <5",
-    "@deepseek-ai/dsh-llm": ">=0.2.0-rc.1 <0.2.1-0 || >=0.2.1-0 <0.3.0-0",
-    "@deepseek-ai/dsh-subprocess": ">=0.2.0-rc.1 <0.2.1-0 || >=0.2.1-0 <0.3.0-0",
-    "@deepseek-ai/dsh-typert-protocol": ">=0.2.0-rc.1 <0.2.1-0 || >=0.2.1-0 <0.3.0-0"
+    "@deepseek-ai/dsh-llm": ">=0.0.0-0",
+    "@deepseek-ai/dsh-subprocess": ">=0.0.0-0",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.0.0-0"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.4.0",
