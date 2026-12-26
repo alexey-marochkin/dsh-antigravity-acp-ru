@@ -7,6 +7,7 @@
  * - 思考档位不在 agent 声明选项内时直接抛 `AGY_EFFORT_UNSUPPORTED`（绝不静默收敛）。
  */
 import { LlmError } from '@deepseek-ai/dsh-llm'
+import { agyError } from '../runtime/llm-error.js'
 import type {
   SessionConfigOption,
   SessionConfigSelect,
@@ -114,11 +115,11 @@ export async function applySessionSelection(input: {
   let latestOptions = input.configOptions ?? undefined
   const modelSelector = findModelSelector(latestOptions)
   if (!modelSelector) {
-    throw new LlmError('Сессия ACP не объявила селектор конфигурации model — невозможно выбрать модель', AGY_ROUTING_ERROR.NO_MODEL_SELECTOR)
+    throw agyError('Сессия ACP не объявила селектор конфигурации model — невозможно выбрать модель', AGY_ROUTING_ERROR.NO_MODEL_SELECTOR)
   }
 
   if (!modelSelector.options.some(opt => opt.value === input.model)) {
-    throw new LlmError(`Модель «${input.model}» недоступна в этой сессии ACP. Выберите другую модель в этом же чате.`, AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH)
+    throw agyError(`Модель «${input.model}» недоступна в этой сессии ACP. Выберите другую модель в этом же чате.`, AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH)
   }
 
   // 1. Выбор модели (пропускаем лишний запрос, если текущее значение уже совпадает).
@@ -133,7 +134,7 @@ export async function applySessionSelection(input: {
     }
     const confirmed = findModelSelector(latestOptions)?.currentValue
     if (confirmed !== input.model) {
-      throw new LlmError(
+      throw agyError(
         `ACP не подтвердил модель «${input.model}». Выберите другую модель в этом же чате.`,
         AGY_ROUTING_ERROR.MODEL_SELECTION_MISMATCH,
       )
@@ -145,14 +146,14 @@ export async function applySessionSelection(input: {
   if (requestedEffort !== undefined) {
     const thoughtSelector = findThoughtLevelSelector(latestOptions)
     if (!thoughtSelector || thoughtSelector.options.length === 0) {
-      throw new LlmError(
+      throw agyError(
         `Текущая модель или агент ACP не объявили канал thought_level — невозможно применить уровень рассуждений ${requestedEffort}`,
         AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
       )
     }
     const allowed = thoughtSelector.options.map((opt) => opt.value)
     if (!allowed.includes(requestedEffort)) {
-      throw new LlmError(
+      throw agyError(
         `Агент не объявил уровень рассуждений ${requestedEffort} (доступно: ${allowed.join(' / ')}). Выберите один из доступных уровней.`,
         AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED,
       )
@@ -167,7 +168,7 @@ export async function applySessionSelection(input: {
         input.onConfigOptions?.(latestOptions)
       }
       if (findThoughtLevelSelector(resp.configOptions)?.currentValue !== requestedEffort) {
-        throw new LlmError(`ACP не подтвердил уровень рассуждений «${requestedEffort}».`, AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED)
+        throw agyError(`ACP не подтвердил уровень рассуждений «${requestedEffort}».`, AGY_ROUTING_ERROR.EFFORT_UNSUPPORTED)
       }
     }
   }

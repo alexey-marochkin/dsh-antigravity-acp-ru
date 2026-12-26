@@ -10,9 +10,10 @@
  * - `unrecoverable`：系统提示变化、历史不合法或映射缺失，直接报 `AGY_SESSION_UNRECOVERABLE`。
  */
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
-import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { AgentLink } from '../protocol/agent-link.js'
 import {
+  type AcpRequest,
   hasCompactionCheckpoint,
   incrementalMessages,
   isTurnTriggerUserMessage,
@@ -88,7 +89,7 @@ export interface EvaluatedRecord {
  */
 export function evaluateRecordContinuity(
   record: EvaluatedRecord,
-  options: GenerateOptions,
+  options: AcpRequest,
   cwd: string,
   currentAccountId?: string,
 ): { ok: true; needsConfigUpdate: boolean } | { ok: false; kind: 'reset-fresh' | 'unrecoverable'; deleteReason: SessionDeleteReason; reason: string } {
@@ -132,6 +133,9 @@ export function evaluateRecordContinuity(
     return { ok: false, kind: 'reset-fresh', deleteReason: DROP.prefixChanged, reason: 'Префикс истории изменился (например, после сжатия контекста); запускаем новую сессию' }
   }
   const fresh = options.messages.slice(record.sentCount)
+  if (hasCompactionCheckpoint(fresh)) {
+    return { ok: false, kind: 'reset-fresh', deleteReason: DROP.compacted, reason: 'Поступила новая контрольная точка DSH; запускаем сессию с её историей' }
+  }
   if (record.cancelled !== true && !outputMatches(fresh, record.outputHash)) {
     if (looksLikeInterruptedTurn(fresh, record.outputHash)) {
       return { ok: false, kind: 'reset-fresh', deleteReason: DROP.interrupted, reason: `Предыдущий ход, вероятно, оборвался (привязка остановилась на sent=${record.sentCount}); запускаем новую сессию` }
@@ -190,7 +194,7 @@ export class SessionCoordinator {
    */
   async decide(input: {
     key: string
-    options: GenerateOptions
+    options: AcpRequest
     hasPriorHistory: boolean
     isSeededSession?: boolean
     /** 最近一条 assistant 回复明确来自其它 provider（见 `lastAssistantFromOtherProvider`）。 */
@@ -247,14 +251,6 @@ export class SessionCoordinator {
           log?.info(
             `antigravity-acp: каталог инструментов изменился (${live.toolsDigest.slice(0, 8)} → ${currentTools.slice(0, 8)}); `
             + 'в этом ходе используется прежняя сессия ACP, новые инструменты станут доступны со следующей новой сессии',
-          )
-        }
-        const currentSystem = systemMessagesDigest(options.messages)
-        if (live.systemDigest !== undefined && live.systemDigest !== currentSystem) {
-          live.systemDigest = currentSystem
-          log?.info(
-            'antigravity-acp: системные сообщения обновились; в этом ходе используется прежняя сессия ACP, '
-            + 'новые системные инструкции вступят в силу со следующей новой сессии',
           )
         }
         return { kind: 'reuse', live, needsConfigUpdate: check.needsConfigUpdate }
@@ -318,7 +314,7 @@ export class SessionCoordinator {
     key: string
     sessionId: string
     link: AgentLink
-    options: GenerateOptions
+    options: AcpRequest
     systemViaMeta: boolean
     configOptions?: readonly SessionConfigOption[]
     accountId?: string
@@ -398,7 +394,7 @@ export class SessionCoordinator {
   /** 原位 `session/set_config_option` 切换模型或思考档位成功后，同步内存句柄的路由指纹与配置快照。 */
   updateLiveRoute(
     live: LiveSession,
-    options: GenerateOptions,
+    options: AcpRequest,
     configOptions?: readonly SessionConfigOption[],
   ): void {
     live.route = routeFingerprint(options)
@@ -413,7 +409,7 @@ export class SessionCoordinator {
    * 相比直接删条目：既保证进程崩溃/重启或取消宽限超时后绝不复用在途脏会话，
    * 又保留「该会话确实存在过且是在途中断」的证据，下一轮可安全 `reset-fresh` 而不是误报无映射。
    */
-  async markInFlightBeforePrompt(live: LiveSession, messages?: GenerateOptions['messages']): Promise<void> {
+  async markInFlightBeforePrompt(live: LiveSession, messages?: AcpRequest['messages']): Promise<void> {
     if (!this.#store) return
     await this.#store.setCritical(live.key, {
       sessionId: live.sessionId,
@@ -435,7 +431,7 @@ export class SessionCoordinator {
   /** 回合完成、取消或干净失败后推进已发送游标并落盘；异常/不可复用失败时丢弃映射。 */
   advance(
     live: LiveSession,
-    options: GenerateOptions,
+    options: AcpRequest,
     emitted: readonly ContentBlock[],
     promptSettled: boolean,
     outcome: TurnDeliveryOutcome,

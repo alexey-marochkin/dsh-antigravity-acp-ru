@@ -2,7 +2,7 @@
  * 单个 ACP prompt 回合状态机：session/update → DSH StreamChunk、
  * MCP 工具 park 聚合、权限路由、用量对账与上游错误通告拦截。
  */
-import { ToolCallId } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, ToolCallId, isContextWindowExceededError } from '@deepseek-ai/dsh-llm'
 import type { LlmFailure, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type {
   ConfigOptionUpdate,
@@ -22,7 +22,8 @@ import { BRIDGE_MCP_SERVER_NAME } from '../bridge/mcp-bridge.js'
 import { describePermissionRequest, parsePermissionHandoff } from './permission.js'
 import type { PermissionDiagnostic } from './permission.js'
 import { inspectToolArguments, safeKeyNames } from './tool-args.js'
-import { TurnUsageAccounting } from './usage-accounting.js'
+import { normalizeAcpUsage } from './usage-accounting.js'
+import { redactSensitiveText } from '../runtime/redact.js'
 
 export const AGY_TURN_ERROR = {
   PERMISSION_DENIED: 'AGY_PERMISSION_DENIED',
@@ -78,7 +79,6 @@ export class PromptTurn {
   #waiters: Array<() => void> = []
   readonly #parked: BridgeParkedCall[] = []
   #settledWaiters: Array<() => void> = []
-  readonly #usage = new TurnUsageAccounting()
   #nextIndex = 0
   #open: OpenBlock | undefined
   #producerDone = false
@@ -136,7 +136,6 @@ export class PromptTurn {
       const update = notification.update as { size?: number; used?: number }
       if (typeof update.used === 'number' && Number.isFinite(update.used) && update.used > 0) {
         this.#reportedUsage = true
-        this.#usage.noteObservedUsed(update.used)
       }
       this.#callbacks.onUsageUpdate?.(update.size, update.used)
       return
@@ -306,7 +305,7 @@ export class PromptTurn {
     if (this.#parkTimer) clearTimeout(this.#parkTimer)
     this.#parkTimer = setTimeout(() => {
       this.#parkTimer = undefined
-      this.finishRound(this.#usage.emitIntermediateStep())
+      this.finishRound()
     }, this.#parkSettleMs)
   }
 
@@ -346,6 +345,10 @@ export class PromptTurn {
       this.#finishWith(response)
     } catch (error) {
       this.#markPromptSettled()
+      if (isContextOverflowError(error)) {
+        this.#fail(contextOverflowFailure(), true)
+        return
+      }
       const cleanQuotaError = isQuotaExhaustedError(error)
         && !this.#roundToolCallSeen
         && !this.#roundReasoningSeen
@@ -353,7 +356,7 @@ export class PromptTurn {
       if (cleanQuotaError) this.#quotaExhausted = true
       this.#fail({
         code: readErrorCode(error),
-        message: error instanceof Error ? error.message : String(error),
+        message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
       }, cleanQuotaError)
     }
   }
@@ -389,6 +392,10 @@ export class PromptTurn {
     }
     if (response.stopReason === 'end_turn') {
       const text = this.#roundTextParts.join('')
+      if (!this.#roundToolCallSeen && !this.#roundReasoningSeen && isContextOverflowNotice(text)) {
+        this.#fail(contextOverflowFailure(), true)
+        return
+      }
       const notice = describeUpstreamErrorNotice(text, this.#roundToolCallSeen)
       if (notice !== undefined) {
         // Повтор безопасен только для точного уведомления без признаков генерации или запроса инструментов.
@@ -396,11 +403,13 @@ export class PromptTurn {
           && !this.#reportedUsage && response.usage == null
           && this.#permissionIds.size === 0 && !this.#toolCallSeen && this.#nativeRefusals === 0
         this.#quotaExhausted = isQuotaExhaustedNotice(text) && !this.#roundReasoningSeen
-        this.#fail({ code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE, message: notice }, true)
+        this.#fail({ code: AGY_TURN_ERROR.UPSTREAM_ERROR_NOTICE, message: redactSensitiveText(notice) }, true)
         return
       }
     }
-    this.finishRound(this.#usage.reconcileFinalStep(response.usage ?? undefined))
+    // У ACP итоговая статистика охватывает все шаги prompt. При нескольких шагах нельзя
+    // выдавать её за счётчики последнего запроса или подменять значением usage_update.used.
+    this.finishRound(this.#parked.length || this.#toolCallSeen ? undefined : normalizeAcpUsage(response.usage))
   }
 
   #mapStopReason(stopReason: StopReason): LlmFailure | undefined {
@@ -531,6 +540,48 @@ export class PromptTurn {
 
 const UPSTREAM_STATUS_NOTICE_RE = /^\s*⚠\s+([A-Z][A-Z0-9_]*)\s+\(code\s+(\d{3})\)\s*:\s*([^\n]*?)\s*$/
 const QUOTA_EXHAUSTED_STATUSES = new Set(['RESOURCE_EXHAUSTED', 'QUOTA_EXHAUSTED', 'RATE_LIMIT_EXCEEDED'])
+
+// В дополнение к DSH распознаём явный лимит входа Gemini и численный отказ Claude.
+function exceedsContext(detail: string): boolean {
+  return isContextWindowExceededError(detail)
+    || /\binput token count\s*(?:\([\d,]+\))?\s*exceeds the maximum number of tokens allowed\b/i.test(detail)
+    || /\bprompt is too long:\s*[\d,]+ tokens?\s*>\s*[\d,]+ maximum\b/i.test(detail)
+}
+
+// Анализируем только служебные ошибки, а не произвольный текст ответа или исходный промпт.
+function isContextOverflowNotice(text: string): boolean {
+  const notice = UPSTREAM_STATUS_NOTICE_RE.exec(text)
+  if (notice) return notice[2] !== '429' && exceedsContext(`${notice[1]} ${notice[3]}`)
+  return /^\s*Agent execution error:\s*[^\n]+\s*$/i.test(text) && exceedsContext(text)
+}
+
+// Не превращаем сбой авторизации, тайм-аут или 429 в сигнал для повторного сжатия.
+export function isContextOverflowError(error: unknown): boolean {
+  if (error instanceof AgentLinkError) {
+    if (error.code !== AGY_LINK_ERROR.AGENT_REFUSED || error.jsonRpc?.code === -32000 || error.jsonRpc?.code === 429) return false
+    if (error.jsonRpc) {
+      const { message, data } = error.jsonRpc
+      if (exceedsContext(message)) return true
+      if (typeof data === 'string') return exceedsContext(data)
+      if (data && typeof data === 'object') {
+        const detail = 'error' in data ? data.error : data
+        if (typeof detail === 'string') return exceedsContext(detail)
+        if (detail && typeof detail === 'object') {
+          const fields = detail as Record<string, unknown>
+          return [fields.code, fields.type, fields.message, fields.status].some(v => typeof v === 'string' && exceedsContext(v))
+        }
+      }
+      return false
+    }
+  }
+  return error instanceof Error && (readErrorCode(error) === CONTEXT_WINDOW_EXCEEDED_CODE || exceedsContext(error.message))
+}
+
+// Машинный код включает штатное восстановление DSH, а текст не содержит фрагментов запроса.
+export function contextOverflowFailure(): LlmFailure {
+  return { code: CONTEXT_WINDOW_EXCEEDED_CODE, message: 'Запрос превышает доступное окно контекста модели Antigravity ACP.' }
+}
+
 const QUOTA_EXHAUSTED_ERROR_RE = /\bRESOURCE_EXHAUSTED\b|\bQUOTA_EXHAUSTED\b|\bRATE_LIMIT_EXCEEDED\b|\b(?:http|status|code)\s*[:=]?\s*429\b|\b429\b[^\n]{0,80}(?:too many requests|resource_exhausted|quota|rate.?limit)|(?:quota|usage\s+limit|rate.?limit)[^\n]{0,80}(?:reached|exceeded|exhausted)/i
 
 /**

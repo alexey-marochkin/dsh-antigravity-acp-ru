@@ -2,13 +2,14 @@
  * DSH 请求消息、图像附件与工具结果 → ACP prompt / MCP tool result 序列化。
  * 合并原 prompt-transcript.ts 与 image-content.ts。
  */
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock as DshContentBlock, ImageBlock, RequestMessage, ToolSchema } from '@deepseek-ai/dsh-llm'
 import type { ImageAttachmentRef, StoredImageAttachment } from '@deepseek-ai/dsh-attachment'
 import type { ContentBlock, TextContent } from '@agentclientprotocol/sdk'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { withAbort } from '../runtime/abort.js'
-import { isAmbientStepContext, isTurnTriggerUserMessage } from './session-reuse.js'
+import { agyError } from '../runtime/llm-error.js'
+import { ambientStepContextKind, isAmbientStepContext, isTurnTriggerUserMessage, messageSourceForm, messageSourceKind } from './session-reuse.js'
 import { renderToolSignatures } from './tool-args.js'
 
 const MESSAGE_OPEN_PREFIX = '<dsh-message role="'
@@ -160,10 +161,10 @@ function buildHeaderBlocks(system: string | undefined, tools: readonly ToolSchem
 }
 
 async function imageContent(block: ImageBlock, options: ImageContentOptions): Promise<ContentBlock> {
-  if (options.signal?.aborted) throw new LlmError('Чтение изображения отменено', 'AGY_ABORTED')
+  if (options.signal?.aborted) throw agyError('Чтение изображения отменено', 'AGY_ABORTED')
   if (block.offloaded) return textBlock('[Это изображение выгружено DSH; пиксели изображения в этот раз не отправлены.]')
   if (!options.supported || !options.readImage) {
-    throw new LlmError('Текущее соединение ACP или сервис вложений DSH не поддерживают чтение изображений; подключите ACP-сервис с поддержкой изображений и повторите попытку', 'AGY_IMAGE_UNAVAILABLE')
+    throw agyError('Текущее соединение ACP или сервис вложений DSH не поддерживают чтение изображений; подключите ACP-сервис с поддержкой изображений и повторите попытку', 'AGY_IMAGE_UNAVAILABLE')
   }
   const stored = await withAbort(options.readImage(block.attachment, options.signal), options.signal, 'Чтение изображения отменено')
   if (
@@ -174,7 +175,7 @@ async function imageContent(block: ImageBlock, options: ImageContentOptions): Pr
     || stored.data.byteLength === 0
     || !['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(stored.ref.mediaType)
   ) {
-    throw new LlmError('Результат чтения вложения DSH не соответствует ссылке на изображение; отправка остановлена', 'AGY_INVALID_IMAGE')
+    throw agyError('Результат чтения вложения DSH не соответствует ссылке на изображение; отправка остановлена', 'AGY_INVALID_IMAGE')
   }
   return { type: 'image', mimeType: stored.ref.mediaType, data: Buffer.from(stored.data).toString('base64') }
 }
@@ -185,11 +186,11 @@ async function appendMessageContent(
   options: ImageContentOptions,
 ): Promise<void> {
   for (const message of messages) {
-    if (options.signal?.aborted) throw new LlmError('Чтение изображения отменено', 'AGY_ABORTED')
+    if (options.signal?.aborted) throw agyError('Чтение изображения отменено', 'AGY_ABORTED')
     content.push(textBlock(encodeMessage(message)))
     for (const block of message.content) {
       if (block.type === 'image') content.push(await imageContent(block, options))
-      else if (block.type === 'file') throw new LlmError('Ссылка на файл должна быть предварительно преобразована DSH в читаемый текст', 'AGY_UNSUPPORTED_CONTENT')
+      else if (block.type === 'file') throw agyError('Ссылка на файл должна быть предварительно преобразована DSH в читаемый текст', 'AGY_UNSUPPORTED_CONTENT')
     }
   }
 }
@@ -223,6 +224,107 @@ export interface FullPromptOptions extends ImageContentOptions {
 
 function utf8Bytes(text: string): number {
   return Buffer.byteLength(text, 'utf8')
+}
+
+// Вход ACP ограничен по байтам текста, независимо от объявленного моделью окна в токенах.
+function requireBudget(bytes: number, budget: number): void {
+  if (bytes > budget) throw new LlmError(
+    `Контекст не помещается в запрос Antigravity ACP: ${bytes} байт UTF-8 при лимите ${budget}. Сократите порцию и повторите запрос.`,
+    CONTEXT_WINDOW_EXCEEDED_CODE,
+  )
+}
+
+// Не добавляем правила инструментов и дублирующий dsh-current-request. Одиночный готовый промпт
+// передаётся буквально; в штатном запросе DSH последнее задание идёт после истории ровно один раз.
+export async function buildCompactionPrompt(
+  system: string | undefined, messages: readonly RequestMessage[], options: ImageContentOptions,
+): Promise<ContentBlock[]> {
+  const content = system ? [textBlock(`${SYSTEM_OPEN}${system}${SYSTEM_CLOSE}`)] : []
+  const last = messages.at(-1)
+  const instruction = last?.role === 'user' && last.content.length === 1 && last.content[0]?.type === 'text'
+    ? last.content[0].text : undefined
+  const history = instruction === undefined ? messages : messages.slice(0, -1)
+  let bytes = utf8Bytes(instruction ?? '') + textBytes(content)
+  requireBudget(bytes, FULL_PROMPT_BYTE_BUDGET)
+  for (const message of history) {
+    bytes += utf8Bytes(encodeMessage(message))
+    requireBudget(bytes, FULL_PROMPT_BYTE_BUDGET)
+  }
+  await appendMessageContent(content, history, options)
+  if (instruction !== undefined) content.push(textBlock(instruction))
+  requireBudget(textBytes(content), FULL_PROMPT_BYTE_BUDGET)
+  return content
+}
+
+// Считаем фактические текстовые блоки, включая замены выгруженных изображений, но не пиксели.
+function textBytes(content: readonly ContentBlock[]): number {
+  return content.reduce((sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
+}
+
+// Для длинного холодного реплея берём последнюю версию каждой именованной секции DSH 0.3.
+// Уведомления о замене не нужны новой сессии. Неатрибутированные правила сохраняем до явного reset.
+function activeSystemMessages(messages: readonly RequestMessage[]): RequestMessage[] {
+  const active = new Map<string, { order: number; text: string }>()
+  const legacy: RequestMessage[] = []
+  let head: Extract<RequestMessage, { role: 'system' }> | undefined
+  for (const message of messages) {
+    if (message.role !== 'system') continue
+    const source = message.source
+    if (source?.reset) {
+      active.clear()
+      legacy.length = 0
+    }
+    if (!source?.sections) {
+      legacy.push(message)
+      continue
+    }
+    head = message
+    for (const section of source.sections) {
+      if (section.state === 'retired') active.delete(section.name)
+      else {
+        const block = message.content[section.contentIndex]
+        if (block?.type !== 'text') throw new LlmError('Повреждён индекс системной секции DSH.', 'INVALID_REQUEST')
+        active.set(section.name, { order: section.order, text: block.text })
+      }
+    }
+  }
+  if (!head) return [...messages]
+  const content = [...active].sort(([a, x], [b, y]) => x.order - y.order || (a < b ? -1 : a > b ? 1 : 0))
+    .map(([, section]) => ({ type: 'text' as const, text: section.text }))
+  if (content.length > 0) legacy.push({ ...head, content, source: { kind: 'system-prompt' as const } })
+  return [...legacy, ...messages.filter(message => message.role !== 'system')]
+}
+
+// Резюме и инструкции нельзя терять. Для изменяемых служебных слотов нужен только последний снимок.
+function protectedReplayMessages(messages: readonly RequestMessage[]): Set<RequestMessage> {
+  const keep = new Set<RequestMessage>()
+  const seen = new Set<string>()
+  let hasUser = false
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]!
+    const kind = messageSourceKind(message)
+    if (message.role === 'system' || message.role === 'developer' || kind === 'compact-checkpoint'
+      || kind === 'agent-instructions' || messageSourceForm(message) === 'instructions') {
+      keep.add(message)
+    } else if (message.role === 'user' && (kind === 'user' || kind === undefined)) {
+      if (!hasUser) keep.add(message)
+      hasUser = true
+    } else {
+      const slot = ambientStepContextKind(message)
+      if (slot !== undefined && !seen.has(slot)) {
+        keep.add(message)
+        seen.add(slot)
+      }
+    }
+  }
+  return keep
+}
+
+// Повторяем только актуальные служебные слоты: предыдущие реплики и уже известные резюме не дублируем.
+export function refreshedContext(messages: readonly RequestMessage[]): RequestMessage[] {
+  const context = activeSystemMessages(messages.filter(m => isAmbientStepContext(m) && messageSourceKind(m) !== 'compact-checkpoint'))
+  const keep = protectedReplayMessages(context)
+  return context.filter(message => keep.has(message))
 }
 
 function sliceUtf8Head(text: string, maxBytes: number): string {
@@ -367,7 +469,7 @@ function droppedMarker(count: number, inTurn = false): RequestMessage {
 /**
  * Подбирает и сжимает сообщения для холодного реплея строго в пределах бюджета байтов:
  * 1. Заменяет результаты инструментов до текущего запроса на явный маркер пропуска;
- * 2. Отбрасывает старые не-system сообщения до текущего запроса с одним маркером пропуска;
+ * 2. Отбрасывает старые незащищённые сообщения до текущего запроса с одним маркером пропуска;
  * 3. Заменяет более ранние результаты инструментов текущего хода (кроме последнего);
  * 4. Сжимает аргументы вызовов инструментов (tool-call) в сообщениях assistant текущего хода;
  * 5. При сохраняющемся переполнении сжимает длинные блоки reasoning/text в assistant текущего хода;
@@ -379,7 +481,7 @@ export function fitMessagesToBudget(
   fixedBytes: number,
   budget: number,
 ): { messages: RequestMessage[]; report: FullPromptBudgetReport } {
-  const sizes = messages.map((message) => utf8Bytes(encodeMessage(message)))
+  let sizes = messages.map((message) => utf8Bytes(encodeMessage(message)))
   const originalBytes = fixedBytes + sizes.reduce((sum, size) => sum + size, 0)
   const report: FullPromptBudgetReport = {
     originalBytes,
@@ -390,13 +492,16 @@ export function fitMessagesToBudget(
   }
   if (!Number.isFinite(budget) || originalBytes <= budget) return { messages: [...messages], report }
 
+  messages = activeSystemMessages(messages)
+  sizes = messages.map(message => utf8Bytes(encodeMessage(message)))
+  const keep = protectedReplayMessages(messages)
   const latest = latestUserRequest(messages)
   const latestIndex = latest ? messages.lastIndexOf(latest) : messages.length
   const working: (RequestMessage | undefined)[] = [...messages]
   const workingSizes = [...sizes]
-  let total = originalBytes
-  const priorMarkerBytes = utf8Bytes(encodeMessage(droppedMarker(9999, false)))
-  const inTurnMarkerBytes = utf8Bytes(encodeMessage(droppedMarker(9999, true)))
+  let total = fixedBytes + sizes.reduce((sum, size) => sum + size, 0)
+  const priorMarkerBytes = utf8Bytes(encodeMessage(droppedMarker(messages.length, false)))
+  const inTurnMarkerBytes = utf8Bytes(encodeMessage(droppedMarker(messages.length, true)))
 
   const applyReplacement = (index: number, replaced: RequestMessage): boolean => {
     const size = utf8Bytes(encodeMessage(replaced))
@@ -435,14 +540,17 @@ export function fitMessagesToBudget(
   // Шаг 1: элиминация результатов инструментов до текущего запроса.
   for (let index = 0; index < latestIndex && total > budget; index += 1) elideTool(index)
 
-  // Шаг 2: отбрасывание не-system сообщений до текущего запроса.
+  // Шаг 2: старые вопросы убираем только после прочих незащищённых сообщений.
   let droppedPrior = 0
-  for (let index = 0; index < latestIndex && total + (droppedPrior > 0 ? priorMarkerBytes : 0) > budget; index += 1) {
-    const message = working[index]
-    if (!message || message.role === 'system') continue
-    total -= workingSizes[index] ?? 0
-    working[index] = undefined
-    droppedPrior += 1
+  for (const allowQuestions of [false, true]) {
+    for (let index = 0; index < latestIndex && total + (droppedPrior > 0 ? priorMarkerBytes : 0) > budget; index += 1) {
+      const message = working[index]
+      if (!message || keep.has(message)) continue
+      if (!allowQuestions && message.role === 'user' && (messageSourceKind(message) ?? 'user') === 'user') continue
+      total -= workingSizes[index] ?? 0
+      working[index] = undefined
+      droppedPrior += 1
+    }
   }
   if (droppedPrior > 0) total += priorMarkerBytes
 
@@ -490,7 +598,7 @@ export function fitMessagesToBudget(
     index += 1
   ) {
     const message = working[index]
-    if (!message || message.role === 'system') continue
+    if (!message || keep.has(message)) continue
     total -= workingSizes[index] ?? 0
     working[index] = undefined
     droppedInTurn += 1
@@ -518,6 +626,7 @@ export function fitMessagesToBudget(
   }
   report.droppedMessages = droppedPrior + droppedInTurn
   report.finalBytes = fixedBytes + result.reduce((sum, message) => sum + utf8Bytes(encodeMessage(message)), 0)
+  requireBudget(report.finalBytes, budget)
   return { messages: result, report }
 }
 
@@ -532,9 +641,13 @@ export async function buildFullPrompt(
     content.push(textBlock(`${HISTORY_OPEN}${HISTORY_NOTICE_TEXT}${HISTORY_CLOSE}`))
   }
   const current = currentRequestBlock(messages)
-  const fixedBytes = [...content, ...(current ? [current] : [])]
-    .reduce((sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
-  const fitted = fitMessagesToBudget(messages, fixedBytes, options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET)
+  const fixedBytes = textBytes(current ? [...content, current] : content)
+  const budget = options.byteBudget ?? FULL_PROMPT_BYTE_BUDGET
+  const fitted = fitMessagesToBudget(messages, fixedBytes, budget)
+  await appendMessageContent(content, fitted.messages, options)
+  if (current) content.push(current)
+  fitted.report.finalBytes = textBytes(content)
+  requireBudget(fitted.report.finalBytes, budget)
   if (
     fitted.report.elidedToolResults > 0
     || fitted.report.elidedToolCalls > 0
@@ -543,8 +656,6 @@ export async function buildFullPrompt(
   ) {
     options.onBudget?.(fitted.report)
   }
-  await appendMessageContent(content, fitted.messages, options)
-  if (current) content.push(current)
   return content
 }
 
@@ -554,6 +665,7 @@ export async function buildDeltaPrompt(
 ): Promise<ContentBlock[]> {
   const content: ContentBlock[] = []
   await appendMessageContent(content, messages, options)
+  requireBudget(textBytes(content), FULL_PROMPT_BYTE_BUDGET)
   return content
 }
 
@@ -563,7 +675,7 @@ export async function buildToolResultContent(
 ): Promise<CallToolResult['content']> {
   const content: CallToolResult['content'] = []
   for (const block of blocks) {
-    if (options.signal?.aborted) throw new LlmError('Чтение изображения отменено', 'AGY_ABORTED')
+    if (options.signal?.aborted) throw agyError('Чтение изображения отменено', 'AGY_ABORTED')
     if (block.type === 'image') {
       const image = await imageContent(block, options)
       if (image.type === 'image') content.push({ type: 'image', data: image.data, mimeType: image.mimeType })
@@ -571,7 +683,7 @@ export async function buildToolResultContent(
     } else if (block.type === 'text') {
       content.push({ type: 'text', text: block.text })
     } else {
-      throw new LlmError(`Результат инструмента содержит неподдерживаемый тип содержимого: ${block.type}`, 'AGY_UNSUPPORTED_CONTENT')
+      throw agyError(`Результат инструмента содержит неподдерживаемый тип содержимого: ${block.type}`, 'AGY_UNSUPPORTED_CONTENT')
     }
   }
   return content

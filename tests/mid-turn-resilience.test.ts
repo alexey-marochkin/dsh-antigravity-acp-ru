@@ -160,7 +160,7 @@ function createHarness(
         },
         idx,
       )
-      return { stopReason: 'end_turn' as const }
+      return { stopReason: 'end_turn' as const, usage: { inputTokens: 25_000, outputTokens: 320, totalTokens: 25_320 } }
     },
   }
 
@@ -182,11 +182,13 @@ function createHarness(
 
   const run = async (target: AntigravityAcpAdapter, opts: GenerateOptions) => {
     const blocks: ContentBlock[] = []
+    const usages: number[] = []
     let finishKind = ''
     let failureCode = ''
     let failureMessage = ''
     for await (const chunk of target.stream(opts)) {
       if (chunk.type === 'block-end') blocks.push(chunk.block)
+      if (chunk.type === 'usage') usages.push(chunk.usage.inputTokens)
       if (chunk.type === 'finish') {
         finishKind = chunk.reason.kind
         if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
@@ -195,7 +197,7 @@ function createHarness(
         }
       }
     }
-    return { blocks, finishKind, failureCode, failureMessage }
+    return { blocks, usages, finishKind, failureCode, failureMessage }
   }
 
   const cleanup = async () => {
@@ -291,6 +293,7 @@ describe('устойчивость циклов инструментов и жи
       })
       expect(s3.finishKind).toBe('stop')
       expect((s3.blocks[0] as { text?: string })?.text).toBe('done:STATE_OK')
+      expect([...s1.usages, ...s2.usages, ...s3.usages]).toEqual([])
       expect(h.sessionCount()).toBe(1)
 
       // Перед следующим ходом пользователя хост подрезал ещё и tr2Full: живая сессия должна переиспользоваться без холодного реплея!
@@ -307,6 +310,7 @@ describe('устойчивость циклов инструментов и жи
       })
       expect(turn2.finishKind).toBe('stop')
       expect((turn2.blocks[0] as { text?: string })?.text).toBe('turn2:reused')
+      expect(turn2.usages).toEqual([25_000])
       expect(h.sessionCount()).toBe(1)
       expect(h.openedPrompts[1]?.text).not.toContain('<dsh-conversation-history>')
     } finally {
@@ -315,7 +319,8 @@ describe('устойчивость циклов инструментов и жи
   })
 
   it('продолжает активный цикл инструментов при полном авто-сжатии контекста (compact-checkpoint) посреди хода', async () => {
-    const h = createHarness(async (ctx) => {
+    const h = createHarness(async (ctx, index) => {
+      if (index > 1) return ctx.emitText('Новый ход')
       await ctx.callMcpTool('pwsh', { command: 'step-1' })
       const r2 = await ctx.callMcpTool('read', { file_path: 'after-compact.txt' })
       await ctx.emitText(`after-compact:${r2}`)
@@ -368,6 +373,20 @@ describe('устойчивость циклов инструментов и жи
       expect(s3.finishKind).toBe('stop')
       expect((s3.blocks[0] as { text?: string })?.text).toBe('after-compact:COMPACT_OK')
       expect(h.sessionCount()).toBe(1)
+      expect(h.closedSessions).toContain('acp-sess-1')
+      expect(await h.store.get(`${sid}::chat`)).toBeUndefined()
+      const a3 = createAssistantMessage({ content: s3.blocks, source: { provider: 'antigravity-acp', model: 'gemini-4-hydrogen' } })
+      const u2 = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Продолжай после сжатия' }] })
+      const s4 = await h.run(h.adapter, {
+        provider: 'antigravity-acp', model: 'gemini-4-hydrogen', sessionId: sid, tools: TOOLS,
+        messages: [sys, checkpoint, a2, tr2, reminder, a3, u2],
+      })
+      expect(s4.finishKind).toBe('stop')
+      expect(h.sessionCount()).toBe(2)
+      const replay = h.openedPrompts[1]!.text
+      expect(replay).toContain('automatically generated checkpoint')
+      expect(replay).not.toContain('Большая задача')
+      expect(replay.match(/<dsh-message role="tool">/g)).toHaveLength(1)
     } finally {
       await h.cleanup()
     }

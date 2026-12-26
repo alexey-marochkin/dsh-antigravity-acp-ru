@@ -12,6 +12,9 @@
 import { createHash } from 'node:crypto'
 import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 
+// В DSH 0.3 purpose объявляет автор запроса; адаптер принимает и внешние служебные назначения.
+export type AcpRequest = GenerateOptions<string>
+
 // Старые записи не хранят имя MCP-моста: однократно пересобираем их без старого каталога ACP.
 export const ROUTE_FINGERPRINT_VERSION = 4
 
@@ -81,7 +84,7 @@ export function stableJson(value: unknown): string {
   })
 }
 
-export function reusableSessionKey(options: Pick<GenerateOptions, 'sessionId' | 'purpose'>): string | undefined {
+export function reusableSessionKey(options: Pick<AcpRequest, 'sessionId' | 'purpose'>): string | undefined {
   if (options.purpose !== undefined || !options.sessionId) return undefined
   return `${options.sessionId}::chat`
 }
@@ -91,7 +94,7 @@ export function reusableSessionKey(options: Pick<GenerateOptions, 'sessionId' | 
  * 工具目录刻意不参与，由 `toolsDigest` 单独记诊断日志。
  */
 export function routeFingerprint(
-  options: Pick<GenerateOptions, 'provider' | 'model' | 'reasoningEffort' | 'system'>,
+  options: Pick<AcpRequest, 'provider' | 'model' | 'reasoningEffort' | 'system'>,
 ): string {
   return createHash('sha256').update(stableJson({
     provider: options.provider,
@@ -108,7 +111,7 @@ export function routeFingerprint(
  * `session/set_config_option` 原位切换，无需重开会话或全量重放历史。
  */
 export function routeBaseFingerprint(
-  options: Pick<GenerateOptions, 'provider' | 'model' | 'system'>,
+  options: Pick<AcpRequest, 'provider' | 'model' | 'system'>,
 ): string {
   return createHash('sha256').update(stableJson({
     provider: options.provider,
@@ -125,7 +128,7 @@ export function routeBaseFingerprint(
  * 只有 system 本身变化才视为不可恢复。
  */
 export function routeSystemFingerprint(
-  options: Pick<GenerateOptions, 'provider' | 'system'>,
+  options: Pick<AcpRequest, 'provider' | 'system'>,
 ): string {
   return createHash('sha256').update(stableJson({
     provider: options.provider,
@@ -133,16 +136,16 @@ export function routeSystemFingerprint(
   })).digest('hex')
 }
 
-export function toolsDigest(tools: GenerateOptions['tools'] | undefined): string {
+export function toolsDigest(tools: AcpRequest['tools'] | undefined): string {
   return createHash('sha256').update(stableJson(
     [...(tools ?? [])].sort((a, b) => a.name.localeCompare(b.name)),
   )).digest('hex')
 }
 
-/** 仅用于诊断日志：汇总 `messages` 中所有 `role === 'system'` 消息的内容摘要。 */
+// Изменение системного правила или снимка на прежнем месте требует передачи новой версии в дельте.
 export function systemMessagesDigest(messages: readonly RequestMessage[]): string {
   return createHash('sha256').update(stableJson(
-    messages.filter((message) => message.role === 'system').map((message) => message.content),
+    messages.filter(isAmbientStepContext).map(message => message.content),
   )).digest('hex')
 }
 
@@ -253,7 +256,7 @@ export class ContinuationState {
   readonly #knownIds: Set<string>
   readonly #emitted: ContentBlock[] = []
 
-  constructor(options: GenerateOptions) {
+  constructor(options: AcpRequest) {
     // Якорим продолжение только на provider + system: смена reasoningEffort или model в UI
     // во время выполнения инструмента не должна обрывать активный ACP prompt.
     // Новые параметры применятся на следующем новом ходе через session/set_config_option.
@@ -347,7 +350,7 @@ export class ContinuationState {
       && stableJson(tailAssistants.flatMap((message) => [...message.content])) === stableJson(this.#emitted)
   }
 
-  accepts(options: GenerateOptions, resultCount: number): boolean {
+  accepts(options: AcpRequest, resultCount: number): boolean {
     if (resultCount < 0) return false
     if (routeSystemFingerprint(options) !== this.#routeSystem) return false
     const current = this.trimTrailingHostContext(options.messages)
@@ -356,7 +359,7 @@ export class ContinuationState {
   }
 
   matchParkedContinuation(
-    options: GenerateOptions,
+    options: AcpRequest,
     parkedCallIds: ReadonlySet<string>,
   ): ParkedContinuationMatch {
     if (parkedCallIds.size === 0) return { ok: false }
@@ -412,7 +415,7 @@ export interface ContinuationHost {
  * 因此「接受续轮」与「换账本」必须是同一个原子动作，见
  * `AntigravityAcpAdapter.#streamSerialized`。
  */
-export function rotateContinuation(host: ContinuationHost, options: GenerateOptions): ContinuationState {
+export function rotateContinuation(host: ContinuationHost, options: AcpRequest): ContinuationState {
   const next = new ContinuationState(options)
   host.continuation = next
   return next

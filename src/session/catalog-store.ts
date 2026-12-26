@@ -68,8 +68,8 @@ export class CatalogStore {
 
   noteContextWindow(modelId: string, size: number): void {
     const model = this.#models.get(modelId)
-    if (!model || !Number.isFinite(size) || size < 1 || model.contextWindow === Math.trunc(size)) return
-    model.contextWindow = Math.trunc(size)
+    if (!model || !Number.isSafeInteger(size) || size < 1 || model.contextWindow === size) return
+    model.contextWindow = size
     this.#save()
     this.options.onCatalogChanged?.()
   }

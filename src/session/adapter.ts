@@ -12,10 +12,9 @@
  * - 空闲超时后回收进程，后续对话通过 `SessionCoordinator` 自动 `session/resume` 接回。
  */
 import { randomUUID } from 'node:crypto'
-import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type {
   ContentBlock,
-  GenerateOptions,
   LlmModelInfo,
   LlmProviderInfo,
   LlmResolvedModelInfo,
@@ -30,12 +29,15 @@ import { BRIDGE_MCP_SERVER_NAME, McpToolBridge } from '../bridge/mcp-bridge.js'
 import type { BridgeToolResult } from '../bridge/mcp-bridge.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
 import { throwIfAborted, withAbort } from '../runtime/abort.js'
+import { agyError } from '../runtime/llm-error.js'
 import type { CatalogStore } from './catalog-store.js'
 import { AGY_ROUTING_ERROR, applyAgentMode, applySessionSelection, findModelSelector, selectionNeedsUpdate } from './model-router.js'
 import { SessionCoordinator } from './session-coordinator.js'
 import type { LiveSession, TurnDeliveryOutcome } from './session-coordinator.js'
 import {
+  type AcpRequest,
   ContinuationState,
+  hasCompactionCheckpoint,
   incrementalMessages,
   isAmbientStepContext,
   messageSourceKind,
@@ -48,16 +50,18 @@ import {
 } from './session-reuse.js'
 import type { SessionStore } from './session-store.js'
 import {
+  buildCompactionPrompt,
   buildDeltaPrompt,
   buildFullPrompt,
   buildToolResultContent,
   hasPriorConversation,
   hasPriorProviderConversation,
   lastAssistantFromOtherProvider,
+  refreshedContext,
 } from './transcript.js'
 import type { ImageReader } from './transcript.js'
 import { SESSION_DELETE_REASON as DROP } from './session-map-journal.js'
-import { ACP_EXECUTOR_JSON_NOTICE, AGY_TURN_ERROR, PromptTurn, isQuotaReachedTextNotice } from './turn-runner.js'
+import { ACP_EXECUTOR_JSON_NOTICE, AGY_TURN_ERROR, PromptTurn, contextOverflowFailure, isContextOverflowError, isQuotaReachedTextNotice } from './turn-runner.js'
 import type { PromptContent } from './turn-runner.js'
 
 export const AGY_PROVIDER_ID = PROVIDER_ID
@@ -109,6 +113,7 @@ interface ActiveConversation {
   routeModel: string
   accountId?: string
   unsubBridge: () => void
+  replayAfterPrompt?: boolean
   ephemeralParkTimer?: ReturnType<typeof setTimeout>
 }
 
@@ -181,19 +186,27 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     return this.#catalog.listVisibleModels(provider)
   }
 
-  override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    return this.#catalog.resolveModel(provider, model)
+  // Отмена и смена каталога не должны подмешивать лимиты другого аккаунта к текущей операции.
+  override async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
+    throwIfAborted(signal)
+    const generation = this.#catalog.generation
+    const info = await withAbort(this.#catalog.resolveModel(provider, model), signal)
+    if (generation !== this.#catalog.generation) throw agyError('Аккаунт изменился. Повторите запрос.', 'AGY_ACCOUNT_CHANGED')
+    return info
   }
 
+  // Разрешаем модель и привязываем отправку к тому же поколению каталога.
   override async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
+    throwIfAborted(signal)
     if ((this.#options.canReadImages?.() ?? false) && this.#catalog.imageSupported === undefined) {
       await this.#getScopedLink(signal)
       this.#scheduleIdleTimer()
     }
-    const resolved = await this.resolveModel(provider, model)
+    const generation = this.#catalog.generation
+    const resolved = await this.resolveModel(provider, model, signal)
     return {
       model: resolved,
-      stream: (options: GenerateOptions) => this.stream(options),
+      stream: options => this.#streamPrepared(options, generation),
     }
   }
 
@@ -204,7 +217,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   /** 显式拉取 ACP 模型目录（不发任何聊天 prompt）。 */
   async discoverModels(signal?: AbortSignal): Promise<readonly LlmModelInfo[]> {
-    if (this.#disposed) throw new LlmError('Адаптер Antigravity ACP выгружен', 'AGY_LINK_CLOSED')
+    if (this.#disposed) throw agyError('Адаптер Antigravity ACP выгружен', 'AGY_LINK_CLOSED')
     this.#clearIdleTimer()
     const discovery = ++this.#discovery
     const link = await this.#getScopedLink(signal)
@@ -220,7 +233,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         // 探针会话只为读模型清单：它的 currentValue 是 agent 自己的默认档位，
         // 不是用户的思考强度选择，绝不能写进 defaultEffort。
         if (discovery !== this.#discovery || !this.#isCurrentCatalog(link)) return []
-        if (!findModelSelector(session.configOptions)) throw new LlmError('ACP не сообщил список моделей. Последний каталог оставлен без изменений.', 'AGY_NO_MODEL_SELECTOR')
+        if (!findModelSelector(session.configOptions)) throw agyError('ACP не сообщил список моделей. Последний каталог оставлен без изменений.', 'AGY_NO_MODEL_SELECTOR')
         this.#catalog.observeConfigOptions(session.configOptions, { authoritative: false })
         return await this.#catalog.listVisibleModels(AGY_PROVIDER_ID)
       } finally {
@@ -262,7 +275,12 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     if (link) this.#notifyIdleIfUnused(link)
   }
 
-  override async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+  override async *stream(options: AcpRequest): AsyncIterable<StreamChunk> {
+    yield* this.#streamPrepared(options, this.#catalog.generation)
+  }
+
+  // Вспомогательные резюме не получают доступ к мосту и ожидающим вызовам основного чата.
+  async *#streamPrepared(options: AcpRequest, generation: number): AsyncIterable<StreamChunk> {
     const unsupported: string[] = []
     if (options.temperature !== undefined) unsupported.push('temperature')
     if (options.stop !== undefined) unsupported.push('stop')
@@ -272,7 +290,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     // Изолируем фоновые одноразовые вызовы сторонних плагинов (например dsh-saynext), которые передают
     // sessionId живого чата без purpose, но со своим системным промптом и без истории/инструментов.
     let effectiveOptions = this.#isAuxiliarySidecarSync(options)
-      ? { ...options, purpose: 'auxiliary' as GenerateOptions['purpose'] }
+      ? { ...options, purpose: 'auxiliary' }
       : options
     if (effectiveOptions.signal?.aborted) {
       const chatKey = reusableSessionKey(effectiveOptions)
@@ -290,11 +308,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     }
 
     if (effectiveOptions.purpose === undefined && await this.#isAuxiliarySidecarAsync(effectiveOptions)) {
-      effectiveOptions = { ...effectiveOptions, purpose: 'auxiliary' as GenerateOptions['purpose'] }
+      effectiveOptions = { ...effectiveOptions, purpose: 'auxiliary' }
     }
 
+    const summary = isCompaction(effectiveOptions.purpose)
+    if (summary) effectiveOptions = { ...effectiveOptions, tools: [], toolHistory: undefined }
     const lockKey = reusableSessionKey(effectiveOptions)
-      ?? this.#resolveEphemeralContinuationKey(effectiveOptions)
+      ?? (summary ? undefined : this.#resolveEphemeralContinuationKey(effectiveOptions))
       ?? `ephemeral:${randomUUID()}`
     const releaseLock = await this.#acquireConversationLock(lockKey, effectiveOptions.signal)
     this.#activeStreams += 1
@@ -302,10 +322,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
     let handedOff = false
     try {
+      if (generation !== this.#catalog.generation) throw agyError('Аккаунт изменился. Повторите запрос.', 'AGY_ACCOUNT_CHANGED')
       for await (const chunk of this.#streamSerialized(lockKey, effectiveOptions)) {
         if (chunk.type === 'finish') handedOff = true
         yield chunk
       }
+    } catch (error) {
+      if (!(error instanceof AgentLinkError) || effectiveOptions.signal?.aborted || !isContextOverflowError(error)) throw error
+      yield { type: 'finish', reason: { kind: 'error', failure: contextOverflowFailure() } }
     } finally {
       if (!handedOff) {
         const active = this.#turnsByKey.get(lockKey)
@@ -344,8 +368,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   /* ── 核心回合编排 ────────────────────────────────────────────────── */
 
-  async *#streamSerialized(lockKey: string, options: GenerateOptions): AsyncGenerator<StreamChunk> {
-    if (this.#disposed) throw new LlmError('Адаптер Antigravity ACP выгружен', 'AGY_LINK_CLOSED')
+  async *#streamSerialized(lockKey: string, options: AcpRequest): AsyncGenerator<StreamChunk> {
+    if (this.#disposed) throw agyError('Адаптер Antigravity ACP выгружен', 'AGY_LINK_CLOSED')
 
     const attemptedAccounts = new Set<string>()
     let skipUnmatchedToolGuard = false
@@ -356,6 +380,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       const parkedIds = parkedCallIdSet(existing.turn, this.#bridge)
       const matched = existing.continuation.matchParkedContinuation(options, parkedIds)
       if (matched.ok) {
+        // Уже запущенный инструмент нельзя повторять. Обновим ACP-сессию после завершения prompt.
+        if (options.messages.some(m => messageSourceKind(m) === 'compact-checkpoint' && existing.continuation.isHostContext(m))) {
+          existing.replayAfterPrompt = true
+        }
         rotateContinuation(existing, options)
         const outcome = yield* this.#runContinuation(
           lockKey,
@@ -379,7 +407,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     if (!skipUnmatchedToolGuard) {
       const last = options.messages.findLast((message) => !isAmbientStepContext(message))
       if (!options.purpose && last?.role === 'tool' && !lastAssistantFromOtherProvider(options.messages, options.provider)) {
-        throw new LlmError('Не найден ожидающий вызов для результата инструмента. Отправьте новое сообщение в этот чат.', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
+        throw agyError('Не найден ожидающий вызов для результата инструмента. Отправьте новое сообщение в этот чат.', AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE)
       }
     }
 
@@ -402,18 +430,22 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   // Возвращает код причины повтора, если попытка завершилась до публикации чанков и требует новой ACP-сессии.
   async *#runNewRound(
     lockKey: string,
-    options: GenerateOptions,
+    options: AcpRequest,
     allowExecutorRetry: boolean,
     attemptedAccounts: Set<string>,
   ): AsyncGenerator<StreamChunk, 'none' | 'executor-retry' | 'quota-failover'> {
     const settings = this.#options.readSettings()
     const account = this.#options.resolveAccount?.()
     if (this.#options.resolveAccount && !account) {
-      throw new LlmError('Добавьте аккаунт на вкладке «Аккаунты» в настройках Antigravity ACP.', 'AGY_ACCOUNT_REQUIRED')
+      throw agyError('Добавьте аккаунт на вкладке «Аккаунты» в настройках Antigravity ACP.', 'AGY_ACCOUNT_REQUIRED')
     }
     const chatKey = reusableSessionKey(options)
     const bridgeOwner = chatKey ?? lockKey
     const tools = options.tools ?? []
+    // Проверяем всю порцию до session/new и до чтения вложений; при переполнении делит вызывающий.
+    const summaryPrompt = isCompaction(options.purpose)
+      ? await buildCompactionPrompt(options.system, options.messages, this.#imageOptions(options.signal))
+      : undefined
     const priorHistory = options.purpose === undefined && hasPriorConversation(options.messages)
     const priorProviderHistory = options.purpose === undefined && hasPriorProviderConversation(options.messages, options.provider)
     const isSeededSession = options.purpose === undefined && options.sessionId !== undefined
@@ -447,7 +479,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         log: this.#options.log,
       })
       if (decision.kind === 'unrecoverable') {
-        throw new LlmError(
+        throw agyError(
           `Не удалось продолжить прежнюю сессию ACP: ${decision.reason}. История чата сохранена.`,
           AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
         )
@@ -602,8 +634,13 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     let promptContent: PromptContent
     try {
       const imageOpts = this.#imageOptions(options.signal)
-      if (reused && live) {
+      if (summaryPrompt) {
+        // На серверах с поддержкой systemPrompt.append системные правила уже переданы через метаданные.
+        promptContent = systemViaMeta ? summaryPrompt.slice(1) : summaryPrompt
+      } else if (reused && live) {
         const delta = incrementalMessages(options.messages, live.sentCount, { skipToolResults: live.cancelled === true })
+        const prefix = options.messages.slice(0, live.sentCount)
+        if (live.systemDigest !== systemMessagesDigest(prefix)) delta.unshift(...refreshedContext(prefix))
         promptContent = await buildDeltaPrompt(delta, imageOpts)
       } else {
         const systemBlock = systemViaMeta ? undefined : options.system
@@ -619,7 +656,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         })
       }
     } catch (error) {
-      this.#bridge.invalidateScope(bridgeOwner, 'Ошибка формирования prompt')
+      this.#bridge.releaseScope(bridgeOwner)
       this.#cleanupActive(lockKey, active)
       this.#releaseLinkStream(link)
       if (!link.closed) void link.closeSession(sessionId).catch(() => undefined)
@@ -631,7 +668,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       if (live) await withAbort(this.#coordinator.markInFlightBeforePrompt(live, options.messages), options.signal)
       if (this.#disposed) {
         turn.abort('Адаптер выгружен')
-        throw new LlmError('Адаптер Antigravity ACP выгружен', 'AGY_LINK_CLOSED')
+        throw agyError('Адаптер Antigravity ACP выгружен', 'AGY_LINK_CLOSED')
       }
 
       this.#options.log?.info(
@@ -732,7 +769,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
   async *#runContinuation(
     lockKey: string,
     active: ActiveConversation,
-    options: GenerateOptions,
+    options: AcpRequest,
     tail: readonly Extract<RequestMessage, { role: 'tool' }>[],
     followupMessages: readonly RequestMessage[] = [],
     attemptedAccounts: Set<string> = new Set<string>(),
@@ -834,7 +871,8 @@ export class AntigravityAcpAdapter extends LlmAdapter {
           }
         }
         recordEmittedBlock(active.continuation, emitted, chunk)
-        if (chunk.type === 'finish' && live) {
+        // Не записываем новый отпечаток поверх старой ACP-сессии, если её ждёт холодный повтор.
+        if (chunk.type === 'finish' && live && !active.replayAfterPrompt) {
           const outcome = classifyTurnOutcome(chunk.reason.kind, turn.promptSettled, {
             reused: true,
             consecutiveErrors: live.consecutiveErrors,
@@ -862,7 +900,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       const chatKey = reusableSessionKey(options)
       if (failed || turn.promptSettled || turn.terminated) {
         this.#cleanupActive(lockKey, active)
-        if (chatKey === undefined) {
+        const replay = chatKey !== undefined && active.replayAfterPrompt && turn.promptSettled
+          && this.#coordinator.getLive(chatKey)?.sessionId === turn.sessionId
+        if (replay) this.#coordinator.drop(chatKey, DROP.compacted, { allowFreshRetry: true })
+        if (chatKey === undefined || replay) {
           this.#bridge.releaseScope(turn.bridgeOwner)
           if (!link.closed) void link.closeSession(turn.sessionId).catch(() => undefined)
         }
@@ -944,7 +985,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
 
   async #openNewSession(
     bridgeOwner: string,
-    options: GenerateOptions,
+    options: AcpRequest,
     settings: ReturnType<AntigravityAdapterOptions['readSettings']>,
   ): Promise<{ link: AgentLink; sessionId: string; systemViaMeta: boolean; configOptions?: readonly SessionConfigOption[] }> {
     const link = await this.#getScopedLink(options.signal)
@@ -1018,7 +1059,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     chatKey: string,
     bridgeOwner: string,
     entry: import('./session-store.js').SessionMapEntry,
-    options: GenerateOptions,
+    options: AcpRequest,
     settings: ReturnType<AntigravityAdapterOptions['readSettings']>,
     account: AdapterAccountRef | undefined,
     needsConfigUpdate = false,
@@ -1077,6 +1118,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         `antigravity-acp: восстановлена сессия ACP session=${entry.sessionId} sent=${entry.sentCount}`
         + `${needsConfigUpdate ? ` (переключение параметров на месте model=${options.model} effort=${options.reasoningEffort?.toString() ?? 'default'}, без реплея)` : ''}`,
       )
+      // На диске нет прежнего отпечатка системных слотов. Передаём актуальные роли при первом resume.
       return this.#coordinator.registerResumed({
         key: chatKey,
         entry,
@@ -1086,7 +1128,6 @@ export class AntigravityAcpAdapter extends LlmAdapter {
         routeBase: routeBaseFingerprint(options),
         routeSystem: routeSystemFingerprint(options),
         configOptions: updated ?? response.configOptions ?? undefined,
-        systemDigest: systemMessagesDigest(options.messages),
         accountId: account?.id,
         accountRevision: account?.revision,
       })
@@ -1105,10 +1146,10 @@ export class AntigravityAcpAdapter extends LlmAdapter {
       // Удаляем ID только при явном ответе ACP об отсутствии именно сессии.
       if (!(awaitingResume && error instanceof AgentLinkError && error.code === AGY_LINK_ERROR.AGENT_REFUSED
         && /^session not found(?:\s*:\s*.+)?[.!]?$/i.test(error.jsonRpc?.message.trim() ?? ''))) {
-        throw new LlmError('Временно не удалось восстановить сессию ACP. Повторите запрос: привязка сохранена.', 'AGY_SESSION_RESUME_TEMPORARY')
+        throw agyError('Временно не удалось восстановить сессию ACP. Повторите запрос: привязка сохранена.', 'AGY_SESSION_RESUME_TEMPORARY')
       }
       this.#coordinator.drop(chatKey, DROP.resumeFailed)
-      throw new LlmError(
+      throw agyError(
         'Агент ACP сообщил, что прежняя сессия не найдена. Откройте новый чат или отправьте новое сообщение.',
         AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
       )
@@ -1151,7 +1192,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     const generation = this.#catalog.generation
     const link = await this.#options.getLink(this.#handlers, signal)
     if (!this.#catalogGenerations.has(link)) this.#catalogGenerations.set(link, generation)
-    if (!this.#isCurrentCatalog(link)) throw new LlmError('Аккаунт изменился. Повторите запрос.', 'AGY_ACCOUNT_CHANGED')
+    if (!this.#isCurrentCatalog(link)) throw agyError('Аккаунт изменился. Повторите запрос.', 'AGY_ACCOUNT_CHANGED')
     this.#observeLink(link)
     return link
   }
@@ -1211,14 +1252,14 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     this.#notifyIdleIfUnused(active.link)
   }
 
-  #isAuxiliarySidecarCandidate(options: GenerateOptions): string | undefined {
+  #isAuxiliarySidecarCandidate(options: AcpRequest): string | undefined {
     if (options.purpose !== undefined || !options.sessionId) return undefined
     if ((options.tools?.length ?? 0) > 0) return undefined
-    if (hasPriorConversation(options.messages)) return undefined
+    if (hasPriorConversation(options.messages) || hasCompactionCheckpoint(options.messages)) return undefined
     return `${options.sessionId}::chat`
   }
 
-  #isAuxiliarySidecarSync(options: GenerateOptions): boolean {
+  #isAuxiliarySidecarSync(options: AcpRequest): boolean {
     const candidateKey = this.#isAuxiliarySidecarCandidate(options)
     if (!candidateKey) return false
     const incomingSystem = routeSystemFingerprint(options)
@@ -1243,7 +1284,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     return false
   }
 
-  async #isAuxiliarySidecarAsync(options: GenerateOptions): Promise<boolean> {
+  async #isAuxiliarySidecarAsync(options: AcpRequest): Promise<boolean> {
     const candidateKey = this.#isAuxiliarySidecarCandidate(options)
     if (!candidateKey) return false
     const incomingSystem = routeSystemFingerprint(options)
@@ -1251,7 +1292,7 @@ export class AntigravityAcpAdapter extends LlmAdapter {
     return storedSystem !== undefined && storedSystem !== incomingSystem
   }
 
-  #resolveEphemeralContinuationKey(options: GenerateOptions): string | undefined {
+  #resolveEphemeralContinuationKey(options: AcpRequest): string | undefined {
     if (reusableSessionKey(options) !== undefined) return undefined
     for (let index = options.messages.length - 1; index >= 0; index -= 1) {
       const message = options.messages[index]
@@ -1387,8 +1428,13 @@ export function mayBeInterceptableNotice(prefix: string, allowExecutor: boolean,
   return false
 }
 
-function canAutoSwitchForPurpose(purpose: GenerateOptions['purpose']): boolean {
-  return purpose === undefined || purpose === 'compaction'
+// Штатный движок DSH и команда сжатия billion-context используют один контракт ACP.
+function isCompaction(purpose: string | undefined): boolean {
+  return purpose === 'compaction' || purpose === 'bili-summary'
+}
+
+function canAutoSwitchForPurpose(purpose: AcpRequest['purpose']): boolean {
+  return purpose === undefined || isCompaction(purpose)
 }
 
 function isTextStreamChunk(chunk: StreamChunk): boolean {
@@ -1431,7 +1477,7 @@ export function classifyTurnOutcome(
 
 function purposeTimeoutMs(purpose: string | undefined, fallback: number): number {
   if (purpose === 'session-title' || purpose === 'auxiliary') return Math.min(fallback, 90_000)
-  if (purpose === 'compaction') return Math.min(fallback, 600_000)
+  if (isCompaction(purpose)) return Math.min(fallback, 600_000)
   return fallback
 }
 

@@ -9,7 +9,7 @@ it.each(['prepareCall', 'setMode', 'prompt'] as const)('возвращает т�
   const ctx = new Context()
   const llm = new LlmRuntime(ctx)
   const route = { provider: 'antigravity-acp', model: 'fake-model' }
-  const failure = new LlmError('Войдите вручную в настройках аккаунта.', 'AGY_ACCOUNT_AUTH_REQUIRED')
+  const failure = LlmError.fromFailure({ message: 'Войдите вручную в настройках аккаунта.', code: 'AGY_ACCOUNT_AUTH_REQUIRED' })
   const link = {
     newSession: vi.fn(async () => ({ sessionId: 'fake-session', modes: { availableModes: [{ id: 'plan' }] },
       configOptions: [{ id: 'model', category: 'model', type: 'select', currentValue: route.model, options: [{ name: route.model, value: route.model }] }] })),

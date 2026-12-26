@@ -2,12 +2,12 @@
  * 统一的 AbortSignal 辅助原语。
  * 合并此前分散在 antigravity-adapter.ts 与 conversation-workers.ts 的重复实现。
  */
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import { agyError } from './llm-error.js'
 
 export const AGY_ABORTED_CODE = 'AGY_ABORTED'
 
 export function throwIfAborted(signal?: AbortSignal, message = 'Запрос Antigravity ACP отменён'): void {
-  if (signal?.aborted) throw new LlmError(message, AGY_ABORTED_CODE)
+  if (signal?.aborted) throw agyError(message, AGY_ABORTED_CODE)
 }
 
 /**
@@ -23,7 +23,7 @@ export function withAbort<T>(
     const cleanup = (): void => signal.removeEventListener('abort', onAbort)
     const onAbort = (): void => {
       cleanup()
-      reject(new LlmError(message, AGY_ABORTED_CODE))
+      reject(agyError(message, AGY_ABORTED_CODE))
     }
     signal.addEventListener('abort', onAbort, { once: true })
     pending.then(

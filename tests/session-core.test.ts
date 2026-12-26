@@ -45,7 +45,7 @@ import {
   parsePromptTranscript,
 } from '../src/session/transcript.js'
 import { describeUpstreamErrorNotice } from '../src/session/turn-runner.js'
-import { TurnUsageAccounting } from '../src/session/usage-accounting.js'
+import { normalizeAcpUsage } from '../src/session/usage-accounting.js'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -452,13 +452,11 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
   })
 
   it('usage accounting, upstream error notice detection, and model-router pure helpers work accurately', () => {
-    const acc = new TurnUsageAccounting()
-    acc.noteObservedUsed(12_000)
-    const step1 = acc.emitIntermediateStep()
-    expect(step1?.outputTokens).toBe(0)
-    expect(step1?.totalTokens).toBe(12_000)
-    acc.noteObservedUsed(13_000)
-    const final = acc.reconcileFinalStep({
+    expect(normalizeAcpUsage(undefined)).toBeUndefined()
+    expect(normalizeAcpUsage({ inputTokens: 1.5, outputTokens: 1, totalTokens: 2 })).toBeUndefined()
+    expect(normalizeAcpUsage({ inputTokens: 7, outputTokens: 2, totalTokens: 100, thoughtTokens: 4 }))
+      .toEqual({ inputTokens: 7, outputTokens: 2 })
+    const final = normalizeAcpUsage({
       inputTokens: 15_000,
       cachedReadTokens: 10_000,
       cachedWriteTokens: 0,
@@ -468,6 +466,8 @@ describe('v1.0 session core pure invariants (zero mocks)', () => {
     })
     expect(final?.outputTokens).toBe(320)
     expect(final?.reasoningTokens).toBe(120)
+    expect(final?.cacheReadTokens).toBe(10_000)
+    expect(final?.inputTokens).toBe(15_000)
     expect(final!.inputTokens + (final!.cacheReadTokens ?? 0) + (final!.cacheWriteTokens ?? 0) + final!.outputTokens).toBe(final!.totalTokens)
 
     expect(describeUpstreamErrorNotice('⚠ RESOURCE_EXHAUSTED (code 429): quota', false)).toContain('HTTP 429')

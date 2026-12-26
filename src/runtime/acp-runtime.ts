@@ -18,6 +18,7 @@ import { ensureAcpCredentials } from '../auth/token-store.js'
 import { AgentLink, agentStreamFromSubprocess, AGY_CLIENT_INFO, AGY_LINK_ERROR, launchAcpAgent } from '../protocol/agent-link.js'
 import type { AgentLinkHandlers } from '../protocol/agent-link.js'
 import { withAbort } from './abort.js'
+import { agyError } from './llm-error.js'
 import {
   AGY_BINARY_ERROR,
   AgyBinaryError,
@@ -82,7 +83,7 @@ interface InflightLaunch {
 
 // Стабильный код сообщает вызывающей стороне, нужен ли повтор, ручной вход или проверка файлов.
 function credentialError(kind: AuthFailure['kind'] = 'storage'): LlmError {
-  return new LlmError(new AuthFailure(kind).message, kind === 'invalid_grant' ? 'AGY_ACCOUNT_AUTH_REQUIRED'
+  return agyError(new AuthFailure(kind).message, kind === 'invalid_grant' ? 'AGY_ACCOUNT_AUTH_REQUIRED'
     : kind === 'transient' ? 'AGY_ACCOUNT_AUTH_TRANSIENT' : 'AGY_ACCOUNT_STORAGE')
 }
 
@@ -107,11 +108,11 @@ export class AcpRuntimeManager {
 
   /** 获取当前账号对应的可用 `AgentLink`（按需冷启动，同账号并发调用汇聚到同一次启动）。 */
   async getLink(handlers: AgentLinkHandlers, signal?: AbortSignal): Promise<AgentLink> {
-    if (this.#disposed) throw new LlmError('Плагин Antigravity ACP выгружен', AGY_LINK_ERROR.LINK_CLOSED)
+    if (this.#disposed) throw agyError('Плагин Antigravity ACP выгружен', AGY_LINK_ERROR.LINK_CLOSED)
     signal?.throwIfAborted()
 
     const account = this.#options.resolveAccount()
-    if (!account?.dir || account.system) throw new LlmError('Добавьте аккаунт в настройках Antigravity ACP.', 'AGY_ACCOUNT_REQUIRED')
+    if (!account?.dir || account.system) throw agyError('Добавьте аккаунт в настройках Antigravity ACP.', 'AGY_ACCOUNT_REQUIRED')
     // Квота могла обнаружить отказ, пока общий процесс чата оставался запущенным.
     try { if (this.#current && !this.#current.nativeLogin && this.#current.accountId === account.id && this.#current.proxyKey === this.#currentProxyKey()) assertRefreshAllowed(account.dir, Date.now()) } catch (error) {
       if (error instanceof AuthFailure) throw credentialError(error.kind)
@@ -158,17 +159,17 @@ export class AcpRuntimeManager {
       (managed) => {
         if (this.#disposed) {
           void this.#recycleManaged(managed).catch(() => undefined)
-          throw new LlmError('Плагин Antigravity ACP выгружен', AGY_LINK_ERROR.LINK_CLOSED)
+          throw agyError('Плагин Antigravity ACP выгружен', AGY_LINK_ERROR.LINK_CLOSED)
         }
         if (abort.signal.aborted || managed.link.closed) {
           void this.#recycleManaged(managed).catch(() => undefined)
-          throw new LlmError('Запуск процесса Antigravity ACP был отменён до завершения', 'AGY_ABORTED')
+          throw agyError('Запуск процесса Antigravity ACP был отменён до завершения', 'AGY_ABORTED')
         }
         const latest = this.#options.resolveAccount()
         const latestProxyKey = this.#currentProxyKey()
         if (!latest || latest.id !== managed.accountId || latest.revision !== managed.accountRevision) {
           void this.#recycleManaged(managed).catch(() => undefined)
-          throw new LlmError('Аккаунт изменился во время запуска ACP. Повторите запрос.', 'AGY_ACCOUNT_CHANGED')
+          throw agyError('Аккаунт изменился во время запуска ACP. Повторите запрос.', 'AGY_ACCOUNT_CHANGED')
         }
         if (latestProxyKey === managed.proxyKey) {
           if (this.#current && this.#current !== managed) this.#retireCurrent()
@@ -304,7 +305,7 @@ export class AcpRuntimeManager {
     await managed.link.close().catch(() => undefined)
     const exited = await managed.handle.waitForExit(AbortSignal.timeout(10_000)).catch(() => false)
     if (!exited) {
-      throw new LlmError('Управляемый процесс Antigravity ACP не завершился в отведённый срок', AGY_LINK_ERROR.LINK_CLOSED)
+      throw agyError('Управляемый процесс Antigravity ACP не завершился в отведённый срок', AGY_LINK_ERROR.LINK_CLOSED)
     }
     await releaseRuntimeDirectory(managed.directory).catch(() => undefined)
   }
@@ -336,7 +337,7 @@ export class AcpRuntimeManager {
         ? await this.#options.checkLowIntegrity(binary.executablePath)
         : await isLowIntegrityTarget(binary.executablePath, (target) => this.#runIcacls(target))
       if (lowIntegrity) {
-        throw new LlmError(describeLowIntegrity(binary.executablePath), AGY_BINARY_ERROR.LOW_INTEGRITY)
+        throw agyError(describeLowIntegrity(binary.executablePath), AGY_BINARY_ERROR.LOW_INTEGRITY)
       }
 
       const prepareCreds = this.#options.prepareCredentials ?? ensureAcpCredentials
@@ -365,13 +366,13 @@ export class AcpRuntimeManager {
       const recover = async (): Promise<never> => {
         const latest = this.#options.resolveAccount()
         if (latest?.id !== account.id || latest.revision !== account.revision) {
-          throw new LlmError('Аккаунт изменился. Повторите запрос.', 'AGY_ACCOUNT_CHANGED')
+          throw agyError('Аккаунт изменился. Повторите запрос.', 'AGY_ACCOUNT_CHANGED')
         }
         try {
-          if (cli) throw new LlmError('Официальный CLI не подтвердил вход. В настройках этой карточки нажмите «Войти заново». Запрос не повторялся.', 'AGY_ACCOUNT_AUTH_REQUIRED')
+          if (cli) throw agyError('Официальный CLI не подтвердил вход. В настройках этой карточки нажмите «Войти заново». Запрос не повторялся.', 'AGY_ACCOUNT_AUTH_REQUIRED')
           const result = await prepareCreds({ homeDir: account.dir!, fetchImpl: this.#options.fetchImpl, forceRefresh: true })
           if (!result.ready) throw credentialError(result.failureKind)
-          throw new LlmError('Данные входа обновлены. Предыдущий запрос не повторялся; отправьте его ещё раз.', 'AGY_ACCOUNT_AUTH_REFRESHED')
+          throw agyError('Данные входа обновлены. Предыдущий запрос не повторялся; отправьте его ещё раз.', 'AGY_ACCOUNT_AUTH_REFRESHED')
         } finally {
           if (this.#current?.link === link && this.#current) this.#retireCurrent()
         }
@@ -404,7 +405,7 @@ export class AcpRuntimeManager {
 
       await link.initialize({ clientCapabilities: AGY_CLIENT_CAPABILITIES }, { signal: launchSignal })
 
-      if (this.#disposed) throw new LlmError('Плагин Antigravity ACP выгружен', AGY_LINK_ERROR.LINK_CLOSED)
+      if (this.#disposed) throw agyError('Плагин Antigravity ACP выгружен', AGY_LINK_ERROR.LINK_CLOSED)
       launchSignal.throwIfAborted()
 
       this.#options.log?.info(`antigravity-acp: общий процесс ACP готов (аккаунт=${account.id}, источник=${binary.source})`)
@@ -426,11 +427,11 @@ export class AcpRuntimeManager {
         }
       }
       if (error instanceof LlmError) throw error
-      if (error instanceof AgyBinaryError) throw new LlmError(error.message, error.code)
+      if (error instanceof AgyBinaryError) throw agyError(error.message, error.code)
       const stderr = stderrTail || (handle?.collected?.stderr?.readFrom(0).text ?? '')
       const detail = redactSensitiveText(error instanceof Error ? error.message : String(error))
       const tail = stderr.trim() ? ` (stderr: ${redactSensitiveText(stderr.trim().slice(-240))})` : ''
-      throw new LlmError(`Не удалось запустить Antigravity ACP: ${detail}${tail}`, AGY_LINK_ERROR.LAUNCH_FAILED)
+      throw agyError(`Не удалось запустить Antigravity ACP: ${detail}${tail}`, AGY_LINK_ERROR.LAUNCH_FAILED)
     }
   }
 
@@ -446,7 +447,7 @@ export class AcpRuntimeManager {
     try {
       return resolveProxy(config.proxyUrl ? { url: config.proxyUrl } : undefined)
     } catch (error) {
-      if (error instanceof ProxyConfigError) throw new LlmError(error.message, 'AGY_PROXY_INVALID')
+      if (error instanceof ProxyConfigError) throw agyError(error.message, 'AGY_PROXY_INVALID')
       throw error
     }
   }

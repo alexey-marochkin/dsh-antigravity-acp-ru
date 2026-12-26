@@ -7,9 +7,7 @@
  * 校验内容：
  * 1. 单步无工具回合（K = 1）：直出真实 `PromptResponse.usage`，`outputTokens > 0`、
  *    四桶精确守恒、满足 DSH `turn-usage` 全部校验规则（可供宿主计算 TPS 与缓存命中）。
- * 2. 多步真实 MCP 工具回合（K >= 3）：中间步实时上报上下文水位，末步汇总真实输出与
- *    差额输入，整轮 `cacheReadTokens > 0`、`outputTokens > 0`，末步上下文水位严格锚定在
- *    单步窗口内（不按调用次数膨胀），且每一步样本都通过 DSH 严格校验。
+ * 2. Для составного запроса ACP не выдаём статистику всей операции за один шаг DSH.
  */
 import { describe, expect, it } from 'vitest'
 import {
@@ -42,8 +40,8 @@ function assertValidDshUsage(usage: TokenUsage | undefined): asserts usage is To
   const isCount = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
   expect(isCount(u.inputTokens)).toBe(true)
   expect(isCount(u.outputTokens)).toBe(true)
-  expect(isCount(u.cacheReadTokens)).toBe(true)
-  expect(isCount(u.cacheWriteTokens)).toBe(true)
+  if (u.cacheReadTokens !== undefined) expect(isCount(u.cacheReadTokens)).toBe(true)
+  if (u.cacheWriteTokens !== undefined) expect(isCount(u.cacheWriteTokens)).toBe(true)
   expect(isCount(u.totalTokens)).toBe(true)
   if (u.reasoningTokens !== undefined) {
     expect(isCount(u.reasoningTokens)).toBe(true)
@@ -92,7 +90,7 @@ describe.skipIf(!REAL_ENABLED)('真机账号：单步与多步工具回合的用
     }
   }, 120_000)
 
-  it('多步工具回合：中间步实时上报水位、末步差额对账与真实输出入账，不爆上下文环且全步通过 DSH 校验', async () => {
+  it('не подменяет статистику отдельных шагов суммарным расходом ACP с инструментами', async () => {
     const real = await createRealAdapter()
     try {
       const sessionId = `real-usage-multi-${Date.now()}` as GenerateOptions['sessionId']
@@ -106,8 +104,8 @@ describe.skipIf(!REAL_ENABLED)('真机账号：单步与多步工具回合的用
         }),
       ]
 
-      const stepUsages: TokenUsage[] = []
       let toolRounds = 0
+      let completed = false
 
       for (let guard = 0; guard < 6; guard += 1) {
         const step = await runStep(real.adapter, {
@@ -117,8 +115,7 @@ describe.skipIf(!REAL_ENABLED)('真机账号：单步与多步工具回合的用
           tools: TOOLS,
           messages,
         })
-        assertValidDshUsage(step.usage)
-        stepUsages.push(step.usage)
+        expect(step.usage).toBeUndefined()
 
         messages.push(createAssistantMessage({
           content: step.blocks,
@@ -140,25 +137,13 @@ describe.skipIf(!REAL_ENABLED)('真机账号：单步与多步工具回合的用
           continue
         }
         expect(step.finishKind).toBe('stop')
+        completed = true
         break
       }
 
       // 至少经历了 1 次工具续轮（即至少 2 个 DSH step）。
       expect(toolRounds).toBeGreaterThanOrEqual(1)
-      expect(stepUsages.length).toBeGreaterThanOrEqual(2)
-
-      // 中间步 outputTokens 为 0，末步承接整轮真实 outputTokens > 0。
-      for (const mid of stepUsages.slice(0, -1)) {
-        expect(mid.outputTokens).toBe(0)
-        expect(mid.inputTokens + (mid.cacheReadTokens ?? 0)).toBeGreaterThan(0)
-      }
-      const last = stepUsages[stepUsages.length - 1]!
-      expect(last.outputTokens).toBeGreaterThan(0)
-
-      // 末步上下文水位应贴近单步上下文，绝不应膨胀成各步总和。
-      const firstPrompt = stepUsages[0]!.inputTokens + (stepUsages[0]!.cacheReadTokens ?? 0) + (stepUsages[0]!.cacheWriteTokens ?? 0)
-      const lastPrompt = last.inputTokens + (last.cacheReadTokens ?? 0) + (last.cacheWriteTokens ?? 0)
-      expect(lastPrompt).toBeLessThan(firstPrompt * 1.8)
+      expect(completed).toBe(true)
     } finally {
       await real.dispose()
     }

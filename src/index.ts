@@ -11,7 +11,7 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, win32 } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { LlmError } from '@deepseek-ai/dsh-llm'
+import { agyError } from './runtime/llm-error.js'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
@@ -241,7 +241,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     }),
     canReadImages: () => attachmentStore !== undefined,
     readImage: (ref, signal) => {
-      if (!attachmentStore) throw new LlmError('Сервис вложений хоста недоступен, чтение изображения невозможно', 'AGY_IMAGE_UNAVAILABLE')
+      if (!attachmentStore) throw agyError('Сервис вложений хоста недоступен, чтение изображения невозможно', 'AGY_IMAGE_UNAVAILABLE')
       return attachmentStore.readImage(ref, signal)
     },
     log,
