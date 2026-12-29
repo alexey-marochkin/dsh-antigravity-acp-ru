@@ -1,6 +1,8 @@
 // 极简 MCP stdio server：initialize / tools/list / tools/call，用于验证 agent 的工具调用链路。
 import fs from 'node:fs'
+import path from 'node:path'
 const LOG = '/tmp/acp-probe/mcp-calls.log'
+fs.mkdirSync(path.dirname(LOG), { recursive: true })
 const log = (s) => fs.appendFileSync(LOG, `${new Date().toISOString().slice(11, 23)} ${s}\n`)
 
 let buffer = ''

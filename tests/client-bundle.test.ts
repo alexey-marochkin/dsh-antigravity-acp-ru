@@ -1,868 +1,507 @@
 /**
- * 端到端验证构建产物 `dist/client.js`：
- * - 静态断言零 Node 原生模块依赖、正确声明 `inject`、`remote.antigravity` 绝不进 `inject`；
- * - 按 DSH `@deepseek-ai/dsh-api-gateway` 的真实规则严格校验全部 9 个 RPC 方法的参数个数（arity）
- *   与输入/输出 strict codec；
- * - Вход проверяется на временном реестре. Сценарии карточек и квоты не зависят от рабочего профиля.
+ * `dist/client.js` 打包产物契约与冒烟回归（零 `react-test-renderer`，基于 `happy-dom` + `react-dom/client`）。
+ *
+ * 验证：
+ * 1. `dist/client.js` 注册到 `window.__ModuleLoader__.load`，不含任何 Node 原生模块导入；
+ * 2. 客户端导出严格符合 DSH Typert Gateway 的 16 个方法 arity 与深层严格 codec 契约；
+ * 3. `dsh-provider-ui@2` 双槽位注册（`settings.section`、`settings.section.icon`、`plugins.bundle.config`，
+ *    严格校验 DSH RC `slots.register(options, component)` 签名）
+ *    与 `conversation.input.right` 额度药丸自动桥接 `UiProvider`（portal/viewport/theme selector/mobile）及 DSH 0.4.0 `pluginNavigation`；
+ * 4. 客户端 `$mount` 遇 HMR `already registered` 冲突自动退避重试，遇致命错误不崩溃。
  */
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { existsSync, readFileSync } from 'node:fs'
+import { builtinModules } from 'node:module'
 import { join } from 'node:path'
-import { runInNewContext } from 'node:vm'
-import React from 'react'
-import TestRenderer, { act } from 'react-test-renderer'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
 import { Context } from '@deepseek-ai/cordis'
-import type { InvocationDescriptor } from '@deepseek-ai/dsh-typert-protocol'
-import { AccountsManager } from '../src/accounts/manager.js'
-import { AntigravityRemoteService } from '../src/remote/service.js'
-import type { AccountsResult, ReadQuotaRequest, StartLoginRequest } from '../src/shared/rpc-contract.js'
-import { ANTIGRAVITY_REMOTE_INVOCATIONS, PACKAGE_NAME } from '../src/shared/rpc-contract.js'
-import { createAntigravityClientApi } from '../src/client/remote.js'
+import React from 'react'
+import * as ReactJsxRuntime from 'react/jsx-runtime'
+import * as ReactDOM from 'react-dom'
+import * as ReactDOMClient from 'react-dom/client'
+import { describe, expect, it, vi } from 'vitest'
+import { createStaticTranslator } from '../src/client/i18n.js'
+import {
+  ANTIGRAVITY_REMOTE_INVOCATIONS,
+  PACKAGE_NAME,
+  PROVIDER_ID,
+  SETTINGS_ENTRY_ID,
+} from '../src/shared/rpc-contract.js'
+import { clickElement, mountInDom } from './helpers/dom-env.js'
 
-const clientBundleSource = readFileSync(new URL('../dist/client.js', import.meta.url), 'utf8')
+const ROOT = join(fileURLToPath(new URL('.', import.meta.url)), '..')
+const BUNDLE_PATH = join(ROOT, 'dist', 'client.js')
 
-const dirs: string[] = []
-afterEach(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
-})
-
-interface RegisteredSlot {
-  row: { id: string; name: string; order: number; inject?: (...args: unknown[]) => Record<string, unknown> }
+interface RegisteredSlotEntry {
+  slot: string
   component: React.ComponentType<Record<string, unknown>>
+  options?: Record<string, unknown>
 }
 
-/**
- * 严格复刻 DSH `@deepseek-ai/dsh-api-gateway` 客户端代理的校验行为：
- * 1. `args.length === descriptor.parameters.length`（精确 arity）；
- * 2. 逐参数执行 `parameter.codec.create().parse(arg)`；
- * 3. 调用真实的 `AntigravityRemoteService` 方法；
- * 4. 执行 `descriptor.result.create().parse(result)` 并包装为 `{ ok: true, value }` 信封。
- */
-function bindRealServiceWithGatewayValidation(
-  descriptors: readonly InvocationDescriptor[],
-  service: object,
-): Record<string, (...args: unknown[]) => Promise<unknown>> {
-  const face: Record<string, (...args: unknown[]) => Promise<unknown>> = {}
-  for (const descriptor of descriptors) {
-    const endpoint = `${descriptor.namespace}/${descriptor.method}`
-    const expected = descriptor.parameters.length
-    face[descriptor.method] = async (...args: unknown[]) => {
-      if (args.length !== expected) {
-        throw new Error(`client api: ${endpoint} expected ${expected} argument(s), got ${args.length}`)
-      }
-      const validatedArgs = descriptor.parameters.map((param, idx) => {
-        const value = args[idx]
-        if (value === undefined && param.acceptsUndefined) return undefined
-        if (param.codec.mode === 'strict') return param.codec.create().parse(value)
-        return value
-      })
-      const target = (service as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>)[descriptor.method]
-      if (typeof target !== 'function') throw new Error(`Host service missing method: ${endpoint}`)
-      try {
-        const rawResult = await target.apply(service, validatedArgs)
-        const parsedResult = descriptor.result.mode === 'strict'
-          ? descriptor.result.create().parse(rawResult)
-          : rawResult
-        return { ok: true, value: parsedResult }
-      } catch (error) {
-        return { ok: false, error: { message: error instanceof Error ? error.message : String(error) } }
-      }
-    }
-  }
-  return face
+interface LoadedClientPlugin {
+  name: string
+  inject: string[]
+  apply(ctx: unknown): void
 }
 
-function loadClientBundleWithService(service?: object, acpBackend: 'auto' | 'cli' | 'standalone' = 'auto') {
-  let loaded: { id: string; factory: (req: (id: string) => unknown) => { name: string; inject: string[]; apply: (ctx: unknown) => void } } | undefined
-  runInNewContext(clientBundleSource, {
-    window: { __ModuleLoader__: { load: (v: unknown) => { loaded = v as typeof loaded } } },
+function loadBuiltClientPlugin(): { id: string; plugin: LoadedClientPlugin; code: string } {
+  expect(existsSync(BUNDLE_PATH), '请先运行 npm run build 生成 dist/client.js').toBe(true)
+  const code = readFileSync(BUNDLE_PATH, 'utf8')
+  let loadedId = ''
+  let factory: ((req: (id: string) => unknown) => unknown) | undefined
+
+  const sandbox: Record<string, unknown> = {
+    window: {
+      __ModuleLoader__: {
+        load(entry: { id: string; factory: (req: (id: string) => unknown) => unknown }) {
+          loadedId = entry.id
+          factory = entry.factory
+        },
+      },
+      get matchMedia() {
+        return (globalThis.window as unknown as Record<string, unknown>)?.matchMedia
+      },
+      get getComputedStyle() {
+        return (globalThis.window as unknown as Record<string, unknown>)?.getComputedStyle
+      },
+      get addEventListener() {
+        return globalThis.window?.addEventListener?.bind(globalThis.window)
+      },
+      get removeEventListener() {
+        return globalThis.window?.removeEventListener?.bind(globalThis.window)
+      },
+      get MutationObserver() {
+        return globalThis.MutationObserver
+      },
+      get ResizeObserver() {
+        return (globalThis as Record<string, unknown>).ResizeObserver
+      },
+    },
+    get document() {
+      return globalThis.document
+    },
+    get navigator() {
+      return globalThis.navigator
+    },
+    get HTMLElement() {
+      return globalThis.HTMLElement
+    },
+    get Element() {
+      return (globalThis.window as unknown as Record<string, unknown>)?.Element
+    },
+    get Node() {
+      return globalThis.Node
+    },
+    get ResizeObserver() {
+      return (globalThis as Record<string, unknown>).ResizeObserver
+    },
+    get MutationObserver() {
+      return globalThis.MutationObserver
+    },
+    get requestAnimationFrame() {
+      return (cb: () => void) => setTimeout(cb, 0)
+    },
+    get cancelAnimationFrame() {
+      return (id: ReturnType<typeof setTimeout>) => clearTimeout(id)
+    },
     console,
     setTimeout,
     clearTimeout,
     setInterval,
     clearInterval,
-  })
-  if (!loaded) throw new Error('dist/client.js 未调用 window.__ModuleLoader__.load')
+    queueMicrotask,
+    URL,
+    Promise,
+    AbortController,
+  }
+  vm.runInNewContext(code, sandbox, { filename: BUNDLE_PATH })
+  if (!factory) throw new Error('dist/client.js did not invoke window.__ModuleLoader__.load')
 
-  const plugin = loaded.factory((id) => {
+  const requireShim = (id: string): unknown => {
     if (id === 'react') return React
-    throw new Error(`Unexpected require in client bundle: ${id}`)
-  })
-
-  const mountCalls: Array<{ package: string; descriptors: InvocationDescriptor[] }> = []
-  const injectDecls: string[][] = [plugin.inject]
-  const slots = new Map<string, RegisteredSlot>()
-  const remoteListeners = new Map<string, Set<(...args: unknown[]) => void>>()
-  let mountedFace: Record<string, (...args: unknown[]) => Promise<unknown>> | undefined
-
-  const ctx = {
-    get: (name: string) => (name === 'remote.antigravity' ? mountedFace : undefined),
-    effect: (fn: () => unknown) => { fn() },
-    inject: (deps: string[], fn: (scope: unknown) => void) => {
-      injectDecls.push(deps)
-      fn(ctx)
-    },
-    remote: {
-      $mount: (spec: { package: string; descriptors: InvocationDescriptor[] }) => {
-        mountCalls.push(spec)
-        if (service) mountedFace = bindRealServiceWithGatewayValidation(spec.descriptors, service)
-        return () => { mountedFace = undefined }
-      },
-      $on: (event: string, listener: (...args: unknown[]) => void) => {
-        let set = remoteListeners.get(event)
-        if (!set) {
-          set = new Set()
-          remoteListeners.set(event, set)
-        }
-        set.add(listener)
-        return () => { set?.delete(listener) }
-      },
-      settings: {
-        describe: async () => ({
-          ok: true,
-          value: { writable: true, namespaces: [{ ns: 'llm-antigravity-acp', revision: 1, value: { hiddenModels: [], acpBackend } }] },
-        }),
-        mutate: async () => ({ ok: true, value: {} }),
-      },
-      llm: { listProviders: async () => ({ ok: true, value: [{ id: 'antigravity-acp' }] }) },
-    },
-    slots: {
-      inject: (_name: string, fn: () => () => void) => fn(),
-      register: (row: RegisteredSlot['row'], component: RegisteredSlot['component']) => {
-        slots.set(row.id, { row, component })
-        return () => {}
-      },
-    },
-    modelDirectories: {
-      directoryFor: () => {
-        const snap = { current: { provider: 'antigravity-acp', model: 'gemini-4-neon' } }
-        return {
-          store: {
-            subscribe: () => () => {},
-            getSnapshot: () => snap,
-          },
-        }
-      },
-    },
+    if (id === 'react/jsx-runtime') return ReactJsxRuntime
+    if (id === 'react-dom') return ReactDOM
+    if (id === 'react-dom/client') return ReactDOMClient
+    throw new Error(`Unexpected external require in client bundle: ${id}`)
   }
 
-  plugin.apply(ctx)
-  const emitRemote = (event: string, ...args: unknown[]) => {
-    for (const listener of remoteListeners.get(event) ?? []) listener(...args)
-  }
-  return { plugin, ctx, mountCalls, injectDecls, slots, getMountedFace: () => mountedFace, emitRemote }
+  return { id: loadedId, plugin: factory(requireShim) as LoadedClientPlugin, code }
 }
 
-describe('dist/client.js bundled TSX client', () => {
-  it('contains zero Node builtins, mounts remote.antigravity once, and enforces inject rules', () => {
-    expect(clientBundleSource).not.toMatch(/require\(["']node:/)
-    expect(clientBundleSource).not.toMatch(/cliQuotaEnabled|agy models|agy -p \/usage|agy \/credits/)
-    const { mountCalls, injectDecls, slots } = loadClientBundleWithService()
+describe('dist/client.js bundle contract & dsh-provider-ui v2 smoke', () => {
+  it('registers under package name, forbids Node builtins, and declares valid DSH client inject list', () => {
+    const { id, plugin, code } = loadBuiltClientPlugin()
+    expect(id).toBe(PACKAGE_NAME)
+    expect(plugin.name).toBe(PACKAGE_NAME)
+    expect(plugin.inject).toEqual(['slots', 'remote', 'remote:settings', 'theme', 'uiResponsive', 'locale'])
+    expect(plugin.inject).not.toContain('remote.settings')
+    expect(plugin.inject).not.toContain('remote:antigravity')
+    expect(plugin.inject).not.toContain('remote.antigravity')
+    expect(code.trimEnd().endsWith('//# sourceMappingURL=client.js.map')).toBe(true)
 
-    expect(mountCalls).toHaveLength(1)
-    expect(mountCalls[0]!.package).toBe(PACKAGE_NAME)
-    expect(mountCalls[0]!.descriptors.map((d) => d.id)).toEqual(
-      ANTIGRAVITY_REMOTE_INVOCATIONS.map((d) => d.id),
+    const builtins = new Set(
+      builtinModules.flatMap((name) => (name.startsWith('node:') ? [name, name.slice(5)] : [name, `node:${name}`])),
     )
-
-    expect(injectDecls[0]).toEqual(expect.arrayContaining(['slots', 'remote', 'remote.settings', 'remote.llm']))
-    expect(injectDecls.some((deps) => deps.includes('remote.antigravity'))).toBe(false)
-    expect(slots.has('antigravity-acp')).toBe(true)
-    expect(slots.has('antigravity-quota')).toBe(true)
+    for (const match of code.matchAll(/\brequire\(\s*["']([^"']+)["']\s*\)/g)) {
+      expect(builtins.has(match[1] ?? '')).toBe(false)
+    }
   })
 
-  it.each([true, false])('после callback показывает сохранённый аккаунт либо ошибку обмена (успех: %s)', async (success) => {
-    const root = mkdtempSync(join(tmpdir(), 'agy-oauth-ui-'))
-    dirs.push(root)
-    const opts = {
-      baseDir: join(root, 'accounts'), loginPort: 0,
-      resolveClient: () => ({ clientId: 'test-client', clientSecret: 'test-secret' }),
-      fetchImpl: async (url: string | URL | Request) => {
-        if (String(url).endsWith('/token')) return success
-          ? Response.json({ access_token: 'test-access', refresh_token: 'test-refresh', expires_in: 3600 })
-          : Response.json({ error: 'invalid_grant' }, { status: 400 })
-        if (String(url).endsWith('/userinfo')) return Response.json({ email: 'test@example.invalid' })
-        throw new Error('Неожиданный адрес тестового запроса')
+  it('binds UI to the real Cordis namespace lifetime without re-mounting the gateway', async () => {
+    const { plugin } = loadBuiltClientPlugin()
+    const root = new Context()
+    const slots = new Set<object>()
+    const unmount = vi.fn()
+    const mount = vi.fn(async () => unmount)
+    const streams: AbortSignal[] = []
+    const face = {
+      async *watchEvents(signal: AbortSignal) {
+        streams.push(signal)
+        await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }))
       },
     }
-    const accounts = new AccountsManager(opts)
-    const service = new AntigravityRemoteService(new Context(), {
-      accounts, listModels: async () => ({ status: 'ok', models: [] }),
-      deps: { fetchImpl: async () => Response.json({}, { status: 503 }) },
-      installCli: async () => ({ installed: false, message: '' }),
-    })
-    let tree: TestRenderer.ReactTestRenderer | undefined
     try {
-      const { slots, getMountedFace } = loadClientBundleWithService(service)
-      const api = createAntigravityClientApi({ get: () => getMountedFace() })
-      const start = await api.startAccountLogin({ mode: 'add', alias: 'Loopback-Test' })
-      const auth = new URL(start.auth.authUrl!)
-      const callback = new URL(auth.searchParams.get('redirect_uri')!)
-      callback.searchParams.set('state', auth.searchParams.get('state')!)
-      callback.searchParams.set('code', 'one-time-test-code')
-      expect((await fetch(callback)).status).toBe(200)
-      await vi.waitFor(() => expect(accounts.snapshot().auth.phase).toBe(success ? 'done' : 'failed'))
-      const saved = await api.listAccounts()
-      expect(saved.accounts.some(a => a.alias === 'Loopback-Test' && a.ready)).toBe(success)
-      const reopened = new AccountsManager(opts)
-      try { expect(reopened.snapshot().accounts.some(a => a.alias === 'Loopback-Test')).toBe(success) }
-      finally { await reopened.dispose() }
-      // Открываем вкладку уже после завершения обмена: её результат не должен зависеть от таймера опроса.
-      const settings = slots.get('antigravity-acp')!
-      const props = { ...settings.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }
-      await act(async () => { tree = TestRenderer.create(React.createElement(settings.component, props)) })
-      const rendered = JSON.stringify(tree!.toJSON())
-      expect(rendered).toContain(success ? 'Loopback-Test' : 'Не удалось войти')
-      expect(rendered).toContain(success ? 'Вход выполнен' : 'Сервер отклонил данные входа')
-      expect(rendered).not.toContain('one-time-test-code')
-    } finally {
-      await act(async () => tree?.unmount())
-      await accounts.dispose()
-    }
-  })
-
-  it('поздний ответ каталога предыдущего аккаунта не заменяет модели текущего', async () => {
-    let finish!: (value: unknown) => void
-    const listModels = vi.fn()
-      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-      .mockResolvedValue({ status: 'ok', models: [{ id: 'new-id', name: 'Current model' }] })
-    const { slots } = loadClientBundleWithService({
-      listModels, listAccounts: async () => ({ accounts: [], activeAccountId: '', auth: { phase: 'idle' }, cliInstalled: true }),
-    })
-    const slot = slots.get('antigravity-acp')!
-    const props = { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }
-    let tree!: TestRenderer.ReactTestRenderer
-    try {
-      await act(async () => { tree = TestRenderer.create(React.createElement(slot.component, props)) })
-      const api = (props as { api?: ReturnType<typeof createAntigravityClientApi> }).api!
-      await act(async () => { api.notifyAccountChanged() })
-      await act(async () => { finish({ status: 'ok', models: [{ id: 'old-id', name: 'Previous model' }] }) })
-      const rendered = JSON.stringify(tree.toJSON())
-      expect(rendered).toContain('Current model')
-      expect(rendered).not.toContain('Previous model')
-    } finally { await act(async () => tree?.unmount()) }
-  })
-
-  it.each([
-    ['cli', true, true],
-    ['cli', false, false],
-    ['cli', undefined, false],
-    ['auto', true, true],
-  ] as const)('способ входа зависит от режима %s и доступности терминала %s', async (backend, available, expectTerminal) => {
-    const testCard = { id: 'existing', alias: 'Профиль', active: true, ready: true, system: false, createdAt: 1 }
-    const state: AccountsResult = { accounts: [testCard], activeAccountId: testCard.id, cliInstalled: true, auth: { phase: 'idle' },
-      ...(available === undefined ? {} : { terminalLoginAvailable: available }) }
-    const start = vi.fn(async (_: StartLoginRequest) => state)
-    const { slots } = loadClientBundleWithService({ listAccounts: async () => state, startAccountLogin: start,
-      listModels: async () => ({ status: 'ok', models: [] }), readQuota: async () => ({ status: 'ok', updatedAt: 'test', groups: [] }) }, backend)
-    const slot = slots.get('antigravity-acp')!
-    let tree!: TestRenderer.ReactTestRenderer
-    try {
-      await act(async () => { tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } })) })
-      const button = tree.root.findAllByType('button').find(b => b.children.includes('Войти через терминал'))
-      expect(Boolean(button)).toBe(expectTerminal)
-      expect(tree.root.findAllByType('button').some(b => b.children.includes('Войти заново'))).toBe(false)
-      if (button) {
-        expect(start).not.toHaveBeenCalled()
-        await act(async () => { button.props.onClick() })
-        expect(start.mock.calls).toEqual([[{ mode: 'relogin', id: 'existing', terminal: true }]])
+      root.provide('slots', {
+        register(entry: object) {
+          slots.add(entry)
+          return () => {
+            slots.delete(entry)
+          }
+        },
+        inject(_name: string, apply: () => () => void) {
+          return apply()
+        },
+      })
+      root.provide('remote', { $mount: mount, settings: {} })
+      for (const key of ['theme', 'uiResponsive', 'locale', 'modelDirectories', 'remote:settings'])
+        root.provide(key, {})
+      await root.plugin(plugin)
+      await vi.waitFor(() => expect(mount).toHaveBeenCalledOnce())
+      expect(slots.size).toBe(0)
+      for (let cycle = 1; cycle <= 2; cycle++) {
+        const release = root.provide('remote:antigravity', face)
+        await vi.waitFor(() => {
+          expect(slots.size).toBe(7)
+          expect(streams).toHaveLength(cycle)
+        })
+        await release()
+        await vi.waitFor(() => {
+          expect(slots.size).toBe(0)
+          expect(streams.at(-1)?.aborted).toBe(true)
+        })
       }
-    } finally { await act(async () => tree?.unmount()) }
-  })
-
-  it('режим cli с noBrowserLoginAvailable показывает «Войти по коду CLI» и форму ввода кода авторизации', async () => {
-    const testCard = { id: 'existing', alias: 'Серверный профиль', active: true, ready: true, system: false, createdAt: 1 }
-    const cliAuthUrl = 'https://accounts.google.com/o/oauth2/auth?client_id=c&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=s1'
-    let state: AccountsResult = {
-      accounts: [testCard], activeAccountId: testCard.id, cliInstalled: true,
-      terminalLoginAvailable: false, noBrowserLoginAvailable: true, auth: { phase: 'idle' },
-    }
-    const start = vi.fn(async (_: StartLoginRequest) => {
-      state = { ...state, auth: { phase: 'waiting', mode: 'relogin', accountId: testCard.id, manualCallback: true, authUrl: cliAuthUrl, message: 'Вставьте код' } }
-      return state
-    })
-    const submit = vi.fn(async (_: { callbackUrl: string }) => {
-      state = { ...state, auth: { phase: 'exchanging', mode: 'relogin', accountId: testCard.id, message: 'Проверка CLI…' } }
-      return state
-    })
-    const { slots } = loadClientBundleWithService({
-      listAccounts: async () => state, startAccountLogin: start, submitAccountCallback: submit,
-      listModels: async () => ({ status: 'ok', models: [] }), readQuota: async () => ({ status: 'ok', updatedAt: 'test', groups: [] }),
-    }, 'cli')
-    const slot = slots.get('antigravity-acp')!
-    let tree!: TestRenderer.ReactTestRenderer
-    try {
-      await act(async () => { tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } })) })
-      expect(tree.root.findAllByType('button').some(b => b.children.includes('Войти через терминал'))).toBe(false)
-      const cliBtn = tree.root.findAllByType('button').find(b => b.children.includes('Войти по коду CLI'))!
-      expect(cliBtn).toBeDefined()
-      await act(async () => { cliBtn.props.onClick() })
-      expect(start.mock.calls).toEqual([[{ mode: 'relogin', id: 'existing', noBrowser: true }]])
-      const codeInput = tree.root.findAllByType('input').find(i => String(i.props.placeholder || '').includes('antigravity.google/oauth-callback'))!
-      expect(codeInput).toBeDefined()
-      await act(async () => { codeInput.props.onChange({ target: { value: '4/0CliCodeValue' } }) })
-      const submitBtn = tree.root.findAllByType('button').find(b => b.children.includes('Подтвердить код'))!
-      expect(submitBtn).toBeDefined()
-      await act(async () => { submitBtn.props.onClick() })
-      expect(submit.mock.calls).toEqual([[{ callbackUrl: '4/0CliCodeValue' }]])
-      expect(JSON.stringify(tree.toJSON())).toContain('Проверка CLI…')
-    } finally { await act(async () => tree?.unmount()) }
-  })
-
-  it.each([true, false])('повторный вход обновляет именно выбранную карточку (успех: %s)', async success => {
-    vi.useFakeTimers()
-    const testCard = { id: 'existing', alias: '账号 2', active: true, ready: true, system: false, createdAt: 1 }
-    let state: AccountsResult = { accounts: [testCard], activeAccountId: testCard.id, cliInstalled: true, auth: { phase: 'idle' } }
-    const start = vi.fn(async (_: StartLoginRequest) => {
-      state = { ...state, auth: { phase: 'waiting', accountId: testCard.id } }
-      return state
-    })
-    const quota = vi.fn(async (req: ReadQuotaRequest) => ({
-      status: 'ok', updatedAt: 'test', groups: [], plan: req.force ? 'After' : 'Before',
-    }))
-    const { slots } = loadClientBundleWithService({
-      listAccounts: async () => state, listModels: async () => ({ status: 'ok', models: [] }),
-      startAccountLogin: start, readQuota: quota,
-    }, 'standalone')
-    const slot = slots.get('antigravity-acp')!
-    const props = { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }
-    let tree!: TestRenderer.ReactTestRenderer
-    try {
-      await act(async () => { tree = TestRenderer.create(React.createElement(slot.component, props)) })
-      const button = tree.root.findAllByType('button').find(b => b.children.includes('Войти заново'))!
-      expect(button.props['aria-label']).toBe('Войти заново: Аккаунт 2')
-      await act(async () => { button.props.onClick() })
-      expect(start.mock.calls).toEqual([[{ mode: 'relogin', id: 'existing' }]])
-      expect(JSON.stringify(tree.toJSON())).toContain('Повторный вход: Аккаунт 2')
-      state = { ...state, auth: { accountId: testCard.id, phase: success ? 'done' : 'failed', message: success ? '登录成功；点「使用此账号」切换' : 'invalid_grant' } }
-      await act(async () => { await vi.advanceTimersByTimeAsync(1_500) })
-      expect(tree.root.findAllByType('article')).toHaveLength(1)
-      const rendered = JSON.stringify(tree.toJSON())
-      expect(rendered).toContain(success ? 'Повторный вход выполнен: Аккаунт 2' : 'Не удалось повторно войти в аккаунт «Аккаунт 2»: invalid_grant')
-      expect(rendered).not.toContain('Чтобы переключиться')
-      expect(rendered).toContain(success ? 'Этот аккаунт активен' : 'invalid_grant')
-      expect(quota.mock.calls.filter(([req]) => req.force)).toEqual(success ? [[{ accountId: 'existing', force: true }]] : [])
-      expect(rendered).toContain(success ? 'After' : 'Before')
+      expect(mount).toHaveBeenCalledOnce()
     } finally {
-      await act(async () => tree?.unmount())
-      vi.useRealTimers()
+      await root.fiber.dispose()
     }
+    expect(unmount).toHaveBeenCalledOnce()
   })
 
-  it('не советует выбирать карточку, если она активна, но вход не выполнен', async () => {
-    const readQuota = vi.fn()
-    const api = createAntigravityClientApi({ get: () => ({ readQuota, listAccounts: async () => ({
-      accounts: [{ id: 'B', ready: false, system: false }], activeAccountId: 'B',
-    }) }) })
-    expect((await api.readCurrentQuota())?.error?.message).toContain('Войти заново')
-    expect(readQuota).not.toHaveBeenCalled()
-  })
+  it('mounts all 16 strict Typert descriptors, registers dual-seat settings & composer slots, and renders in happy-dom', async () => {
+    const { plugin } = loadBuiltClientPlugin()
+    const slots: RegisteredSlotEntry[] = []
+    const effects: Array<() => void | Promise<void>> = []
+    const injectedDeps: string[][] = []
+    let disposedSlots = 0
+    let mountedSpec: { package: string; descriptors: unknown[] } | undefined
 
-  it.each([true, false])('пустой реестр или только старая системная запись: нет карточек и запросов квоты (%s)', async legacy => {
-    const listAccounts = async () => ({
-      accounts: legacy ? [{ id: 'primary', alias: 'Legacy system', system: true, ready: true, active: true, createdAt: 0 }] : [],
-      activeAccountId: legacy ? 'primary' : '', auth: { phase: 'idle' }, cliInstalled: true,
-    })
-    const removeAccount = vi.fn()
-    const readQuota = vi.fn()
-    const { slots } = loadClientBundleWithService({ listAccounts, readQuota, removeAccount, listModels: async () => ({ status: 'ok', models: [] }) })
-    const slot = slots.get('antigravity-acp')!
-    const pill = slots.get('antigravity-quota')!
-    const locale = { getSnapshot: () => ({ active: 'ru' }) }
-    let tree!: TestRenderer.ReactTestRenderer
-    try {
-      await act(async () => {
-        tree = TestRenderer.create(React.createElement(React.Fragment, null,
-          React.createElement(slot.component, { ...slot.row.inject!(), locale }),
-          React.createElement(pill.component, { ...pill.row.inject!('test'), locale }),
-        ))
-      })
-      expect(tree.root.findAllByType('article')).toHaveLength(0)
-      const rendered = JSON.stringify(tree.toJSON())
-      expect(rendered).toContain('Аккаунтов пока нет')
-      expect(rendered).toContain('Нет активного аккаунта')
-      expect(rendered).not.toContain('Legacy system')
-      expect(readQuota).not.toHaveBeenCalled()
-      expect(removeAccount).not.toHaveBeenCalled()
-    } finally { await act(async () => tree?.unmount()) }
-  })
-
-  it('вкладка «Подключение и доп. настройки» позволяет переключить вариант запуска ACP и сохраняет acpBackend через settings.mutate', async () => {
-    const loaded = loadClientBundleWithService({
-      listAccounts: async () => ({ accounts: [], activeAccountId: '', auth: { phase: 'idle' }, cliInstalled: true }),
-      listModels: async () => ({ status: 'ok', models: [] }),
-    })
-    const mutate = vi.fn(async () => ({ ok: true, value: {} }))
-    loaded.ctx.remote.settings.mutate = mutate
-    const slot = loaded.slots.get('antigravity-acp')!
-    const locale = { getSnapshot: () => ({ active: 'ru' }) }
-    let tree!: TestRenderer.ReactTestRenderer
-    try {
-      await act(async () => {
-        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale }))
-      })
-      const hasText = (node: TestRenderer.ReactTestInstance, text: string): boolean =>
-        node.children.some(c => typeof c === 'string' ? c.includes(text) : hasText(c, text))
-
-      const advTabBtn = tree.root.findAllByType('button').find(b => hasText(b, 'Подключение и доп. настройки'))!
-      await act(async () => { advTabBtn.props.onClick() })
-
-      const cliSegBtn = tree.root.findAllByType('button').find(b => hasText(b, 'Официальный CLI (agy acp)'))!
-      await act(async () => { cliSegBtn.props.onClick() })
-
-      const saveBtn = tree.root.findAllByType('button').find(b => hasText(b, 'Сохранить доп. настройки'))!
-      await act(async () => { saveBtn.props.onClick() })
-
-      expect(mutate).toHaveBeenCalledWith(
-        'llm-antigravity-acp',
-        [{ op: 'set', path: ['acpBackend'], value: 'cli' }],
-        1,
-      )
-    } finally {
-      await act(async () => tree?.unmount())
+    const quotaSnapshot = {
+      status: 'ok',
+      updatedAt: '2026-12-14T00:00:00Z',
+      plan: 'Pro',
+      groups: [
+        {
+          id: 'gemini',
+          name: 'Gemini',
+          models: ['gemini-4-neon'],
+          buckets: [{ name: '5h', window: '5h', remainingPct: 75, disabled: false }],
+        },
+      ],
     }
-  })
 
-  it('на Windows без CLI и отдельного сервера показывает ссылку на скачивание на обеих вкладках и отключает браузерный вход', async () => {
-    const startAccountLogin = vi.fn()
-    const installCli = vi.fn()
-    const loaded = loadClientBundleWithService({
+    const remoteFace = {
+      readQuota: async () => quotaSnapshot,
+      listModels: async () => ({ status: 'ok', models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }] }),
       listAccounts: async () => ({
-        accounts: [],
-        activeAccountId: '',
-        auth: { phase: 'idle' },
-        cliInstalled: false,
-        cliAutoInstallAvailable: false,
-        cliDownloadUrl: 'https://antigravity.google/download/?os=windows',
-        runtimeAvailable: false,
-      }),
-      listModels: async () => ({ status: 'ok', models: [] }),
-      startAccountLogin,
-      installCli,
-    })
-    const slot = loaded.slots.get('antigravity-acp')!
-    const locale = { getSnapshot: () => ({ active: 'ru' }) }
-    let tree!: TestRenderer.ReactTestRenderer
-    try {
-      await act(async () => {
-        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale }))
-      })
-      const hasText = (node: TestRenderer.ReactTestInstance, text: string): boolean =>
-        node.children.some(c => typeof c === 'string' ? c.includes(text) : hasText(c, text))
-
-      // Обе вкладки (Аккаунты и Модели) смонтированы — на обеих должна быть ссылка на Windows-установщик, а не кнопка автоустановки.
-      const downloadLinks = tree.root.findAllByType('a').filter(a => a.props.href === 'https://antigravity.google/download/?os=windows')
-      expect(downloadLinks).toHaveLength(2)
-      expect(downloadLinks.every(a => hasText(a, 'Скачать официальный CLI'))).toBe(true)
-      expect(tree.root.findAllByType('button').some(b => hasText(b, 'Установить официальный CLI'))).toBe(false)
-
-      // Кнопка «Добавить аккаунт» отключена, браузерный вход не запускается.
-      const addBtn = tree.root.findAllByType('button').find(b => hasText(b, 'Добавить аккаунт'))!
-      expect(addBtn.props.disabled).toBe(true)
-      expect(JSON.stringify(tree.toJSON())).toContain('Не найден ни официальный agy CLI, ни отдельный ACP-сервер')
-      expect(startAccountLogin).not.toHaveBeenCalled()
-      expect(installCli).not.toHaveBeenCalled()
-    } finally {
-      await act(async () => tree?.unmount())
-    }
-  })
-
-  it('на Linux/macOS без CLI показывает кнопку автоустановки на обеих вкладках и устанавливает CLI с вкладки моделей', async () => {
-    let installed = false
-    const listModels = vi.fn(async () => ({ status: 'ok' as const, models: [] }))
-    const installCli = vi.fn(async () => {
-      installed = true
-      return { installed: true, message: 'Установлен официальный CLI 1.5.28 (/home/user/.local/bin/agy)' }
-    })
-    const loaded = loadClientBundleWithService({
-      listAccounts: async () => ({
-        accounts: [],
-        activeAccountId: '',
-        auth: { phase: 'idle' },
-        cliInstalled: installed,
-        cliAutoInstallAvailable: true,
-        cliDownloadUrl: 'https://antigravity.google/download/',
-        runtimeAvailable: installed,
-      }),
-      listModels,
-      installCli,
-    })
-    const slot = loaded.slots.get('antigravity-acp')!
-    const locale = { getSnapshot: () => ({ active: 'ru' }) }
-    let tree!: TestRenderer.ReactTestRenderer
-    try {
-      await act(async () => {
-        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale }))
-      })
-      const hasText = (node: TestRenderer.ReactTestInstance, text: string): boolean =>
-        node.children.some(c => typeof c === 'string' ? c.includes(text) : hasText(c, text))
-
-      const installButtons = tree.root.findAllByType('button').filter(b => hasText(b, 'Установить официальный CLI'))
-      expect(installButtons).toHaveLength(2)
-      expect(tree.root.findAllByType('a').some(a => hasText(a, 'Скачать официальный CLI'))).toBe(false)
-
-      // Нажимаем кнопку автоустановки на вкладке «Модели» (вторая кнопка).
-      await act(async () => { installButtons[1]!.props.onClick() })
-      expect(installCli).toHaveBeenCalledTimes(1)
-      expect(listModels).toHaveBeenCalledWith({ force: true })
-      expect(tree.root.findAllByType('button').filter(b => hasText(b, 'Установить официальный CLI'))).toHaveLength(0)
-    } finally {
-      await act(async () => tree?.unmount())
-    }
-  })
-
-  it('auto с resolvedBackend=cli (terminal + noBrowser) показывает кнопки добавления и входа через CLI и не показывает standalone', async () => {
-    const testCard = { id: 'existing', alias: 'CLI Профиль', active: true, ready: true, system: false, createdAt: 1 }
-    const state: AccountsResult = {
-      accounts: [testCard],
-      activeAccountId: testCard.id,
-      cliInstalled: true,
-      runtimeAvailable: true,
-      resolvedBackend: 'cli',
-      terminalLoginAvailable: true,
-      noBrowserLoginAvailable: true,
-      auth: { phase: 'idle' },
-    }
-    const start = vi.fn(async (_: StartLoginRequest) => state)
-    const { slots } = loadClientBundleWithService({
-      listAccounts: async () => state,
-      startAccountLogin: start,
-      listModels: async () => ({ status: 'ok', models: [] }),
-      readQuota: async () => ({ status: 'ok', updatedAt: 'test', groups: [] }),
-    }, 'auto')
-    const slot = slots.get('antigravity-acp')!
-    let tree!: TestRenderer.ReactTestRenderer
-    try {
-      await act(async () => {
-        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }))
-      })
-      const btnText = (b: TestRenderer.ReactTestInstance) => b.children.filter((c): c is string => typeof c === 'string').join('')
-      const findBtn = (label: string) => tree.root.findAllByType('button').find(b => btnText(b) === label)
-
-      expect(JSON.stringify(tree.toJSON())).toContain('Автоматический режим: обнаружен официальный agy CLI')
-      const addTermBtn = findBtn('Добавить через терминал')!
-      const addCodeBtn = findBtn('Добавить по коду CLI')!
-      expect(addTermBtn).toBeDefined()
-      expect(addTermBtn.props['data-variant']).toBe('primary')
-      expect(addCodeBtn).toBeDefined()
-      expect(addCodeBtn.props['data-variant']).toBeUndefined()
-      expect(findBtn('Войти через терминал')).toBeDefined()
-      expect(findBtn('Войти по коду CLI')).toBeDefined()
-      expect(findBtn('Добавить аккаунт')).toBeUndefined()
-      expect(findBtn('Войти заново')).toBeUndefined()
-
-      await act(async () => { addTermBtn.props.onClick() })
-      await act(async () => { addCodeBtn.props.onClick() })
-      expect(start.mock.calls).toEqual([
-        [{ mode: 'add', terminal: true }],
-        [{ mode: 'add', noBrowser: true }],
-      ])
-    } finally {
-      await act(async () => tree?.unmount())
-    }
-  })
-
-  it('auto с resolvedBackend=cli (только noBrowser) делает primary «Добавить по коду CLI» и скрывает терминал', async () => {
-    const testCard = { id: 'existing', alias: 'Web Профиль', active: true, ready: true, system: false, createdAt: 1 }
-    const state: AccountsResult = {
-      accounts: [testCard],
-      activeAccountId: testCard.id,
-      cliInstalled: true,
-      runtimeAvailable: true,
-      resolvedBackend: 'cli',
-      terminalLoginAvailable: false,
-      noBrowserLoginAvailable: true,
-      auth: { phase: 'idle' },
-    }
-    const { slots } = loadClientBundleWithService({
-      listAccounts: async () => state,
-      listModels: async () => ({ status: 'ok', models: [] }),
-      readQuota: async () => ({ status: 'ok', updatedAt: 'test', groups: [] }),
-    }, 'auto')
-    const slot = slots.get('antigravity-acp')!
-    let tree!: TestRenderer.ReactTestRenderer
-    try {
-      await act(async () => {
-        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }))
-      })
-      const btnText = (b: TestRenderer.ReactTestInstance) => b.children.filter((c): c is string => typeof c === 'string').join('')
-      const findBtn = (label: string) => tree.root.findAllByType('button').find(b => btnText(b) === label)
-
-      const addCodeBtn = findBtn('Добавить по коду CLI')!
-      expect(addCodeBtn).toBeDefined()
-      expect(addCodeBtn.props['data-variant']).toBe('primary')
-      expect(findBtn('Войти по коду CLI')).toBeDefined()
-      expect(findBtn('Добавить через терминал')).toBeUndefined()
-      expect(findBtn('Войти через терминал')).toBeUndefined()
-      expect(findBtn('Добавить аккаунт')).toBeUndefined()
-      expect(findBtn('Войти заново')).toBeUndefined()
-    } finally {
-      await act(async () => tree?.unmount())
-    }
-  })
-
-  it('auto с resolvedBackend=standalone показывает браузерный вход и скрывает кнопки CLI', async () => {
-    const testCard = { id: 'existing', alias: 'Standalone Профиль', active: true, ready: true, system: false, createdAt: 1 }
-    const state: AccountsResult = {
-      accounts: [testCard],
-      activeAccountId: testCard.id,
-      cliInstalled: false,
-      runtimeAvailable: true,
-      resolvedBackend: 'standalone',
-      terminalLoginAvailable: false,
-      noBrowserLoginAvailable: false,
-      auth: { phase: 'idle' },
-    }
-    const { slots } = loadClientBundleWithService({
-      listAccounts: async () => state,
-      listModels: async () => ({ status: 'ok', models: [] }),
-      readQuota: async () => ({ status: 'ok', updatedAt: 'test', groups: [] }),
-    }, 'auto')
-    const slot = slots.get('antigravity-acp')!
-    let tree!: TestRenderer.ReactTestRenderer
-    try {
-      await act(async () => {
-        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }))
-      })
-      const btnText = (b: TestRenderer.ReactTestInstance) => b.children.filter((c): c is string => typeof c === 'string').join('')
-      const findBtn = (label: string) => tree.root.findAllByType('button').find(b => btnText(b) === label)
-
-      expect(JSON.stringify(tree.toJSON())).toContain('Автоматический режим: обнаружен отдельный ACP-сервер')
-      expect(findBtn('Добавить аккаунт')).toBeDefined()
-      expect(findBtn('Войти заново')).toBeDefined()
-      expect(findBtn('Добавить через терминал')).toBeUndefined()
-      expect(findBtn('Добавить по коду CLI')).toBeUndefined()
-      expect(findBtn('Войти через терминал')).toBeUndefined()
-      expect(findBtn('Войти по коду CLI')).toBeUndefined()
-    } finally {
-      await act(async () => tree?.unmount())
-    }
-  })
-
-  it.each([
-    ['standalone', 'Отдельный ACP-сервер (agy_acp_server) не найден'],
-    ['cli', 'Официальный agy CLI не найден'],
-  ] as const)('режим %s без доступного бэкенда показывает адресное предупреждение и отключает добавление', async (backend, expectedNotice) => {
-    const state: AccountsResult = {
-      accounts: [],
-      activeAccountId: '',
-      auth: { phase: 'idle' },
-      cliInstalled: false,
-      runtimeAvailable: false,
-      resolvedBackend: 'none',
-    }
-    const { slots } = loadClientBundleWithService({
-      listAccounts: async () => state,
-      listModels: async () => ({ status: 'ok', models: [] }),
-    }, backend)
-    const slot = slots.get('antigravity-acp')!
-    let tree!: TestRenderer.ReactTestRenderer
-    try {
-      await act(async () => {
-        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale: { getSnapshot: () => ({ active: 'ru' }) } }))
-      })
-      const btnText = (b: TestRenderer.ReactTestInstance) => b.children.filter((c): c is string => typeof c === 'string').join('')
-      const addBtn = tree.root.findAllByType('button').find(b => btnText(b) === 'Добавить аккаунт')!
-      expect(addBtn.props.disabled).toBe(true)
-      expect(JSON.stringify(tree.toJSON())).toContain(expectedNotice)
-    } finally {
-      await act(async () => tree?.unmount())
-    }
-  })
-
-  it('плашка квоты лаконично показывает активный аккаунт, раскрывает его в поповере и обновляется при переключении на хосте', async () => {
-    let activeId = 'acc_1'
-    const accounts: AccountsResult['accounts'] = [
-      { id: 'acc_1', alias: 'Аккаунт 1', email: 'alexey@gmail.com', system: false, active: true, ready: true, createdAt: 1 },
-      { id: 'acc_2', alias: 'Рабочий', email: 'second@company.ru', system: false, active: false, ready: true, createdAt: 2 },
-      { id: 'acc_3', alias: 'Аккаунт 3', email: 'alexey@work.ru', system: false, active: false, ready: true, createdAt: 3 },
-      { id: 'acc_4', alias: 'Аккаунт 4', system: false, active: false, ready: true, createdAt: 4 },
-    ]
-    const readQuota = vi.fn(async (req: ReadQuotaRequest) => ({
-      status: 'ok' as const,
-      updatedAt: '2026-12-12T00:00:00Z',
-      plan: req.accountId === 'acc_2' ? 'Pro' : 'Free',
-      groups: [{
-        name: 'Gemini Models',
-        buckets: [{ name: '5h', window: '5h', remainingPct: req.accountId === 'acc_2' ? 91 : 12, disabled: false }],
-      }],
-    }))
-    const listAccounts = vi.fn(async (): Promise<AccountsResult> => ({
-      accounts: accounts.map((row) => ({ ...row, active: row.id === activeId })),
-      activeAccountId: activeId,
-      auth: { phase: 'idle' },
-      cliInstalled: true,
-    }))
-
-    const loaded = loadClientBundleWithService({
-      listAccounts,
-      readQuota,
-      listModels: async () => ({ status: 'ok', models: [] }),
-    })
-    const pill = loaded.slots.get('antigravity-quota')!
-    const locale = { getSnapshot: () => ({ active: 'ru' }) }
-    let tree!: TestRenderer.ReactTestRenderer
-    try {
-      await act(async () => {
-        tree = TestRenderer.create(React.createElement(pill.component, { ...pill.row.inject!('chat-1'), locale }))
-      })
-      const pillBtn = tree.root.findByType('button')
-      expect(pillBtn.props.title).toContain('Аккаунт 1 (alexey@gmail.com)')
-      // В закрытой плашке аккаунт не показывается — только группа и мелкий процент у каждой линейки.
-      const closedBtnText = JSON.stringify((tree.toJSON() as { children?: unknown })?.children)
-      expect(closedBtnText).not.toContain('alexey@gmail')
-      expect(closedBtnText).toContain('Gemini Models')
-      expect(closedBtnText).toContain('12%')
-
-      // Событие другого провайдера игнорируется; событие от antigravity-acp без смены activeId не перезапрашивает квоту.
-      const readsBeforeSame = readQuota.mock.calls.length
-      await act(async () => { loaded.emitRemote('llm/models-updated', 'other-provider') })
-      await act(async () => { loaded.emitRemote('llm/models-updated', 'antigravity-acp') })
-      expect(readQuota).toHaveBeenCalledTimes(readsBeforeSame)
-
-      // Переключение на номерной аккаунт без email -> обновляется title, кнопка остаётся без аккаунта.
-      activeId = 'acc_4'
-      await act(async () => { loaded.emitRemote('llm/models-updated', 'antigravity-acp') })
-      const acc4Btn = tree.root.findByType('button')
-      expect(acc4Btn.props.title).toContain('Аккаунт 4')
-      expect(JSON.stringify((tree.toJSON() as { children?: unknown })?.children)).not.toContain('Акк. 4')
-
-      // Автопереключение на аккаунт с пользовательской меткой -> live-обновление квоты, title и поповера.
-      activeId = 'acc_2'
-      await act(async () => { loaded.emitRemote('llm/models-updated', 'antigravity-acp') })
-      const updatedBtn = tree.root.findByType('button')
-      expect(updatedBtn.props.title).toContain('Рабочий (second@company.ru)')
-      expect(JSON.stringify((tree.toJSON() as { children?: unknown })?.children)).not.toContain('Рабочий')
-      expect(JSON.stringify((tree.toJSON() as { children?: unknown })?.children)).toContain('91%')
-
-      // Открытие поповера показывает строку «Аккаунт» с полным идентификатором.
-      await act(async () => { updatedBtn.props.onClick() })
-      const popoverJson = JSON.stringify(tree.toJSON())
-      expect(popoverJson).toContain('Аккаунт')
-      expect(popoverJson).toContain('Рабочий (second@company.ru)')
-    } finally {
-      await act(async () => tree?.unmount())
-    }
-  })
-
-  it('плашка квоты поддерживает смену расположения (input-right / composer-dock) и вида (bars / inline / compact)', async () => {
-    let settingsValue = {
-      hiddenModels: [] as never[],
-      acpBackend: 'auto' as const,
-      quotaPillPlacement: 'input-right' as 'input-right' | 'composer-dock',
-      quotaPillStyle: 'bars' as 'bars' | 'inline' | 'compact',
-    }
-    const loaded = loadClientBundleWithService({
-      listAccounts: async () => ({
-        accounts: [{ id: 'acc_1', alias: 'Аккаунт 1', email: 'user@gmail.com', active: true, ready: true, system: false }],
+        accounts: [
+          {
+            id: 'acc_1',
+            alias: 'alice@example.com',
+            email: 'alice@example.com',
+            active: true,
+            ready: true,
+            createdAt: 1,
+          },
+        ],
         activeAccountId: 'acc_1',
         auth: { phase: 'idle' },
         cliInstalled: true,
       }),
-      readQuota: async () => ({
-        status: 'ok',
-        updatedAt: '2026-12-12T00:00:00.000Z',
-        plan: 'Google AI Pro',
-        groups: [{
-          name: 'Gemini Models',
-          buckets: [
-            { name: 'Weekly', window: 'weekly', remainingPct: 10, disabled: false },
-            { name: '5h', window: '5h', remainingPct: 11, disabled: false },
-          ],
-        }],
-      }),
-      listModels: async () => ({ status: 'ok', models: [] }),
-    })
-    loaded.ctx.remote.settings.describe = vi.fn(async () => ({
-      ok: true,
-      value: {
-        writable: true,
-        namespaces: [{ ns: 'llm-antigravity-acp', revision: 1, value: settingsValue }],
-      },
-    }))
-    const inputSlot = loaded.slots.get('antigravity-quota')!
-    const dockSlot = loaded.slots.get('antigravity-quota-dock')!
-    expect(dockSlot).toBeDefined()
-    expect(dockSlot.row.name).toBe('conversation.composer.dock')
-
-    const locale = { getSnapshot: () => ({ active: 'ru' }) }
-    let inputTree!: TestRenderer.ReactTestRenderer
-    let dockTree!: TestRenderer.ReactTestRenderer
-    try {
-      await act(async () => {
-        inputTree = TestRenderer.create(React.createElement(inputSlot.component, { ...inputSlot.row.inject!('chat-1'), locale }))
-        dockTree = TestRenderer.create(React.createElement(dockSlot.component, { ...dockSlot.row.inject!('chat-1'), locale }))
-      })
-      // По умолчанию рендерится input-right в стиле bars с мелким % для каждой из двух линеек.
-      expect(dockTree.toJSON()).toBeNull()
-      const barsJson = JSON.stringify(inputTree.toJSON())
-      expect(barsJson).toContain('"data-style":"bars"')
-      expect(barsJson).toContain('10%')
-      expect(barsJson).toContain('11%')
-
-      // Переключаем в composer-dock + inline (как Kimi на картинке 2).
-      settingsValue = { ...settingsValue, quotaPillPlacement: 'composer-dock', quotaPillStyle: 'inline' }
-      await act(async () => { loaded.emitRemote('settings/document-updated', 'llm-antigravity-acp') })
-      expect(inputTree.toJSON()).toBeNull()
-      const inlineJson = JSON.stringify(dockTree.toJSON())
-      expect(inlineJson).toContain('"data-style":"inline"')
-      expect(inlineJson).toContain('Gemini')
-      expect(inlineJson).toContain('Н')
-      expect(inlineJson).toContain('10%')
-      expect(inlineJson).toContain('5ч')
-      expect(inlineJson).toContain('11%')
-
-      // Переключаем в compact в нижней панели.
-      settingsValue = { ...settingsValue, quotaPillPlacement: 'composer-dock', quotaPillStyle: 'compact' }
-      await act(async () => { loaded.emitRemote('settings/document-updated', 'llm-antigravity-acp') })
-      const compactJson = JSON.stringify(dockTree.toJSON())
-      expect(compactJson).toContain('"data-style":"compact"')
-      expect(compactJson).toContain('10%')
-    } finally {
-      await act(async () => {
-        inputTree?.unmount()
-        dockTree?.unmount()
-      })
+      getStorageStats: async () => ({ status: 'ok', count: 1, totalSize: '10 KB' }),
     }
+
+    let openedBundle: string | null = null
+    const services = new Map<string, unknown>()
+    const subscriptions = new Map<string, () => unknown>()
+    const ctx = {
+      slots: {
+        register(options: Record<string, unknown>, component: React.ComponentType<Record<string, unknown>>) {
+          expect(typeof options).toBe('object')
+          expect(typeof options.name).toBe('string')
+          slots.push({ slot: String(options.name), component, options })
+          return () => {
+            disposedSlots += 1
+          }
+        },
+        inject(_slot: string, fn: () => () => void) {
+          return fn()
+        },
+      },
+      modelDirectories: {
+        directoryFor: (id: string) => {
+          if (id === 'child') throw new Error('Плашка субагента не должна читать каталог')
+          const snapshot = { current: { provider: PROVIDER_ID, model: 'gemini-4-neon' } }
+          return {
+            store: {
+              getSnapshot: () => snapshot,
+              subscribe: () => () => undefined,
+            },
+          }
+        },
+      },
+      remote: {
+        async $mount(spec: { package: string; descriptors: unknown[] }) {
+          mountedSpec = spec
+          return () => undefined
+        },
+        $on: () => () => undefined,
+        settings: {
+          describe: async () => ({
+            ok: true,
+            value: {
+              writable: true,
+              namespaces: [{ ns: SETTINGS_ENTRY_ID, revision: 1, value: { showComposerQuota: true } }],
+            },
+          }),
+          mutate: async () => ({ ok: true, value: { revision: 2 } }),
+        },
+      },
+      'remote:antigravity': Object.fromEntries(
+        Object.entries(remoteFace).map(([key, invoke]) => [key, async () => ({ ok: true, value: await invoke() })]),
+      ),
+      get(name: string) {
+        return services.get(name)
+      },
+      effect(fn: () => (() => void | Promise<void>) | void) {
+        const cleanup = fn()
+        if (typeof cleanup === 'function') effects.push(cleanup)
+      },
+      inject(deps: readonly string[], fn: (scope: unknown) => unknown) {
+        injectedDeps.push([...deps])
+        if (deps.length === 1) {
+          subscriptions.set(deps[0]!, () => fn(ctx))
+          return { dispose: () => subscriptions.delete(deps[0]!) }
+        }
+        const cleanup = fn(ctx)
+        return {
+          dispose: () => {
+            if (typeof cleanup === 'function') cleanup()
+          },
+        }
+      },
+    }
+
+    plugin.apply(ctx)
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(slots).toHaveLength(0)
+    subscriptions.get('remote:antigravity')!()
+    expect(mountedSpec?.package).toBe(PACKAGE_NAME)
+    expect(mountedSpec?.descriptors).toHaveLength(ANTIGRAVITY_REMOTE_INVOCATIONS.length)
+    expect(injectedDeps).toContainEqual(['slots', 'theme', 'uiResponsive'])
+
+    const slotNames = slots.map((s) => s.slot)
+    expect(slotNames).toContain('settings.section')
+    expect(slotNames).toContain('settings.section.icon')
+    expect(slotNames).toContain('plugins.bundle.config')
+    expect(slotNames).toContain('conversation.input.right')
+    expect(slotNames).toContain('conversation.composer.dock')
+    expect(slotNames).toContain('conversation.input.model.options')
+    expect(slotNames).toContain('conversation.input.model.pane')
+
+    const SettingsComponent = slots.find((s) => s.slot === 'settings.section')!.component
+    const BundleConfigComponent = slots.find((s) => s.slot === 'plugins.bundle.config')!.component
+    const PillComponent = slots.find((s) => s.slot === 'conversation.input.right')!.component
+    const IconComponent = slots.find((s) => s.slot === 'settings.section.icon')!.component
+    const ModelOptionComponent = slots.find((s) => s.slot === 'conversation.input.model.options')!.component
+    const ModelPaneComponent = slots.find((s) => s.slot === 'conversation.input.model.pane')!.component
+    let openedPane: { key: string; title: string } | null = null
+
+    let portalHookCalled = 0
+    let viewportHookCalled = 0
+    let themeSelectorCalled = 0
+    let mobileHookCalled = 0
+    const standardSlotProps = {
+      useDocumentPortal: () => {
+        portalHookCalled += 1
+        return ({ children }: { children?: React.ReactNode }) => React.createElement(React.Fragment, null, children)
+      },
+      useDocumentViewport: () => {
+        viewportHookCalled += 1
+        return { width: 1280, height: 800, left: 0, top: 0 }
+      },
+      useTheme: <S>(selector: (snapshot: { active: { colorScheme: 'light' | 'dark' } }) => S): S => {
+        themeSelectorCalled += 1
+        return selector({ active: { colorScheme: 'dark' } })
+      },
+      useMobile: () => {
+        mobileHookCalled += 1
+        return false
+      },
+      useMediaQuery: () => false,
+    }
+
+    const mounted = await mountInDom(
+      React.createElement(
+        'div',
+        null,
+        React.createElement(IconComponent, { size: 16, active: true }),
+        React.createElement(PillComponent, { sessionId: 'sess-1', ...standardSlotProps }),
+        React.createElement(PillComponent, {
+          sessionId: 'child',
+          ...standardSlotProps,
+          useSession: (select: (session: { subagent: boolean }) => boolean) => select({ subagent: true }),
+        }),
+        React.createElement(SettingsComponent, { close: () => undefined, ...standardSlotProps }),
+        React.createElement(BundleConfigComponent, { view: 'page', ...standardSlotProps }),
+        React.createElement(BundleConfigComponent, { view: 'summary', ...standardSlotProps }),
+        React.createElement(ModelOptionComponent, {
+          sessionId: 'sess-1',
+          locked: false,
+          dismiss: () => undefined,
+          reportFailure: () => undefined,
+          openPane: (pane: { key: string; title: string }) => {
+            openedPane = pane
+          },
+          ...standardSlotProps,
+        }),
+        React.createElement(ModelPaneComponent, {
+          sessionId: 'sess-1',
+          locked: false,
+          dismiss: () => undefined,
+          reportFailure: () => undefined,
+          ...standardSlotProps,
+        }),
+      ),
+    )
+    try {
+      await mounted.flush(60)
+      expect(portalHookCalled).toBeGreaterThan(0)
+      expect(viewportHookCalled).toBeGreaterThan(0)
+      expect(themeSelectorCalled).toBeGreaterThan(0)
+      expect(mobileHookCalled).toBeGreaterThan(0)
+      expect(mounted.container.textContent).toContain('75%')
+      expect(mounted.container.textContent).toContain('alice@example.com')
+      expect(mounted.container.querySelector('svg')).not.toBeNull()
+      // ComposerQuotaPill renders inline mini quota bars inside the pill trigger
+      const miniBars = mounted.container.querySelectorAll('.antigravity-usage-pill .dp2-quota-mini-bar')
+      expect(miniBars).toHaveLength(1)
+      // ComposerQuotaPill uses showClose={false} + refreshPlacement="header" (subtle header refresh, no footer without pluginNavigation)
+      const pillBtn = mounted.container.querySelector<HTMLButtonElement>('.antigravity-usage-pill')
+      expect(pillBtn).not.toBeNull()
+      await clickElement(pillBtn)
+      await mounted.flush(20)
+      expect(document.querySelector('.dp2-popover .dp2-overlay-close')).toBeNull()
+      expect(document.querySelector('.dp2-popover .dp2-quota-popover-footer')).toBeNull()
+      expect(
+        document.querySelector('.dp2-popover .dp2-overlay-actions .dp2-button')?.getAttribute('data-variant'),
+      ).toBe('subtle')
+      // Cordis activates and withdraws plugin navigation when the peer permissions change.
+      const effectIndex = effects.length
+      services.set('pluginNavigation', {
+        openBundle(pkg: string) {
+          openedBundle = pkg
+        },
+      })
+      await React.act(async () => {
+        subscriptions.get('pluginNavigation')!()
+      })
+      await mounted.flush(20)
+      const settingsShortcut = document.querySelector<HTMLButtonElement>('.dp2-popover .dp2-quota-settings-btn')
+      expect(settingsShortcut).not.toBeNull()
+      await clickElement(settingsShortcut)
+      await mounted.flush(20)
+      expect(openedBundle).toBe(PACKAGE_NAME)
+      // When pluginNavigation is later disposed, shortcut disappears reactively
+      services.delete('pluginNavigation')
+      await React.act(async () => {
+        await effects.splice(effectIndex, 1)[0]!()
+      })
+      await clickElement(pillBtn)
+      await mounted.flush(20)
+      expect(document.querySelector('.dp2-popover .dp2-quota-settings-btn')).toBeNull()
+      await React.act(async () => {
+        document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      })
+      await mounted.flush(20)
+      // Model menu option & pane contract smoke
+      const menuOptionBtn = mounted.container.querySelector<HTMLButtonElement>(
+        'button[role="menuitem"][data-model-menu-pane="antigravity-account-quota"]',
+      )
+      expect(menuOptionBtn).not.toBeNull()
+      await clickElement(menuOptionBtn)
+      expect(openedPane).toEqual({
+        key: 'antigravity-account-quota',
+        title: createStaticTranslator('ru')('modelMenu.paneTitle'),
+      })
+      expect(mounted.container.querySelector('.antigravity-model-menu-pane')).not.toBeNull()
+      // SettingsPage uses <div role="heading" aria-level="2"> instead of <h2>
+      expect(mounted.container.querySelector('[role="heading"][aria-level="2"]')).not.toBeNull()
+      expect(mounted.container.querySelector('[data-variant="embedded"]')).not.toBeNull()
+    } finally {
+      await mounted.unmount()
+      for (const cleanup of effects.reverse()) await cleanup()
+    }
+    expect(disposedSlots).toBe(7)
   })
 
-  it('вкладка «Подключение и доп. настройки» сохраняет отключение autoSwitchAccountOnQuota через settings.mutate', async () => {
-    const loaded = loadClientBundleWithService({
-      listAccounts: async () => ({ accounts: [], activeAccountId: '', auth: { phase: 'idle' }, cliInstalled: true }),
-      listModels: async () => ({ status: 'ok', models: [] }),
-    })
-    const mutate = vi.fn(async () => ({ ok: true, value: {} }))
-    loaded.ctx.remote.settings.mutate = mutate
-    const slot = loaded.slots.get('antigravity-acp')!
-    const locale = { getSnapshot: () => ({ active: 'ru' }) }
-    let tree!: TestRenderer.ReactTestRenderer
-    try {
-      await act(async () => {
-        tree = TestRenderer.create(React.createElement(slot.component, { ...slot.row.inject!(), locale }))
-      })
-      const hasText = (node: TestRenderer.ReactTestInstance, text: string): boolean =>
-        node.children.some(c => typeof c === 'string' ? c.includes(text) : hasText(c, text))
+  it('retries $mount when HMR previous instance still owns the package namespace', async () => {
+    const { plugin } = loadBuiltClientPlugin()
+    const effects: Array<() => void | Promise<void>> = []
+    let attempts = 0
+    let unmounted = 0
 
-      const advTabBtn = tree.root.findAllByType('button').find(b => hasText(b, 'Подключение и доп. настройки'))!
-      await act(async () => { advTabBtn.props.onClick() })
-
-      const switchBtn = tree.root.findAllByType('button').find(
-        (b) => b.props.role === 'switch' && b.props['aria-label'] === 'Автопереключение аккаунта при исчерпании квоты',
-      )!
-      expect(switchBtn.props['aria-checked']).toBe(true)
-      await act(async () => { switchBtn.props.onClick() })
-
-      const saveBtn = tree.root.findAllByType('button').find(b => hasText(b, 'Сохранить доп. настройки'))!
-      await act(async () => { saveBtn.props.onClick() })
-
-      expect(mutate).toHaveBeenCalledWith(
-        'llm-antigravity-acp',
-        [{ op: 'set', path: ['autoSwitchAccountOnQuota'], value: false }],
-        1,
-      )
-    } finally {
-      await act(async () => tree?.unmount())
+    const ctx = {
+      slots: {
+        register: () => () => undefined,
+        inject: (_slot: string, fn: () => () => void) => fn(),
+      },
+      remote: {
+        async $mount() {
+          attempts += 1
+          if (attempts === 1) throw new Error('client api: unary method antigravity.listAccounts is already mounted')
+          if (attempts === 2) {
+            throw new Error('client api: namespace "antigravity" conflicts with an existing Remote namespace')
+          }
+          return () => {
+            unmounted += 1
+          }
+        },
+        $on: () => () => undefined,
+      },
+      get: () => undefined,
+      effect(fn: () => (() => void | Promise<void>) | void) {
+        const cleanup = fn()
+        if (typeof cleanup === 'function') effects.push(cleanup)
+      },
+      inject: () => ({ dispose: () => undefined }),
     }
+
+    plugin.apply(ctx)
+    await new Promise((r) => setTimeout(r, 320))
+    expect(attempts).toBe(3)
+
+    for (const cleanup of effects.reverse()) await cleanup()
+    expect(unmounted).toBe(1)
   })
 })

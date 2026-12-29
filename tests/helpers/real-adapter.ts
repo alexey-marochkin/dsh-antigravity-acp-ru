@@ -1,19 +1,22 @@
 /**
  * 真机 adapter 夹具（v1.0 方案 A）：把真实 `AntigravityAcpAdapter` 接到真实 `agy acp`。
  */
-import { spawn } from 'node:child_process'
+
 import type { ChildProcess } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { promises as fs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { SubprocessHandle } from '@deepseek-ai/dsh-subprocess'
-import { AgentLink, AGY_CLIENT_INFO, agentStreamFromSubprocess } from '../../src/protocol/agent-link.js'
-import type { AgentLink as AgentLinkType, AgentLinkHandlers } from '../../src/protocol/agent-link.js'
+import type { AgentLinkHandlers, AgentLink as AgentLinkType } from '../../src/protocol/agent-link.js'
+import { AGY_CLIENT_INFO, AgentLink, agentStreamFromSubprocess } from '../../src/protocol/agent-link.js'
+import { resolveAgentArgs } from '../../src/runtime/binary.js'
+import { ensureManagedCustomAgent } from '../../src/runtime/custom-agent.js'
 import { AntigravityAcpAdapter } from '../../src/session/adapter.js'
 import { CatalogStore } from '../../src/session/catalog-store.js'
 import { createFileSessionStore } from '../../src/session/session-store.js'
 
-export const REAL_ADAPTER_BIN = process.env.AGY_ACP_BIN ?? '/root/.local/bin/agy'
+export const REAL_ADAPTER_BIN = process.env.AGY_CLI_BIN ?? '/root/.local/bin/agy'
 
 function handleFor(child: ChildProcess): SubprocessHandle {
   return {
@@ -23,7 +26,9 @@ function handleFor(child: ChildProcess): SubprocessHandle {
     control: undefined,
     collected: {},
     done: new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal } as never))),
-    terminate: () => { child.kill('SIGTERM') },
+    terminate: () => {
+      child.kill('SIGTERM')
+    },
     waitForExit: async () => {
       if (child.exitCode !== null) return true
       child.kill('SIGKILL')
@@ -33,7 +38,10 @@ function handleFor(child: ChildProcess): SubprocessHandle {
   } as unknown as SubprocessHandle
 }
 
-export interface RealAdapterLogLine { level: 'info' | 'warn'; message: string }
+export interface RealAdapterLogLine {
+  level: 'info' | 'warn'
+  message: string
+}
 
 export interface RealAdapter {
   adapter: AntigravityAcpAdapter
@@ -44,13 +52,20 @@ export interface RealAdapter {
 }
 
 export async function createRealAdapter(
-  options: { cwd?: string; cacheDir?: string; resumeSessions?: boolean; cancelGraceMs?: number; parkSettleMs?: number; promptTimeoutMs?: number } = {},
+  options: {
+    cwd?: string
+    cacheDir?: string
+    resumeSessions?: boolean
+    cancelGraceMs?: number
+    parkSettleMs?: number
+    promptTimeoutMs?: number
+  } = {},
 ): Promise<RealAdapter> {
   const logs: RealAdapterLogLine[] = []
   const links: AgentLinkType[] = []
-  const cacheDir = options.cacheDir ?? await fs.mkdtemp(join(tmpdir(), 'agy-real-'))
+  const cacheDir = options.cacheDir ?? (await fs.mkdtemp(join(tmpdir(), 'agy-real-')))
   const store = createFileSessionStore(cacheDir, () => undefined)
-  const catalog = new CatalogStore({ cacheDir, acpVersion: '1.4.0' })
+  const catalog = new CatalogStore({ cacheDir })
   const children: ChildProcess[] = []
   const runtimeDir = await fs.mkdtemp(join(tmpdir(), 'agy-run-'))
 
@@ -58,7 +73,8 @@ export async function createRealAdapter(
   const getLink = async (handlers: AgentLinkHandlers, signal?: AbortSignal): Promise<AgentLinkType> => {
     signal?.throwIfAborted()
     if (activeLink && !activeLink.closed) return activeLink
-    const child = spawn(REAL_ADAPTER_BIN, ['acp'], {
+    const managedAgent = await ensureManagedCustomAgent(cacheDir)
+    const child = spawn(REAL_ADAPTER_BIN, resolveAgentArgs(undefined, { managedAgent }), {
       cwd: options.cwd ?? process.cwd(),
       env: {
         ...process.env,
@@ -76,15 +92,13 @@ export async function createRealAdapter(
       clientInfo: AGY_CLIENT_INFO,
       requestTimeoutMs: 120_000,
       handshakeTimeoutMs: 120_000,
-      authTimeoutMs: 300_000,
       handlers,
     })
     links.push(link)
     link.start()
-    await link.initialize({ clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } })
-    const tokenPath = join(process.env.HOME ?? '', '.gemini', 'antigravity-acp', 'acp_token.json')
-    const ready = await fs.access(tokenPath).then(() => true, () => false)
-    if (!ready) await link.authenticate()
+    await link.initialize({
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+    })
     activeLink = link
     return link
   }
@@ -107,10 +121,11 @@ export async function createRealAdapter(
     }),
     log: {
       info: (message) => logs.push({ level: 'info', message }),
-      warn: (message, error) => logs.push({
-        level: 'warn',
-        message: `${message}${error ? `: ${error instanceof Error ? error.message : String(error)}` : ''}`,
-      }),
+      warn: (message, error) =>
+        logs.push({
+          level: 'warn',
+          message: `${message}${error ? `: ${error instanceof Error ? error.message : String(error)}` : ''}`,
+        }),
     },
   })
 

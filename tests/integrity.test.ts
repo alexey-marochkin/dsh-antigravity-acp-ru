@@ -3,12 +3,15 @@
  *
  * 样本取自 2026-10-16 的真实 `icacls` 输出（中文系统，但该字段不本地化）。
  */
+
+import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { describe, expect, it } from 'vitest'
 import {
   describeLowIntegrity,
   isLowIntegrityTarget,
-  parseLowIntegrityLabel,
   LOW_INTEGRITY_MARKER,
+  parseLowIntegrityLabel,
+  runIcacls,
 } from '../src/runtime/integrity.js'
 
 /** 真实样本：位于 ~/.dsh 下的二进制，继承了 Low 标签。 */
@@ -80,10 +83,58 @@ describe('isLowIntegrityTarget', () => {
 
 describe('describeLowIntegrity', () => {
   it('给出路径、机制与可执行的修法，且提到两个覆盖入口', () => {
-    const text = describeLowIntegrity('C:\\x\\agy_acp_server.exe')
-    expect(text).toContain('C:\\x\\agy_acp_server.exe')
-    expect(text).toContain('AGY_ACP_HOME')
-    expect(text).toContain('binaryPath')
-    expect(text).toContain('низким уровнем целостности')
+    const text = describeLowIntegrity('C:\\x\\agy.exe')
+    expect(text).toContain('C:\\x\\agy.exe')
+    expect(text).toContain('AGY_CLI_BIN')
+    expect(text).toContain('agyCliPath')
+    expect(text).toContain('低完整性')
+    expect(text).toContain('agy')
+  })
+})
+
+describe('runIcacls', () => {
+  it('透传目录与参数并在退出码为 0 时返回 stdout', async () => {
+    let captured: { argv: readonly string[]; cwd?: string; signal?: AbortSignal } | undefined
+    const subprocess = {
+      spawn(opts: Parameters<SubprocessRuntime['spawn']>[0]) {
+        captured = { argv: opts.argv, cwd: opts.cwd, signal: opts.signal }
+        return {
+          done: Promise.resolve({ exitCode: 0, signal: null }),
+          collected: {
+            stdout: { readFrom: () => ({ text: LOW_SAMPLE, nextOffset: LOW_SAMPLE.length, truncated: false }) },
+          },
+        } as unknown as SubprocessHandle
+      },
+    } as unknown as SubprocessRuntime
+
+    const output = await runIcacls(subprocess, 'C:\\work', ['C:\\x\\agy.exe'], 3_000)
+    expect(output).toBe(LOW_SAMPLE)
+    expect(captured?.argv).toEqual(['icacls', 'C:\\x\\agy.exe'])
+    expect(captured?.cwd).toBe('C:\\work')
+    expect(captured?.signal).toBeInstanceOf(AbortSignal)
+    expect(await isLowIntegrityTarget('C:\\x\\agy.exe', (t) => runIcacls(subprocess, 'C:\\work', [t]), 'win32')).toBe(
+      true,
+    )
+  })
+
+  it('非零退出码或 spawn 异常时 fail-open 返回 undefined', async () => {
+    const nonZeroSubprocess = {
+      spawn() {
+        return {
+          done: Promise.resolve({ exitCode: 5, signal: null }),
+          collected: {
+            stdout: { readFrom: () => ({ text: LOW_SAMPLE, nextOffset: LOW_SAMPLE.length, truncated: false }) },
+          },
+        } as unknown as SubprocessHandle
+      },
+    } as unknown as SubprocessRuntime
+    expect(await runIcacls(nonZeroSubprocess, 'C:\\work', ['C:\\x\\agy.exe'])).toBeUndefined()
+
+    const throwingSubprocess = {
+      spawn() {
+        throw new Error('ENOENT')
+      },
+    } as unknown as SubprocessRuntime
+    expect(await runIcacls(throwingSubprocess, 'C:\\work', ['C:\\x\\agy.exe'])).toBeUndefined()
   })
 })

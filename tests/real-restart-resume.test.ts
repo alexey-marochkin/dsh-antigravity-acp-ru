@@ -8,10 +8,11 @@
  * 做法：第一个 adapter 跑一轮建立映射并落盘；**销毁它**（连同 ACP 进程）；
  * 再用第二个 adapter + 同一 sessionStore 恢复同一 DSH 会话。
  */
-import { describe, expect, it } from 'vitest'
-import { createAssistantMessage, createToolResultMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
+
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ContentBlock, GenerateOptions, RequestMessage, StreamChunk, ToolSchema } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { describe, expect, it } from 'vitest'
 import { createRealAdapter } from './helpers/real-adapter.js'
 
 const ENABLED = process.env.AGY_REAL_ACP === '1'
@@ -39,7 +40,8 @@ async function drain(stream: AsyncIterable<StreamChunk>) {
       if (chunk.type === 'finish') finish = chunk.reason
     }
   } catch (thrown) {
-    error = thrown instanceof Error ? `${(thrown as { code?: string }).code ?? ''} ${thrown.message}`.trim() : String(thrown)
+    error =
+      thrown instanceof Error ? `${(thrown as { code?: string }).code ?? ''} ${thrown.message}`.trim() : String(thrown)
   }
   return { blocks, finish, error }
 }
@@ -53,8 +55,12 @@ describe.skipIf(!ENABLED)('跨进程恢复：id 纳入指纹后仍然可用', ()
     const cacheDir = '/tmp/agy-restart-probe'
     await import('node:fs/promises').then((fs) => fs.rm(cacheDir, { recursive: true, force: true }))
     const base: GenerateOptions = {
-      provider: 'antigravity-acp', model: MODEL, reasoningEffort: 'low' as never,
-      tools: [ECHO_TOOL], sessionId: sid('session-restart-probe'), messages: [],
+      provider: 'antigravity-acp',
+      model: MODEL,
+      reasoningEffort: 'low' as never,
+      tools: [ECHO_TOOL],
+      sessionId: sid('session-restart-probe'),
+      messages: [],
     }
 
     // ── 进程 1：建立会话、跑完工具循环、把映射写入磁盘 ──────────────────
@@ -73,7 +79,7 @@ describe.skipIf(!ENABLED)('跨进程恢复：id 纳入指纹后仍然可用', ()
     ]
     const acpSessionId = first.logs.map((l) => /session=([0-9a-f-]+)/.exec(l.message)?.[1]).find(Boolean)
     console.log('[进程1] ACP session =', acpSessionId, '| 日志条数', first.logs.length)
-    await first.dispose()   // 关闭 ACP 进程，模拟宿主重启
+    await first.dispose() // 关闭 ACP 进程，模拟宿主重启
 
     // 映射应当已落盘（上一轮是正常收尾，不是 prompt 在途）。
     const mapFile = `${cacheDir}/sessions.json`
@@ -83,13 +89,21 @@ describe.skipIf(!ENABLED)('跨进程恢复：id 纳入指纹后仍然可用', ()
     // ── 进程 2：全新 adapter，靠磁盘映射恢复 ────────────────────────────
     const second = await createRealAdapter({ cwd: '/tmp', cacheDir, parkSettleMs: 400, promptTimeoutMs: 180_000 })
     await second.adapter.prepareCall('antigravity-acp', MODEL)
-    const r2 = await drain(second.adapter.stream({
-      ...base,
-      messages: [...history, userTurn('刚才让你做什么？只回关键动词')],
-    }))
+    const r2 = await drain(
+      second.adapter.stream({
+        ...base,
+        messages: [...history, userTurn('刚才让你做什么？只回关键动词')],
+      }),
+    )
     const logs = second.logs.map((l) => l.message).join('\n')
     console.log('[进程2] finish =', JSON.stringify(r2.finish), '| error =', r2.error ?? '-')
-    console.log('[进程2] 恢复相关日志:\n' + logs.split('\n').filter((l) => /恢复|复用|放弃|失败/.test(l)).join('\n'))
+    console.log(
+      '[进程2] 恢复相关日志:\n' +
+        logs
+          .split('\n')
+          .filter((l) => /恢复|复用|放弃|失败/.test(l))
+          .join('\n'),
+    )
     await second.dispose()
 
     // 核心断言：不得报「会话映射缺失」。模型是否记得内容取决于上游，不作断言。

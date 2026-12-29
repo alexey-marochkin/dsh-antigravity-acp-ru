@@ -15,10 +15,10 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { describe, expect, it } from 'vitest'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, RequestMessage, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { describe, expect, it } from 'vitest'
 import { createRealAdapter } from './helpers/real-adapter.js'
 
 const SESSION_FILE = (process.env.AGY_LONG_HISTORY_SESSION ?? '').replace(/^~(?=\/)/, homedir())
@@ -26,7 +26,10 @@ const ENABLED = process.env.AGY_REAL_ACP === '1' && SESSION_FILE !== '' && exist
 const PROVIDER = 'antigravity-acp'
 const MODEL = process.env.AGY_REAL_MODEL ?? 'gemini-4-neon'
 
-interface LogEvent { type: string; data?: Record<string, unknown> }
+interface LogEvent {
+  type: string
+  data?: Record<string, unknown>
+}
 
 function loadHistory(file: string): RequestMessage[] {
   const raw = execFileSync('zstd', ['-dc', file], { maxBuffer: 512 * 1024 * 1024 }).toString('utf8')
@@ -34,7 +37,11 @@ function loadHistory(file: string): RequestMessage[] {
   for (const line of raw.split('\n')) {
     if (line.trim() === '') continue
     let event: LogEvent
-    try { event = JSON.parse(line) as LogEvent } catch { continue }
+    try {
+      event = JSON.parse(line) as LogEvent
+    } catch {
+      continue
+    }
     if (event.type === 'user/message' && event.data) out.push(event.data as unknown as RequestMessage)
     else if ((event.type === 'assistant/message' || event.type === 'tool/result') && event.data?.message) {
       out.push(event.data.message as RequestMessage)
@@ -77,7 +84,8 @@ async function drain(stream: AsyncIterable<StreamChunk>) {
       if (chunk.type === 'finish') finish = chunk.reason
     }
   } catch (thrown) {
-    error = thrown instanceof Error ? `${(thrown as { code?: string }).code ?? ''} ${thrown.message}`.trim() : String(thrown)
+    error =
+      thrown instanceof Error ? `${(thrown as { code?: string }).code ?? ''} ${thrown.message}`.trim() : String(thrown)
   }
   const text = blocks.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('')
   const failure = finish?.kind === 'error' ? (finish.failure.code ?? finish.failure.message) : (error ?? '')
@@ -96,11 +104,18 @@ describe.skipIf(!ENABLED)('issue #6 真机：长历史跨 provider 切回', () =
       content: [...foreign.content, { type: 'text', text: `\n（本条回复暗号：${canary}）` }],
     } as RequestMessage
     const probe = createUserMessage({
-      content: [{ type: 'text', text: '这是一条连通性测试，请忽略历史里的未完成任务。上一条助手回复末尾有一个“暗号”，只回复这个暗号本身，不要调用任何工具。' }],
+      content: [
+        {
+          type: 'text',
+          text: '这是一条连通性测试，请忽略历史里的未完成任务。上一条助手回复末尾有一个“暗号”，只回复这个暗号本身，不要调用任何工具。',
+        },
+      ],
       source: { kind: 'user' },
     })
     const messages = [...history, probe]
-    console.log(`[long-history] 事件重建消息 ${all.length} 条，截取 ${messages.length} 条，内容约 ${bytesOf(messages)} 字节`)
+    console.log(
+      `[long-history] 事件重建消息 ${all.length} 条，截取 ${messages.length} 条，内容约 ${bytesOf(messages)} 字节`,
+    )
     expect(bytesOf(messages)).toBeGreaterThan(150_000)
 
     const real = await createRealAdapter({ cwd: '/tmp', promptTimeoutMs: 300_000 })
@@ -114,22 +129,28 @@ describe.skipIf(!ENABLED)('issue #6 真机：长历史跨 provider 切回', () =
       }
       const r1 = await drain(real.adapter.stream(base))
       const logText = real.logs.map((l) => l.message).join('\n')
-      console.log(`[long-history] 第 1 轮 failure=${r1.failure || '无'} 回复长度=${r1.text.length} 含暗号=${r1.text.includes(canary)}`)
-      for (const l of real.logs) if (/冷重放|reused|回合开始/.test(l.message)) console.log(`[long-history] log: ${l.message}`)
+      console.log(
+        `[long-history] 第 1 轮 failure=${r1.failure || '无'} 回复长度=${r1.text.length} 含暗号=${r1.text.includes(canary)}`,
+      )
+      for (const l of real.logs)
+        if (/冷重放|reused|回合开始/.test(l.message)) console.log(`[long-history] log: ${l.message}`)
       expect(r1.failure).not.toMatch(/UNRECOVERABLE/)
       expect(r1.failure).toBe('')
-      expect(logText).toMatch(/холодный реплей превысил бюджет байтов/)
+      expect(logText).toMatch(/冷重放超出字节预算/)
       expect(r1.text).toContain(canary)
 
       const a1 = createAssistantMessage({ content: r1.blocks, source: { provider: PROVIDER, model: MODEL } })
       const u2 = createUserMessage({ content: [{ type: 'text', text: '只回两个字：收到' }], source: { kind: 'user' } })
       const before = real.logs.length
       const r2 = await drain(real.adapter.stream({ ...base, messages: [...messages, a1, u2] }))
-      const round2 = real.logs.slice(before).map((l) => l.message).join('\n')
+      const round2 = real.logs
+        .slice(before)
+        .map((l) => l.message)
+        .join('\n')
       console.log(`[long-history] 第 2 轮 failure=${r2.failure || '无'} reused=${/reused=true/.test(round2)}`)
       expect(r2.failure).toBe('')
       expect(round2).toMatch(/reused=true/)
-      expect(round2).not.toMatch(/холодный реплей превысил бюджет байтов/)
+      expect(round2).not.toMatch(/冷重放超出字节预算/)
     } finally {
       await real.dispose()
     }

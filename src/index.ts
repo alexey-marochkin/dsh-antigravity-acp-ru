@@ -5,156 +5,108 @@
  * - 单一 `AcpRuntimeManager`（方案 A：按账号共享常驻 ACP 进程，切账号优雅排空）
  * - 单一 `CatalogStore`（全局模型目录与按模型隔离的思考档位元数据）
  * - 单一 `AntigravityAcpAdapter`（多对话并发复用、取消宽限等待、会话恢复、MCP 桥）
- * - 单一 `AntigravityRemoteService`（`remote.antigravity` 统一 RPC 网关）
+ * - 单一 `AntigravityRemoteService`（`remote:antigravity` 统一 RPC 网关）
  */
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, win32 } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { agyError } from './runtime/llm-error.js'
-import type {} from '@deepseek-ai/dsh-llm'
-import type {} from '@deepseek-ai/dsh-subprocess'
+import type {} from '@deepseek-ai/cordis-plugin-loader'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
+import type {} from '@deepseek-ai/dsh-llm'
+import { LlmError } from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-settings'
+import type {} from '@deepseek-ai/dsh-subprocess'
+import type {} from '@deepseek-ai/dsh-working-directory'
+import { createAgyAuthDriver } from './accounts/agy-auth-driver.js'
 import { AccountQuotaFailover } from './accounts/failover.js'
 import { AccountsManager } from './accounts/manager.js'
 import { resolveAccountsDir } from './accounts/paths.js'
-import { fetchManagedQuotaSnapshot } from './auth/code-assist.js'
-import { OAUTH_AUTHORIZE_URL } from './auth/oauth-client.js'
-import { AntigravityRemoteService, registerAntigravityRemote } from './remote/service.js'
+import type { QuotaStore } from './remote/quota-store.js'
+import { AntigravityRemoteService, registerAntigravityRemote, withStorageDirLock } from './remote/service.js'
 import { AcpRuntimeManager } from './runtime/acp-runtime.js'
-import { installAgyCli, isAgyCliAutoInstallSupported, resolveAgyCliDownloadUrl } from './runtime/agy-cli-install.js'
-import { agyCliCandidates } from './runtime/agy-cli.js'
-import { DEFAULT_ACP_SERVER_VERSION, ensureAgentBinary, isAgyCliExecutable, resolveCacheDir, resolveEffectiveBackendSync } from './runtime/binary.js'
-import { runNativeRelogin } from './runtime/native-relogin.js'
-import { createLiveProxiedFetch, resolveHttpsProxy, resolveProxy } from './runtime/proxy.js'
+import {
+  agyCliCandidates,
+  createEphemeralConversationCleaner,
+  createSubprocessCliRun,
+  fetchAgyModels,
+} from './runtime/agy-cli.js'
+import { installAgyCli, resolveDefaultAgyCliInstallDir } from './runtime/agy-cli-install.js'
+import { resolveCacheDir } from './runtime/binary.js'
+import type { ProxySettings } from './runtime/proxy.js'
+import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js'
 import { redactSensitiveText } from './runtime/redact.js'
-import { AntigravityAcpAdapter, AGY_PROVIDER_ID } from './session/adapter.js'
+import { AGY_PROVIDER_ID, AntigravityAcpAdapter } from './session/adapter.js'
 import { CatalogStore } from './session/catalog-store.js'
+import { HumanTurns } from './session/human-turn.js'
 import { createFileSessionStore } from './session/session-store.js'
+import type { AntigravityPluginConfig } from './settings.js'
 import { liveHostConfig } from './settings.js'
-import type { AntigravityHostConfig, AntigravityPluginConfig } from './settings.js'
+import type { InstallCliResult } from './shared/rpc-contract.js'
 
 export { AGY_PROVIDER_ID } from './session/adapter.js'
-export { Config } from './settings.js'
 export type { AntigravityHostConfig } from './settings.js'
-
-declare module '@deepseek-ai/cordis' {
-  interface Events {
-    'loader/volatile-update'(paths: string[][]): void
-  }
-}
+export { Config } from './settings.js'
 
 export const name = 'llm-antigravity-acp'
 export const inject = ['llm', 'subprocess']
 
-// Передаёт готовую ссылку Google OAuth системному обработчику без командной оболочки.
-export async function openOAuthBrowser(
-  subprocess: Pick<Context['subprocess'], 'spawn'>,
-  url: string,
-  platform: NodeJS.Platform = process.platform,
-): Promise<boolean> {
-  if (!url.startsWith(`${OAUTH_AUTHORIZE_URL}?`)) return false
-  try {
-    const argv = platform === 'win32'
-      ? [win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'rundll32.exe'), 'url.dll,FileProtocolHandler', url]
-      : [platform === 'darwin' ? 'open' : 'xdg-open', url]
-    const handle = subprocess.spawn({
-      argv,
-      cwd: homedir(),
-      stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 }, stderr: { maxBytes: 1024 } },
-      graceMs: 2_000,
-      signal: AbortSignal.timeout(5_000),
-    })
-    return (await handle.done).exitCode === 0
-  } catch {
-    return false
-  }
-}
-
-// Проверяем используемые методы до создания хранилищ и запуска ACP, независимо от версии DSH.
-function checkHostApi(ctx: Context): void {
-  const methods = {
-    'llm.registerAdapter': ctx.llm?.registerAdapter,
-    'subprocess.spawn': ctx.subprocess?.spawn,
-    'ctx.effect': ctx.effect,
-    'ctx.on': ctx.on,
-    'ctx.get': ctx.get,
-    'ctx.inject': ctx.inject,
-    'ctx.plugin': ctx.plugin,
-  }
-  const missing = Object.entries(methods).filter(([, method]) => typeof method !== 'function').map(([key]) => key)
-  if (missing.length) throw new Error(`Antigravity ACP: в API DSH отсутствуют методы: ${missing.join(', ')}`)
-}
-
-// Подключает адаптер и доступные дополнительные сервисы DSH.
 export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): void {
-  checkHostApi(ctx)
   const config = liveHostConfig(rawConfig)
+  if (config.acpBackend === 'standalone') {
+    throw new Error(
+      'Ветка 3.x работает через agy CLI. Для отдельного ACP-сервера сохраните 1.2.13 или выберите CLI перед обновлением.',
+    )
+  }
   const cacheDir = resolveCacheDir()
-  const acpVersion = config.acpVersion ?? DEFAULT_ACP_SERVER_VERSION
 
   const log = {
-    info: (message: string) => ctx.logger?.info?.(message),
+    info: (message: string) => ctx.logger?.info?.(redactSensitiveText(message)),
     warn: (message: string, error?: unknown) => {
       const detail = error ? `: ${error instanceof Error ? error.message : String(error)}` : ''
       ctx.logger?.warn?.(redactSensitiveText(`${message}${detail}`))
     },
   }
 
-  const pluginFetch = createLiveProxiedFetch(() =>
-    resolveHttpsProxy(config.proxyUrl ? { url: config.proxyUrl } : undefined),
-  )
+  const readProxySettings = (): ProxySettings | undefined => {
+    const url = config.proxyUrl?.trim()
+    return url ? { url } : undefined
+  }
+
+  const pluginFetch = createLiveProxiedFetch(() => resolveHttpsProxy(readProxySettings()))
 
   const findCli = (): string | undefined =>
     agyCliCandidates(process.env, homedir(), config.agyCliPath).find((candidate) => existsSync(candidate))
 
+  const cliRun = createSubprocessCliRun(ctx.subprocess, readProxySettings)
+  const ephemeralCleaner = createEphemeralConversationCleaner({
+    run: (req) => withStorageDirLock(req.homeDir, () => cliRun(req)),
+    resolveCliPath: findCli,
+  })
+
   const notifyCatalogChanged = (): void => {
-    try {
-      (ctx as unknown as { emit(event: string, ...args: unknown[]): void }).emit('llm/models-updated', AGY_PROVIDER_ID)
-    } catch {
-      // 无监听方时忽略。
-    }
+    ctx.emit('llm/models-updated', AGY_PROVIDER_ID)
   }
 
   let runtimeRef: AcpRuntimeManager | undefined
   let catalogRef: CatalogStore | undefined
   let adapterRef: AntigravityAcpAdapter | undefined
-  let remoteServiceRef: AntigravityRemoteService | undefined
 
-  // Не смешиваем модели и идентификаторы сессий CLI (в том числе при автовыборе) со standalone.
-  const isEffectiveCli = (): boolean =>
-    config.acpBackend === 'cli'
-    || resolveEffectiveBackendSync({ backend: config.acpBackend, binaryPath: config.binaryPath, cliPath: config.agyCliPath, version: acpVersion }) === 'cli'
-
-  const scopedAccount = (account: { id: string; revision: number } | undefined) => account &&
-    ({ ...account, id: isEffectiveCli() ? `${account.id}::cli` : account.id })
+  const authDriver = createAgyAuthDriver({
+    subprocess: ctx.subprocess,
+    resolveCliPath: findCli,
+    readProxy: readProxySettings,
+    log,
+  })
 
   const accounts = new AccountsManager({
     baseDir: resolveAccountsDir(),
-    fetchImpl: pluginFetch,
-    openBrowser: (url) => openOAuthBrowser(ctx.subprocess, url),
-    assertRuntimeAvailable: async () => {
-      await ensureAgentBinary({ backend: config.acpBackend, binaryPath: config.binaryPath, cliPath: config.agyCliPath, version: acpVersion })
-    },
-    resolveNativeRelogin: async () => {
-      const selection = () => JSON.stringify([config.acpBackend, config.binaryPath, config.agyCliPath, config.acpVersion, config.proxyUrl])
-      const initial = selection()
-      const assertCurrent = () => { if (selection() !== initial) throw new Error('Вариант запуска ACP изменился во время входа. Повторите вход для выбранного варианта.') }
-      const binary = await ensureAgentBinary({ backend: config.acpBackend, binaryPath: config.binaryPath, cliPath: config.agyCliPath, version: acpVersion })
-      assertCurrent()
-      if (!isAgyCliExecutable(binary.executablePath)) return undefined
-      return async ({ home, terminal, noBrowser, signal, onAuthUrl, onCodePrompt, onDiagnostic }) => {
-        assertCurrent()
-        const result = await runNativeRelogin({ executable: binary.executablePath, stageHome: home, subprocess: ctx.subprocess, terminal, noBrowser, signal, onAuthUrl, onCodePrompt, onDiagnostic,
-          proxy: resolveProxy(config.proxyUrl ? { url: config.proxyUrl } : undefined) })
-        return { ...result, assertCurrent }
-      }
-    },
-    onNativeConfirmed: (id, configOptions) => {
-      if (accounts.active()?.id === id) catalogRef?.observeConfigOptions(configOptions, { authoritative: false })
+    authDriver,
+    beforeReplaceOrRemoveAccountDir: async (accountId) => {
+      await runtimeRef?.retireForAccount(accountId).catch(() => undefined)
     },
     onChange: () => {
-      catalogRef?.selectAccount(scopedAccount(accounts.active()))
+      catalogRef?.selectAccount(accounts.active())
       notifyCatalogChanged()
       void runtimeRef?.retireIfAccountChanged().catch(() => undefined)
     },
@@ -165,83 +117,104 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   const catalog = new CatalogStore({
     cacheDir,
-    acpVersion,
     readHiddenModels: () => config.hiddenModels,
     canReadImages: () => attachmentStore !== undefined,
+    loadCliModels: async (_force, signal) => {
+      const cliPath = findCli()
+      if (!cliPath) return []
+      const account = accounts.active()
+      if (!account) return []
+      return fetchAgyModels(cliRun, cliPath, account.dir, signal)
+    },
     onCatalogChanged: notifyCatalogChanged,
+    log,
   })
-  // Учитываем и смену активного аккаунта на диске другим экземпляром плагина.
-  const activeAccount = () => {
-    const account = accounts.active()
-    catalog.selectAccount(scopedAccount(account))
-    return account
-  }
-  activeAccount()
   catalogRef = catalog
+  catalog.selectAccount(accounts.active())
+  const beforeResolveAccount = async (): Promise<void> => {
+    await accounts.syncHostGatewayIfNeeded()
+    catalog.selectAccount(accounts.active())
+  }
 
   const sessionStore = createFileSessionStore(cacheDir, () => {
-    log.warn('antigravity-acp: ошибка чтения/записи карты сессий (восстановление сессий ограничено)')
+    log.warn('antigravity-acp: ошибка чтения или записи привязки чата. Восстановление ограничено.')
   })
 
   const runtime = new AcpRuntimeManager({
     subprocess: ctx.subprocess,
     readConfig: () => config,
-    resolveAccount: activeAccount,
+    resolveAccount: () => accounts.active(),
+    cacheDir,
     isLinkBusy: (link) => adapterRef?.isLinkBusy(link) ?? false,
-    fetchImpl: pluginFetch,
     log,
   })
   runtimeRef = runtime
 
-  const quotaFailover = new AccountQuotaFailover({
-    accounts,
-    fetchQuota: async (accountId, opts) => {
-      if (remoteServiceRef) {
-        return remoteServiceRef.readQuota({ accountId, force: opts?.force !== false })
-      }
-      const resolved = accounts.resolve(accountId)
-      if (!resolved) {
-        return {
-          status: 'error',
-          updatedAt: new Date().toISOString(),
-          groups: [],
-          error: { code: 'token-missing', message: 'Аккаунт не найден.' },
-        }
-      }
-      return fetchManagedQuotaSnapshot(resolved.home, { fetchImpl: pluginFetch })
-    },
-    invalidateQuotaCache: (accountId) => {
-      remoteServiceRef?.invalidateQuotaCache(accountId)
-    },
-    log,
+  const accountTierNames = new Map<string, string>()
+  const unsubAccountTiers = accounts.subscribe((event) => {
+    if (event.kind === 'remove' || event.kind === 'login') {
+      accountTierNames.delete(event.accountId)
+    }
   })
 
+  const turns = new HumanTurns()
+  ctx.on('session/event', (session, event) => turns.observe(session.id, event))
+  // Общий с интерфейсом источник квоты. До готовности сервиса автоматический переход запрещён.
+  let quotaStore: QuotaStore | undefined
+  const failover = new AccountQuotaFailover({
+    accounts,
+    fetchQuota: async (accountId) => {
+      if (!quotaStore) throw new Error('Сервис квот ещё не готов')
+      return quotaStore.read({ accountId, force: true, mode: 'sync' })
+    },
+    invalidateQuotaCache: (id) => quotaStore?.invalidate(id),
+    log,
+  })
   const adapter = new AntigravityAcpAdapter({
     catalog,
+    isNewUserTurn: (id, messageId, since) => turns.isNew(id, messageId, since),
+    failoverAccountOnQuota: (request) => failover.failover(request),
     getLink: (handlers, signal) => runtime.getLink(handlers, signal),
     recycleLink: (link) => runtime.recycle(link),
-    resolveAccount: () => scopedAccount(activeAccount()),
-    failoverAccountOnQuota: (req) => quotaFailover.failover(req),
-    isSeededSession: (dshSessionId) => {
-      const sessions = ctx.get('sessions') as { get?(id: string): { header?: { isSeeded?: boolean } } | undefined } | undefined
-      return sessions?.get?.(dshSessionId)?.header?.isSeeded === true
+    retireLink: (link) => runtime.retireLink(link),
+    resolveAccount: () => accounts.active(),
+    beforeResolveAccount,
+    onTierObserved: (tierName, acc) => {
+      if (acc?.id) accountTierNames.set(acc.id, tierName)
+    },
+    resolveSessionHeader: (id) => ctx.get('sessions')?.get(id)?.header,
+    resolveSessionCwd: (dshSessionId) => {
+      // 优先读取 DSH 工作目录服务（涵盖 session.header.cwd 初始值及 enter_worktree 等 workspace-root/change 动态切换），
+      // 其次降级读取 session.header.cwd，最后回退 defaultDirectory；不依赖宿主进程 process.cwd()（Issue #29）。
+      const session = dshSessionId ? ctx.get('sessions')?.get(dshSessionId) : undefined
+      const workingDirectory = ctx.get('workingDirectory')
+      if (session) return workingDirectory?.get(session) ?? session.header.cwd ?? workingDirectory?.defaultDirectory
+      return workingDirectory?.defaultDirectory
+    },
+    onEphemeralSessionClosed: (ephemeralSessionId, acc) => {
+      if (acc?.dir) ephemeralCleaner.enqueue(ephemeralSessionId, acc.dir)
     },
     onLinkIdle: () => {
       void runtime.drainRetired().catch(() => undefined)
     },
     sessionStore,
     readSettings: () => ({
-      agentMode: config.agentMode,
       resumeSessions: config.resumeSessions,
+      autoSwitchAccountOnQuota: config.autoSwitchAccountOnQuota,
       cancelGraceMs: config.cancelGraceMs,
       idleRecycleMs: config.idleRecycleMs,
       promptTimeoutMs: config.promptTimeoutMs,
       bridgeParkSettleMs: config.bridgeParkSettleMs,
-      autoSwitchAccountOnQuota: config.autoSwitchAccountOnQuota,
+      enableNativeImageGeneration: config.enableNativeImageGeneration,
     }),
     canReadImages: () => attachmentStore !== undefined,
     readImage: (ref, signal) => {
-      if (!attachmentStore) throw agyError('Сервис вложений хоста недоступен, чтение изображения невозможно', 'AGY_IMAGE_UNAVAILABLE')
+      if (!attachmentStore) {
+        throw LlmError.fromFailure({
+          message: 'Служба вложений DSH недоступна. Не удалось прочитать изображение.',
+          code: 'AGY_IMAGE_UNAVAILABLE',
+        })
+      }
       return attachmentStore.readImage(ref, signal)
     },
     log,
@@ -251,10 +224,6 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   // 弱依赖附件服务：动态感知图像输入能力。
   ctx.inject(['attachments'], (scope) => {
     const store = scope.attachments
-    if (typeof store?.readImage !== 'function') {
-      log.warn('antigravity-acp: нет attachments.readImage, изображения отключены')
-      return
-    }
     attachmentStore = store
     notifyCatalogChanged()
     scope.effect(() => () => {
@@ -265,14 +234,17 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     })
   })
 
-  // 响应隐藏模型、ACP 后端类型、代理地址与空闲回收时长等即时设置变更。
+  // 响应隐藏模型、CLI 路径、代理地址与空闲回收时长等即时设置变更。
   ctx.on('loader/volatile-update', (paths) => {
-    if (paths.some((path) => path[0] === 'acpBackend' || path[0] === 'agyCliPath')) activeAccount()
-    if (paths.some((path) => path[0] === 'hiddenModels' || path[0] === 'acpBackend' || path[0] === 'agyCliPath')) {
+    if (paths.some((path) => path[0] === 'hiddenModels')) {
       notifyCatalogChanged()
     }
-    if (paths.some((path) => path[0] === 'proxyUrl' || path[0] === 'acpBackend' || path[0] === 'agyCliPath')) {
-      void runtime.retireIfProxyChanged().catch(() => undefined)
+    if (paths.some((path) => path[0] === 'agyCliPath')) {
+      catalog.clearCliModels()
+      notifyCatalogChanged()
+    }
+    if (paths.some((path) => path[0] === 'proxyUrl' || path[0] === 'enableNativeImageGeneration')) {
+      void runtime.retireIfRuntimeConfigChanged().catch(() => undefined)
     }
     if (paths.some((path) => path[0] === 'idleRecycleMs')) {
       adapter.refreshIdleTimer()
@@ -281,116 +253,123 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   // 宿主卸载内存活会话（含进程关闭/重启与 live → cold 切换）时仅释放内存句柄、MCP 作用域与
   // ACP 进程侧活跃会话，保留 sessions.json 持久化映射以便重新打开或重启后 session/resume。
-  const sessionEvents = ctx as unknown as {
-    on(event: 'session/disposed', listener: (session: { id: string }) => void): void
-  }
-  sessionEvents.on('session/disposed', (session) => {
-    try { adapter.releaseConversation(String(session.id)) }
-    catch (error) { log.warn('antigravity-acp: не удалось освободить выгруженную сессию', error) }
+  ctx.on('session/disposed', (session) => {
+    turns.release(session.id)
+    try {
+      adapter.releaseConversation(String(session.id))
+    } catch (error) {
+      log.warn('antigravity-acp: 释放已卸载会话失败', error)
+    }
   })
 
   const unregisterAdapter = ctx.llm.registerAdapter([AGY_PROVIDER_ID], adapter)
 
-  /** Определяет активный исполняемый ACP-бэкенд (включая автоматический выбор между отдельным сервером и CLI). */
-  const resolveActiveRuntime = async (): Promise<{ backend: 'standalone' | 'cli'; executablePath: string } | undefined> => {
-    try {
-      const binary = await ensureAgentBinary({
-        backend: config.acpBackend,
-        binaryPath: config.binaryPath,
-        cliPath: config.agyCliPath,
-        version: acpVersion,
-      })
-      return {
-        backend: isAgyCliExecutable(binary.executablePath) ? 'cli' : 'standalone',
-        executablePath: binary.executablePath,
-      }
-    } catch {
-      return undefined
-    }
-  }
-
-  // 注册唯一 RPC 网关：`remote.antigravity`。
+  // 注册唯一 RPC 网关：`remote:antigravity`。
   registerAntigravityRemote(ctx)
   ctx.plugin(AntigravityRemoteService, {
     accounts,
-    deps: { fetchImpl: pluginFetch },
-    onReady: (svc) => { remoteServiceRef = svc },
-    onDispose: (svc) => { if (remoteServiceRef === svc) remoteServiceRef = undefined },
-    isCliInstalled: () => Boolean(findCli()),
-    isCliAutoInstallAvailable: () => isAgyCliAutoInstallSupported(),
-    cliDownloadUrl: resolveAgyCliDownloadUrl(),
-    resolveRuntimeBackend: async () => (await resolveActiveRuntime())?.backend ?? 'none',
-    isRuntimeAvailable: async () => (await resolveActiveRuntime()) !== undefined,
-    isTerminalLoginAvailable: async () => (
-      process.platform === 'win32'
-      && process.env.SESSIONNAME?.toLowerCase() !== 'services'
-      && (await resolveActiveRuntime())?.backend === 'cli'
-    ),
-    isNoBrowserLoginAvailable: async () => (await resolveActiveRuntime())?.backend === 'cli',
+    cacheDir,
+    bindQuota: (store) => {
+      quotaStore = store
+      return () => {
+        if (quotaStore === store) quotaStore = undefined
+      }
+    },
+    readPlanName: (accountId) => accountTierNames.get(accountId),
+    resolveCli: () => {
+      const cliPath = findCli()
+      return cliPath ? { run: cliRun, cliPath } : undefined
+    },
     listModels: async (force) => {
-      if (!activeAccount()) return { status: 'ok', models: [] }
       try {
-        const generation = catalog.generation
-        if (force) await adapter.discoverModels()
+        await beforeResolveAccount()
+        const activeAccount = accounts.active()
+        if (!activeAccount) {
+          return {
+            status: 'ok',
+            models: [],
+            reason: 'no-account',
+            message: '尚未配置 Antigravity 账号，请前往「账号」页登录、导入 RT 或导入网关配置',
+            messageKey: 'rpc.models.noAccount',
+          }
+        }
+        if (findCli()) await catalog.refreshCliModels(force)
+        else if (force) await adapter.discoverModels()
         const models = await catalog.listAllModels(AGY_PROVIDER_ID)
-        if (generation !== catalog.generation) return { status: 'ok', models: [] }
         return {
           status: 'ok',
-          models: models.map(({ id, name: modelName, inputModalities }) => ({
+          models: models.map(({ id, name: modelName }) => ({
             id,
             name: modelName,
-            ...(inputModalities ? { inputModalities } : {}),
           })),
         }
       } catch (error) {
-        const cached = await catalog.listAllModels(AGY_PROVIDER_ID)
-        const reason = redactSensitiveText(error instanceof Error ? error.message : String(error))
         return {
           status: 'error',
-          models: cached.map(({ id, name, inputModalities }) => ({ id, name, ...(inputModalities ? { inputModalities } : {}) })),
-          message: cached.length ? `Показан последний каталог ACP. Обновить список не удалось: ${reason}` : reason,
+          models: [],
+          message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
         }
       }
     },
-    installCli: async () => {
+    installCli: async (onProgress): Promise<InstallCliResult> => {
       const existing = findCli()
-      if (existing) return { installed: false, message: `Официальный CLI уже установлен: ${existing}` }
+      if (existing) {
+        return {
+          installed: false,
+          message: `官方 CLI 已存在：${existing}`,
+          messageKey: 'rpc.cli.alreadyInstalled',
+          messageParams: { path: existing },
+        }
+      }
       const outcome = await installAgyCli({
-        targetDir: join(homedir(), '.local', 'bin'),
+        targetDir: resolveDefaultAgyCliInstallDir(),
         fetchImpl: pluginFetch as unknown as typeof fetch,
+        onProgress,
       })
-      log.info(`antigravity-acp: установлен официальный CLI ${outcome.version} → ${outcome.path}`)
-      activeAccount()
+      catalogRef?.clearCliModels()
       notifyCatalogChanged()
-      return { installed: true, message: `Установлен официальный CLI ${outcome.version} (${outcome.path})` }
+      log.info(`antigravity-acp: 已安装官方 CLI ${outcome.version} → ${outcome.path}`)
+      return {
+        installed: true,
+        message: `已安装官方 CLI ${outcome.version}（${outcome.path}）`,
+        messageKey: 'rpc.cli.installed',
+        messageParams: { version: outcome.version, path: outcome.path },
+      }
     },
     log,
   })
 
   // 抑制自动表单生成，由自定义客户端卡片接管设置页。
   ctx.inject(['settings'], (settingsCtx) => {
-    const settings = settingsCtx.get('settings') as {
-      configure: (opts: { auto: boolean }, fiber: unknown) => () => void
-    }
-    if (typeof settings?.configure !== 'function') {
-      log.warn('antigravity-acp: нет settings.configure, оставлена стандартная форма настроек')
-      return
-    }
-    settingsCtx.effect(() => settings.configure({ auto: false }, ctx.fiber), 'antigravity-acp: custom settings card')
+    settingsCtx.effect(
+      () => settingsCtx.settings.configure({ auto: false }, ctx.fiber),
+      'antigravity-acp: custom settings card',
+    )
   })
 
   // 卸载清理闭环（逆序释放）。
   ctx.effect(function* () {
-    yield () => unregisterAdapter()
+    yield () => {
+      ephemeralCleaner.dispose()
+      unsubAccountTiers()
+      accountTierNames.clear()
+      unregisterAdapter()
+    }
     yield async () => {
-      try { await adapter.dispose() }
-      finally {
-        try { await runtime.dispose() }
-        finally {
-          try { await accounts.dispose() }
-          finally {
-            try { await sessionStore.close() }
-            finally { await pluginFetch.close() }
+      try {
+        await adapter.dispose()
+      } finally {
+        try {
+          await runtime.dispose()
+        } finally {
+          try {
+            await accounts.dispose()
+          } finally {
+            try {
+              await sessionStore.close()
+            } finally {
+              await pluginFetch.close()
+            }
           }
         }
       }

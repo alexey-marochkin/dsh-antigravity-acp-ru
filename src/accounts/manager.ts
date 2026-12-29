@@ -1,392 +1,379 @@
 /**
- * Менеджер изолированных профилей плагина: отдельный HOME и OAuth для каждой карточки.
- *
- * v1.0 直接暴露清晰领域方法（startLogin / submitCallback / cancelLogin / activate / remove），
- * 不再经过字符串 action 联合分发，统一依赖 `src/auth/`。
+ * 多账号管理器（门面层）：
+ * - 所有账号均为插件托管隔离账号（官方 `--gemini-dir` + `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`）；
+ * - 登录/RT 导入共享单一 `ActiveAuthOp` 事务与 `.dsh-isolation-unverified` fail-closed 隔离自证；
+ * - 默认账号标题以登录/探测到的邮箱为准（未手动填写备注且无邮箱时回退 `账号 N`）。
  */
-import { copyFileSync, existsSync, mkdirSync, renameSync, statSync } from 'node:fs'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import {
-  buildAuthorizeUrl,
-  CallbackRejected,
-  exchangeCode,
-  fetchUserEmail,
-  generatePkce,
-  OAUTH_CALLBACK_PATH,
-  parseManualCallback,
-  refreshAccessToken,
-  resolveOAuthClient,
-  startCallbackListener,
-} from '../auth/oauth-client.js'
-import type { CallbackListener, OAuthClientMeta, TokenSet } from '../auth/oauth-client.js'
-import {
-  ACP_HOME_SUBPATH,
-  ACP_TOKEN_FILENAME,
-  CLI_TOKEN_SUBPATH,
-  parseTokenState,
-  writeAcpCredentialFiles,
-  writeCliTokenFile,
-} from '../auth/token-store.js'
+import { statSync } from 'node:fs'
+import { join } from 'node:path'
 import { redactSensitiveText } from '../runtime/redact.js'
-import { initializeAuthGuard } from '../auth/refresh-guard.js'
-import type { SessionConfigOption } from '@agentclientprotocol/sdk'
-import { publishNativeAdd, publishNativeRelogin, publishRelogin, SETTINGS_REL } from './credential-commit.js'
-import { accountsFilePath } from './paths.js'
-import { accountDirFor, isContainedDir, isValidAccountId, loadAccountsFile, saveAccountsFile } from './store.js'
-import type { AccountsFile } from './store.js'
+import type { ImportGatewayConfigRequest } from '../shared/rpc-contract.js'
+import { writeAtomicJsonSync } from '../storage/atomic-fs.js'
+import type { AgyAccountStatusProbe, AgyAuthDriver, AgyInteractiveLoginSession } from './agy-auth-driver.js'
 import {
-  type AccountAuthView,
-  type AccountView,
-  type ResolvedAccount,
+  type AccountsLogger,
+  type ActiveAuthOp,
+  abortAuthOp,
+  assertReloginOwner,
+  cleanupStagingDirs,
+  type LoginTarget,
+  prepareLoginTarget,
+  publishNewAccount,
+  publishRelogin,
+  removePathQuietly,
+  settleAuthOpBounded,
+} from './auth-tx.js'
+import {
+  buildManualGatewayConfig,
+  type ParsedGatewayConfig,
+  parseGatewayConfigJsonText,
+  readHostGatewayConfig,
+  readHostGatewayConfigStatSig,
+  readVerifiedGatewayConfig,
+  writeIsolatedGatewayConfig,
+} from './gateway-config.js'
+import {
+  clearIsolationUnverified,
+  ensureAccountSubdirs,
+  hasUpdatedIsolatedStoreFile,
+  hasVerifiedIsolatedSignIn,
+  markIsolationUnverified,
+  resolveEffectiveAccountDir,
+  type StoreFileStat,
+  snapshotIsolatedStoreFiles,
+  userConfigPathOf,
+  writeRefreshTokenSeed,
+} from './isolation.js'
+import { accountsFilePath } from './paths.js'
+import { extractRefreshTokenInput } from './rt-parser.js'
+import { type AccountsFile, isContainedDir, loadAccountsFile, saveAccountsFile } from './store.js'
+import type {
+  AccountAuthKind,
+  AccountAuthView,
+  AccountRecord,
+  AccountView,
+  HostGatewayView,
+  ResolvedAccount,
 } from './types.js'
+
+export { extractRefreshTokenInput }
 
 export interface AccountsSnapshot {
   accounts: AccountView[]
-  activeAccountId: string
+  activeAccountId: string | null
   auth: AccountAuthView
+  hostGateway?: HostGatewayView
 }
 
 export interface AccountActionResult {
   snapshot: AccountsSnapshot
   message: string
+  messageKey?: string
+  messageParams?: Record<string, string | number>
 }
-
-export type NativeRelogin = (input: {
-  home: string
-  terminal: boolean
-  noBrowser?: boolean
-  signal: AbortSignal
-  onDiagnostic: (event: string) => void
-  onAuthUrl: (url: string) => void
-  onCodePrompt?: (submit: (codeOrUrl: string) => void) => void
-}) => Promise<{
-  accessToken: string
-  files: readonly string[]
-  configOptions: SessionConfigOption[]
-  assertCurrent?: () => void
-}>
 
 export interface AccountsManagerOptions {
   baseDir: string
-  /** Проверяет наличие официального CLI или отдельного ACP-сервера перед запуском браузерной авторизации. */
-  assertRuntimeAvailable?: () => Promise<void>
-  resolveNativeRelogin?: () => Promise<NativeRelogin | undefined>
-  onNativeConfirmed?: (accountId: string, configOptions: SessionConfigOption[]) => void
+  /** 宿主机 HOME 目录覆写（用于测试；默认 `os.homedir()`），仅用于只读探测/导入 `~/.gemini/config/config.json`。 */
+  hostHomeDir?: string
   now?: () => number
   randomId?: () => string
-  fetchImpl?: typeof fetch
-  resolveClient?: () => OAuthClientMeta
-  writeCredentials?: (input: { home: string; client: OAuthClientMeta; tokens: TokenSet }) => Promise<void>
+  /** 官方 `agy` 登录与登录态探测驱动；未注入时仅能管理已有目录与切换账号。 */
+  authDriver?: AgyAuthDriver
   openBrowser?: (url: string) => Promise<boolean>
   loginTimeoutMs?: number
-  loginPort?: number
+  /**
+   * 替换（relogin）或删除隔离账号目录前的退位钩子：
+   * 由宿主负责将持有该账号目录句柄的常驻 ACP 进程优雅退位并等待进程退出，
+   * 避免 Windows 下 `EPERM/EBUSY` 导致替换失败或静默残留凭据目录。
+   */
+  beforeReplaceOrRemoveAccountDir?: (accountId: string) => Promise<void>
   onChange?: () => void
-  log?: { info(message: string): void; warn(message: string, error?: unknown): void }
-}
-
-interface LoginTarget {
-  kind: 'add' | 'relogin'
-  id: string
-  alias?: string
-  email?: string
-  home: string
-}
-
-interface ActiveLogin {
-  target: LoginTarget
-  verifier: string
-  redirectUri: string
-  listener: CallbackListener
-  submit(raw: string): void
-  cancel(): void
-}
-
-const AUTH_TERMINAL_RESET_MS = 15_000
-
-/**
- * 从用户输入提取 refresh_token：支持裸 token 字符串、`refresh_token=...` 键值行，
- * 以及包含 `refresh_token` / `refreshToken`（含嵌套 `token.{...}`）的 JSON 文本。
- */
-export function extractRefreshTokenInput(raw: string): string {
-  const trimmed = raw.trim()
-  if (!trimmed) throw new Error('Введите корректный refresh_token')
-  if (trimmed.startsWith('{')) {
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(trimmed)
-    } catch {
-      throw new Error('Некорректный формат JSON, не удалось разобрать refresh_token')
-    }
-    const state = parseTokenState(parsed)
-    const camel = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as { refreshToken?: unknown }).refreshToken
-      : undefined
-    const token = state.refreshToken ?? (typeof camel === 'string' && camel.trim() ? camel.trim() : undefined)
-    if (!token) throw new Error('В JSON не найдено поле refresh_token')
-    return token
-  }
-  const kvMatch = /^refresh_token\s*[:=]\s*["']?([^\s"']+)["']?$/i.exec(trimmed)
-  const candidate = kvMatch?.[1] ?? trimmed
-  if (/\s/.test(candidate) || candidate.length < 8) {
-    throw new Error('Некорректный формат refresh_token (вставьте сам токен или полный JSON)')
-  }
-  return candidate
+  log?: AccountsLogger
 }
 
 export interface AccountChangeEvent {
-  readonly kind: 'activate' | 'remove' | 'login'
+  readonly kind: 'activate' | 'remove' | 'login' | 'update'
   readonly accountId: string
-  readonly previousAccountId?: string
+}
+
+interface AccountCommitMetadata {
+  readonly authKind: AccountAuthKind
+  readonly gatewayUrl?: string
+  readonly gatewayHost?: string
+  readonly autoSyncHostConfig?: boolean
+}
+
+const AUTH_TERMINAL_RESET_MS = 15_000
+const CANCEL_SETTLE_WAIT_MS = 150
+
+/** 仅验证 CLI 识别到的路由，不代表远端凭据可用。比较完整地址，错误消息不得回显凭据。 */
+function assertGatewayProbe(probe: AgyAccountStatusProbe, parsed: ParsedGatewayConfig, staging: string): void {
+  const expected = parsed.config.gateway.url as string
+  if (
+    !probe.signedIn ||
+    probe.authKind !== 'gateway' ||
+    !probe.gatewayUrl ||
+    URL.parse(probe.gatewayUrl)?.href !== new URL(expected).href
+  ) {
+    throw new Error('官方 agy 未识别指定的网关地址，请检查网关配置、环境变量和管理策略')
+  }
+  if (readVerifiedGatewayConfig(staging)?.digest !== parsed.summary.digest) {
+    throw new Error('隔离目录网关配置与待导入配置不一致，已中止导入')
+  }
 }
 
 export class AccountsManager {
   private file: AccountsFile
   private auth: AccountAuthView = { phase: 'idle' }
-  private login: ActiveLogin | undefined
-  private attempt?: LoginTarget
+  private activeOp: ActiveAuthOp | undefined
   private authReset?: ReturnType<typeof setTimeout>
-  private nativeAbort?: AbortController
-  private nativeSubmit?: (codeOrUrl: string) => void
-  private readonly resolveNativeRelogin: AccountsManagerOptions['resolveNativeRelogin']
-  private readonly onNativeConfirmed: AccountsManagerOptions['onNativeConfirmed']
-  private readonly assertRuntimeAvailable: AccountsManagerOptions['assertRuntimeAvailable']
   private disposed = false
   private lastDiskSig: string | undefined
   private readonly revisions = new Map<string, number>()
   private readonly knownIds = new Set<string>()
+  private readonly lastSyncedHostStat = new Map<string, string>()
+  private readonly autoSyncInflight = new Map<
+    string,
+    {
+      abort: AbortController
+      promise: Promise<{ synced: boolean; accountId?: string }>
+    }
+  >()
   private readonly changeListeners = new Set<(event: AccountChangeEvent) => void>()
   private readonly baseDir: string
+  private readonly hostHomeDir: string | undefined
   private readonly now: () => number
   private readonly randomId: () => string
-  private readonly fetchImpl: typeof fetch
-  private readonly resolveClient: () => OAuthClientMeta
-  private readonly writeCredentials: NonNullable<AccountsManagerOptions['writeCredentials']>
+  private readonly authDriver: AgyAuthDriver | undefined
   private readonly openBrowser: AccountsManagerOptions['openBrowser']
   private readonly loginTimeoutMs: number
-  private readonly loginPort: number | undefined
+  private readonly beforeReplaceOrRemoveAccountDir: AccountsManagerOptions['beforeReplaceOrRemoveAccountDir']
   private readonly onChange: (() => void) | undefined
-  private readonly log: AccountsManagerOptions['log']
+  private readonly log: AccountsLogger | undefined
 
   constructor(options: AccountsManagerOptions) {
     this.baseDir = options.baseDir
+    this.hostHomeDir = options.hostHomeDir
     this.now = options.now ?? Date.now
     this.randomId = options.randomId ?? (() => `acc_${this.now()}_${randomBytes(4).toString('hex')}`)
-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch
-    this.resolveClient = options.resolveClient ?? (() => resolveOAuthClient())
-    this.writeCredentials = options.writeCredentials ?? (async ({ home, client, tokens }) => {
-      await writeAcpCredentialFiles(home, client, {
-        accessToken: tokens.accessToken,
-        refreshToken: tokens.refreshToken,
-        ...(tokens.expiresAt === undefined ? {} : { expiry: new Date(tokens.expiresAt).toISOString() }),
-      })
-    })
-    this.assertRuntimeAvailable = options.assertRuntimeAvailable
-    this.resolveNativeRelogin = options.resolveNativeRelogin
-    this.onNativeConfirmed = options.onNativeConfirmed
+    this.authDriver = options.authDriver
     this.openBrowser = options.openBrowser
     this.loginTimeoutMs = options.loginTimeoutMs ?? 300_000
-    this.loginPort = options.loginPort
+    this.beforeReplaceOrRemoveAccountDir = options.beforeReplaceOrRemoveAccountDir
     this.onChange = options.onChange
     this.log = options.log
     this.file = loadAccountsFile(this.baseDir)
     this.lastDiskSig = this.readDiskSig()
     for (const row of this.file.accounts) this.knownIds.add(row.id)
+    cleanupStagingDirs(this.baseDir, this.log)
   }
 
   /** 订阅账号激活、删除或重登事件（返回退订函数），供额度缓存等联动失效。 */
   subscribe(listener: (event: AccountChangeEvent) => void): () => void {
     this.changeListeners.add(listener)
-    return () => { this.changeListeners.delete(listener) }
+    return () => {
+      this.changeListeners.delete(listener)
+    }
   }
 
   snapshot(): AccountsSnapshot {
     this.syncFromDisk()
     const activeId = this.activeRecordId()
-    const isolated: AccountView[] = this.file.accounts.map((row) => ({
-      id: row.id,
-      alias: row.alias,
-      ...(row.email ? { email: row.email } : {}),
-      system: false,
-      active: activeId === row.id,
-      ready: row.dir ? this.tokenExists(row.dir) : false,
-      createdAt: row.createdAt,
-      ...(row.lastUsedAt === undefined ? {} : { lastUsedAt: row.lastUsedAt }),
-    }))
+    // Список аккаунтов не даёт разрешения читать системный профиль. Импорт и автосинхронизация — явные действия.
+    const hostGatewaySnap = this.file.accounts.some(
+      (row) => row.authKind === 'gateway' && row.autoSyncHostConfig === true,
+    )
+      ? readHostGatewayConfig(this.hostHomeDir)
+      : undefined
+    const hostGateway: HostGatewayView | undefined = hostGatewaySnap
+      ? {
+          url: hostGatewaySnap.summary.url,
+          host: hostGatewaySnap.summary.host,
+          ...(hostGatewaySnap.summary.wireProtocol ? { wireProtocol: hostGatewaySnap.summary.wireProtocol } : {}),
+          ...(hostGatewaySnap.summary.defaultModelId ? { defaultModelId: hostGatewaySnap.summary.defaultModelId } : {}),
+        }
+      : undefined
+    const accounts: AccountView[] = this.file.accounts.map((row) => {
+      const contained = isContainedDir(this.baseDir, row.dir)
+      const gwSummary = contained ? readVerifiedGatewayConfig(resolveEffectiveAccountDir(row.dir)) : undefined
+      const authKind: AccountAuthKind = row.authKind ?? (gwSummary ? 'gateway' : 'oauth')
+      const gatewayHost = gwSummary?.host ?? row.gatewayHost
+      const gatewayUrl = gwSummary?.url ?? row.gatewayUrl
+      const hostSyncOutOfDate =
+        authKind === 'gateway' &&
+        row.autoSyncHostConfig === true &&
+        hostGatewaySnap !== undefined &&
+        gwSummary !== undefined &&
+        hostGatewaySnap.summary.digest !== gwSummary.digest
+      return {
+        id: row.id,
+        alias: row.alias,
+        ...(row.email ? { email: row.email } : {}),
+        authKind,
+        ...(gatewayHost ? { gatewayHost } : {}),
+        ...(gatewayUrl ? { gatewayUrl } : {}),
+        ...(row.autoSyncHostConfig !== undefined ? { autoSyncHostConfig: row.autoSyncHostConfig } : {}),
+        ...(hostSyncOutOfDate ? { hostSyncOutOfDate: true } : {}),
+        active: activeId === row.id,
+        ready: contained && hasVerifiedIsolatedSignIn(row.dir),
+        createdAt: row.createdAt,
+      }
+    })
     return {
-      accounts: isolated,
+      accounts,
       activeAccountId: activeId,
       auth: { ...this.auth },
+      ...(hostGateway ? { hostGateway } : {}),
     }
   }
 
   active(): ResolvedAccount | undefined {
     this.syncFromDisk()
     const id = this.activeRecordId()
-    return this.resolve(id)
+    return id ? this.resolve(id) : undefined
   }
 
   resolve(id: string): ResolvedAccount | undefined {
     this.syncFromDisk()
     const found = this.file.accounts.find((row) => row.id === id)
-    if (!found || ![join(found.dir, SETTINGS_REL), join(found.dir, ...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME),
-      join(found.dir, ...CLI_TOKEN_SUBPATH)].every(path => isContainedDir(this.baseDir, path))) return undefined
+    if (!found || !isContainedDir(this.baseDir, found.dir) || !hasVerifiedIsolatedSignIn(found.dir)) return undefined
+    const home = resolveEffectiveAccountDir(found.dir)
+    const gwSummary = readVerifiedGatewayConfig(home)
+    const authKind: AccountAuthKind = found.authKind ?? (gwSummary ? 'gateway' : 'oauth')
+    const gatewayHost = gwSummary?.host ?? found.gatewayHost
     return {
       id: found.id,
       alias: found.alias,
-      system: false,
-      home: found.dir,
-      dir: found.dir,
+      authKind,
+      ...(gatewayHost ? { gatewayHost } : {}),
+      ...(gwSummary ? { gatewayDigest: gwSummary.digest } : {}),
+      ...(found.autoSyncHostConfig !== undefined ? { autoSyncHostConfig: found.autoSyncHostConfig } : {}),
+      home,
+      dir: home,
       revision: this.revisions.get(found.id) ?? 0,
     }
   }
 
-  async startLogin(input: { mode: 'add' | 'relogin'; id?: string; alias?: string; terminal?: boolean; noBrowser?: boolean }): Promise<AccountActionResult> {
-    if (input.terminal && input.noBrowser) throw new Error('Нельзя одновременно выбрать вход через терминал и по коду CLI.')
-    if ((input.terminal || input.noBrowser) && !this.resolveNativeRelogin) {
-      throw new Error(input.noBrowser
-        ? 'Вход по коду CLI требует активного официального CLI.'
-        : 'Вход через терминал требует активного официального CLI.')
-    }
-    const target = this.beginAttempt(input)
-    this.setAuth({ phase: 'preparing', mode: target.kind, message: 'Подготовка процесса авторизации…', accountId: target.id, startedAt: this.now() })
-    if (this.resolveNativeRelogin) {
-      try {
-        const native = await this.resolveNativeRelogin()
-        if (this.disposed || this.attempt !== target) throw new Error('Вход отменён.')
-        if (input.terminal && !native) throw new Error('Вход через терминал требует активного официального CLI.')
-        if (input.noBrowser && !native) throw new Error('Вход по коду CLI требует активного официального CLI.')
-        if (native) {
-          if (target.kind === 'relogin' && !target.email) throw new Error('На карточке нет адреса Google для проверки владельца.')
-          const abort = new AbortController()
-          this.nativeAbort = abort
-          this.nativeSubmit = undefined
-          const noBrowser = input.noBrowser === true
-          const message = input.terminal
-            ? 'Завершите вход в отдельном окне терминала на компьютере с DSH.'
-            : noBrowser
-              ? 'Подготовка ссылки авторизации официального CLI…'
-              : 'Ожидание штатного входа Google через официальный CLI…'
-          this.setAuth({ phase: 'waiting', mode: target.kind, manualCallback: noBrowser, message, accountId: target.id, startedAt: this.auth.startedAt })
-          void this.finishNativeLogin(target, native, abort, input.terminal === true, noBrowser)
-          return { snapshot: this.snapshot(), message }
-        }
-      } catch (error) {
-        const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
-        if (this.attempt === target) {
-          this.attempt = undefined
-          this.setAuth({ phase: 'failed', mode: target.kind, accountId: target.id, message })
-        }
-        throw new Error(message)
-      }
-    }
-    if (this.assertRuntimeAvailable) {
-      try {
-        await this.assertRuntimeAvailable()
-        if (this.disposed || this.attempt !== target) throw new Error('Вход отменён.')
-      } catch (error) {
-        const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
-        if (this.attempt === target) {
-          this.attempt = undefined
-          this.setAuth({ phase: 'failed', mode: target.kind, accountId: target.id, message })
-        }
-        throw new Error(message)
-      }
-    }
-    const pkce = generatePkce()
-    const state = randomBytes(16).toString('hex')
-    const client = this.resolveClient()
-
-    let listener: CallbackListener
-    try {
-      listener = await startCallbackListener({
-        expectedState: state,
-        ...(this.loginPort === undefined ? {} : { port: this.loginPort }),
-        timeoutMs: this.loginTimeoutMs,
-      })
-    } catch (error) {
-      if (this.attempt !== target) throw new Error('Вход отменён.')
-      this.attempt = undefined
-      const message = error instanceof Error ? error.message : String(error)
-      this.setAuth({ phase: 'failed', mode: target.kind, message: `Не удалось запустить локальный сервер обратного вызова: ${message}`, accountId: target.id })
-      throw new Error(`Не удалось запустить локальный сервер обратного вызова: ${message}`)
-    }
-
-    if (this.disposed || this.attempt !== target) {
-      void listener.result.catch(() => undefined)
-      listener.cancel()
-      await listener.close()
-      throw new Error('Вход отменён.')
-    }
-    const redirectUri = `http://localhost:${listener.port}${OAUTH_CALLBACK_PATH}`
-    const authUrl = buildAuthorizeUrl({ clientId: client.clientId, challenge: pkce.challenge, state, redirectUri })
-
-    let manualResolve!: (code: string) => void
-    const manualPromise = new Promise<{ code: string; state: string }>((resolve) => {
-      manualResolve = (code) => resolve({ code, state })
+  async startLogin(input: { mode: 'add' | 'relogin'; id?: string; alias?: string }): Promise<AccountActionResult> {
+    this.assertReadyForAuth()
+    const driver = this.requireAuthDriver()
+    const target = prepareLoginTarget({
+      mode: input.mode,
+      id: input.id,
+      alias: input.alias,
+      stagingKind: 'login',
+      baseDir: this.baseDir,
+      accounts: this.file.accounts,
+      now: this.now,
+      randomId: this.randomId,
     })
 
-    const active: ActiveLogin = {
+    if (target.kind === 'relogin') this.requireReloginOwner(target.id)
+    const startingOp: Extract<ActiveAuthOp, { kind: 'starting' }> = {
+      kind: 'starting',
       target,
-      verifier: pkce.verifier,
-      redirectUri,
-      listener,
-      submit: (raw: string) => {
-        const parsed = parseManualCallback(raw, state)
-        if (!parsed.ok) throw new Error(parsed.reason)
-        manualResolve(parsed.code)
-      },
-      cancel: () => {
-        listener.cancel('Вход отменён')
-      },
+      abort: new AbortController(),
+      cancelled: false,
     }
-    this.login = active
-
-    void this.finishLogin(active, client, Promise.race([listener.result, manualPromise]))
-    this.log?.info('antigravity-acp: initiator=user-login action=open-oauth-browser')
-    const opened = await this.openBrowser?.(authUrl).catch(() => false)
-    if (this.login !== active || this.auth.phase !== 'preparing') return { snapshot: this.snapshot(), message: this.auth.message ?? '' }
+    this.activeOp = startingOp
     this.setAuth({
-      phase: 'waiting', mode: target.kind,
+      phase: 'preparing',
+      message: '正在启动官方 agy 登录流程…',
+      messageKey: 'rpc.auth.preparing',
+      accountId: target.id,
+      startedAt: this.now(),
+    })
+
+    let session: AgyInteractiveLoginSession
+    let beforeStore: ReadonlyMap<string, StoreFileStat>
+    try {
+      ensureAccountSubdirs(target.staging)
+      beforeStore = snapshotIsolatedStoreFiles(target.staging)
+      markIsolationUnverified(target.staging)
+      session = await driver.startInteractiveLogin({
+        accountDir: target.staging,
+        timeoutMs: this.loginTimeoutMs,
+        signal: startingOp.abort.signal,
+      })
+    } catch (error) {
+      if (this.activeOp === startingOp) this.activeOp = undefined
+      void removePathQuietly(target.staging, this.log)
+      const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
+      if (!startingOp.cancelled && !this.disposed) {
+        this.setAuth({ phase: 'failed', message, accountId: target.id })
+      }
+      throw new Error(message)
+    }
+
+    if (startingOp.cancelled || this.disposed || this.activeOp !== startingOp) {
+      if (this.activeOp === startingOp) this.activeOp = undefined
+      session.cancel()
+      void removePathQuietly(target.staging, this.log)
+      throw new Error(this.disposed ? '账号服务已卸载' : '登录已取消')
+    }
+
+    const active: Extract<ActiveAuthOp, { kind: 'interactive' }> = {
+      kind: 'interactive',
+      target,
+      abort: new AbortController(),
+      session,
+      cancelled: false,
+    }
+    this.activeOp = active
+
+    const opened = await this.openBrowser?.(session.authUrl).catch(() => false)
+    if (active.cancelled || this.disposed || this.activeOp !== active) {
+      return {
+        snapshot: this.snapshot(),
+        message: this.auth.message ?? '已取消登录',
+        messageKey: this.auth.messageKey ?? 'rpc.auth.cancelled',
+        ...(this.auth.messageParams ? { messageParams: this.auth.messageParams } : {}),
+      }
+    }
+    const waitingKey = opened ? 'rpc.auth.waitingBrowser' : 'rpc.auth.waitingManual'
+    this.setAuth({
+      phase: 'waiting',
       message: opened
-        ? 'Браузер открыт, завершите авторизацию Google на странице…'
-        : 'Откройте ссылку авторизации в браузере; на сервере без браузера можно вставить URL обратного вызова вручную',
-      authUrl,
+        ? '已打开浏览器，请在页面完成 Google 授权并粘贴回调地址或授权码…'
+        : '请点击授权链接在浏览器完成登录，再将回调页面 URL 或授权码粘贴到下方提交',
+      messageKey: waitingKey,
+      authUrl: session.authUrl,
       accountId: target.id,
       startedAt: this.auth.startedAt,
     })
 
+    active.done = this.finishLogin(active, beforeStore)
+    void active.done
     return {
       snapshot: this.snapshot(),
-      message: this.auth.message ?? 'Ожидание авторизации в браузере…',
+      message: this.auth.message ?? '等待 Google 授权…',
+      messageKey: this.auth.messageKey ?? waitingKey,
     }
   }
 
   submitCallback(callbackUrl: string): AccountActionResult {
-    if (this.nativeSubmit) {
-      const submit = this.nativeSubmit
-      submit(callbackUrl)
-      this.nativeSubmit = undefined
-      this.setAuth({
-        phase: 'exchanging',
-        mode: this.attempt?.kind ?? this.auth.mode ?? 'relogin',
-        accountId: this.auth.accountId,
-        startedAt: this.auth.startedAt,
-        ...(this.auth.diagnosticLog ? { diagnosticLog: this.auth.diagnosticLog } : {}),
-        message: 'Код получен, выполняется обмен токенов и проверка официального CLI…',
-      })
-      return { snapshot: this.snapshot(), message: 'Код получен, выполняется проверка официального CLI…' }
+    if (this.activeOp?.kind !== 'interactive' || this.auth.phase !== 'waiting')
+      throw new Error('当前没有等待中的登录流程')
+    this.activeOp.session.submitCode(callbackUrl)
+    this.setAuth({
+      phase: 'exchanging',
+      message: '已提交授权码，官方 agy 正在完成登录…',
+      messageKey: 'rpc.auth.exchanging',
+      accountId: this.activeOp.target.id,
+      startedAt: this.auth.startedAt,
+    })
+    return {
+      snapshot: this.snapshot(),
+      message: '已提交给官方 agy，正在完成登录…',
+      messageKey: 'rpc.auth.callbackSubmitted',
     }
-    if (this.nativeAbort) throw new Error('Официальный CLI сейчас не ожидает ввод кода авторизации')
-    if (!this.login) throw new Error('Сейчас нет ожидающего завершения входа')
-    this.login.submit(callbackUrl)
-    return { snapshot: this.snapshot(), message: 'URL обратного вызова получен, завершается вход…' }
   }
 
   /**
-   * 通过 refresh_token 直接新增或覆盖隔离账号：
-   * 换取 access_token 校验有效性 → 拉取邮箱 → 0600 原子落盘 CLI & ACP 凭据 → 提交账号记录。
+   * 通过 refresh_token 导入隔离账号：写入最小过期种子 → 交由官方 `agy login --status` 刷新校验 →
+   * 隔离自证通过后原子提交账号目录（支持取消信号透传与失败回滚）。
    */
   async importRefreshToken(input: {
     mode?: 'add' | 'relogin'
@@ -394,329 +381,763 @@ export class AccountsManager {
     alias?: string
     refreshToken: string
   }): Promise<AccountActionResult> {
+    this.assertReadyForAuth()
+    const driver = this.requireAuthDriver()
     const refreshToken = extractRefreshTokenInput(input.refreshToken)
-    const target = this.beginAttempt(input)
-    this.setAuth({ phase: 'exchanging', mode: target.kind, message: 'Проверка refresh_token и получение сессии…', accountId: target.id, startedAt: this.now() })
-    const client = this.resolveClient()
+    const target = prepareLoginTarget({
+      mode: input.mode ?? 'add',
+      id: input.id,
+      alias: input.alias,
+      stagingKind: 'rt',
+      baseDir: this.baseDir,
+      accounts: this.file.accounts,
+      now: this.now,
+      randomId: this.randomId,
+    })
+    if (target.kind === 'relogin') this.requireReloginOwner(target.id)
 
-    try {
-      const tokens = await refreshAccessToken({
-        refreshToken,
-        client,
-        fetchImpl: this.fetchImpl,
-        now: this.now,
-      })
-      if (this.disposed) throw new Error('Плагин остановлен, импорт отменён')
+    const op: Extract<ActiveAuthOp, { kind: 'importing' }> = {
+      kind: 'importing',
+      target,
+      abort: new AbortController(),
+      cancelled: false,
+    }
+    this.activeOp = op
+    this.setAuth({
+      phase: 'exchanging',
+      message: '正在交由官方 agy 验证并刷新 refresh_token…',
+      messageKey: 'rpc.auth.importingRt',
+      accountId: target.id,
+      startedAt: this.now(),
+    })
 
-      const finalTokens: TokenSet = {
-        ...tokens,
-        refreshToken: tokens.refreshToken ?? refreshToken,
+    let resolveDone!: () => void
+    op.done = new Promise<void>((resolve) => {
+      resolveDone = resolve
+    })
+
+    const isStale = () => this.disposed || op.cancelled || this.activeOp !== op
+    const ensureActive = (): void => {
+      if (this.disposed) throw new Error('插件已停止，导入已取消')
+      if (op.cancelled || this.activeOp !== op) throw new Error('导入已取消')
+      if (target.kind === 'relogin') {
+        this.syncFromDisk()
+        if (!this.file.accounts.some((row) => row.id === target.id)) {
+          throw new Error('目标账号已删除，导入已取消')
+        }
       }
-      const email = await fetchUserEmail(finalTokens.accessToken, this.fetchImpl)
+    }
 
-      await this.saveLogin(target, client, finalTokens, email)
-      const doneMessage = this.auth.message ?? ''
-      return { snapshot: this.snapshot(), message: doneMessage }
+    let movedToTarget = false
+    try {
+      ensureAccountSubdirs(target.staging)
+      markIsolationUnverified(target.staging)
+      await writeRefreshTokenSeed(target.staging, refreshToken)
+      ensureActive()
+
+      const probe = await driver.probeAccountStatus({
+        accountDir: target.staging,
+        timeoutMs: 25_000,
+        signal: op.abort.signal,
+      })
+      ensureActive()
+      if (!probe.signedIn) {
+        throw new Error(
+          probe.error
+            ? `官方 agy 无法使用该 refresh_token 登录：${probe.error}`
+            : 'refresh_token 无效、已过期，或不属于官方 Antigravity 客户端',
+        )
+      }
+      if (probe.authKind === 'gateway' || snapshotIsolatedStoreFiles(target.staging).size === 0) {
+        throw new Error('官方 agy 未在隔离目录保存登录态，已中止导入以保护系统登录')
+      }
+      clearIsolationUnverified(target.staging)
+
+      const autoActivated = await this.commitStagedAccount(
+        target,
+        probe.email,
+        { authKind: 'oauth' },
+        isStale,
+        () => {
+          movedToTarget = true
+        },
+        true,
+      )
+      const doneMessage = autoActivated
+        ? 'RT 导入成功（已由官方 agy 校验），已切换到该账号'
+        : 'RT 导入成功（已由官方 agy 校验）；点「使用此账号」切换'
+      const doneMessageKey = autoActivated ? 'rpc.auth.rtDoneActivated' : 'rpc.auth.rtDone'
+      this.setAuth({ phase: 'done', message: doneMessage, messageKey: doneMessageKey, accountId: target.id })
+      this.emitChange({ kind: 'login', accountId: target.id })
+      return { snapshot: this.snapshot(), message: doneMessage, messageKey: doneMessageKey }
     } catch (error) {
+      await removePathQuietly(target.staging, this.log)
+      if (movedToTarget) await this.rollbackMovedTarget(target)
       const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
-      if (!this.disposed && this.attempt === target) {
-        this.setAuth({ phase: 'failed', mode: target.kind, message, accountId: target.id })
-        this.log?.warn?.('antigravity-acp: ошибка импорта refresh_token', message)
+      if (!isStale()) {
+        this.setAuth({ phase: 'failed', message, accountId: target.id })
+        this.log?.warn?.('antigravity-acp: RT 导入失败', message)
       }
       throw new Error(message)
     } finally {
-      if (this.attempt === target) this.attempt = undefined
+      if (this.activeOp === op) this.activeOp = undefined
+      resolveDone()
     }
   }
 
+  /**
+   * 导入 Enterprise LLM Gateway 隔离账号（支持宿主机 `~/.gemini/config/config.json` 一键导入、
+   * 粘贴完整 `config.json` 与手动填写 URL/Key/协议/默认模型）。
+   * 仅复制白名单 `gateway` + `models` 段到隔离目录，并核对官方 `agy login --status` 识别的地址。
+   */
+  async importGatewayConfig(input: ImportGatewayConfigRequest): Promise<AccountActionResult> {
+    this.assertReadyForAuth()
+    const driver = this.requireAuthDriver()
+    const parsed = this.parseGatewayImportInput(input)
+    const mode = input.mode ?? 'add'
+    const target = prepareLoginTarget({
+      mode,
+      id: input.id,
+      alias: input.alias,
+      stagingKind: 'gw',
+      baseDir: this.baseDir,
+      accounts: this.file.accounts,
+      now: this.now,
+      randomId: this.randomId,
+    })
+    if (target.kind === 'relogin') {
+      this.requireAccountKind(target.id, 'gateway')
+      this.invalidateAutoSync(target.id)
+    }
+
+    const op: Extract<ActiveAuthOp, { kind: 'importing' }> = {
+      kind: 'importing',
+      target,
+      abort: new AbortController(),
+      cancelled: false,
+    }
+    this.activeOp = op
+    this.setAuth({
+      phase: 'exchanging',
+      message: '正在核对官方 agy 识别的网关地址…',
+      messageKey: 'rpc.auth.importingGateway',
+      accountId: target.id,
+      startedAt: this.now(),
+    })
+
+    let resolveDone!: () => void
+    op.done = new Promise<void>((resolve) => {
+      resolveDone = resolve
+    })
+
+    const isStale = () => this.disposed || op.cancelled || this.activeOp !== op
+    const ensureActive = (): void => {
+      if (this.disposed) throw new Error('插件已停止，导入已取消')
+      if (op.cancelled || this.activeOp !== op) throw new Error('导入已取消')
+      if (target.kind === 'relogin') {
+        this.syncFromDisk()
+        if (!this.file.accounts.some((row) => row.id === target.id)) {
+          throw new Error('目标账号已删除，导入已取消')
+        }
+      }
+    }
+
+    // 手填或粘贴是显式改用独立配置，不能在下一次 listAccounts 或重启时被旧宿主配置覆盖。
+    const autoSyncHostConfig = input.autoSyncHostConfig === true
+    const metadata: AccountCommitMetadata = {
+      authKind: 'gateway',
+      gatewayUrl: parsed.summary.url,
+      gatewayHost: parsed.summary.host,
+      autoSyncHostConfig,
+    }
+
+    let movedToTarget = false
+    try {
+      ensureAccountSubdirs(target.staging)
+      markIsolationUnverified(target.staging)
+      await writeIsolatedGatewayConfig(target.staging, parsed.config)
+      ensureActive()
+
+      const probe = await driver.probeAccountStatus({
+        accountDir: target.staging,
+        timeoutMs: 25_000,
+        signal: op.abort.signal,
+      })
+      ensureActive()
+      assertGatewayProbe(probe, parsed, target.staging)
+      clearIsolationUnverified(target.staging)
+
+      let autoActivated = false
+      if (target.kind === 'relogin') {
+        await removePathQuietly(target.staging, this.log)
+        ensureActive()
+        this.applyGatewayConfigInPlace(target.id, parsed, metadata)
+      } else {
+        autoActivated =
+          (await this.commitStagedAccount(
+            target,
+            undefined,
+            metadata,
+            isStale,
+            () => {
+              movedToTarget = true
+            },
+            true,
+          )) ?? false
+      }
+
+      // 只记录已经验证的快照，验证期间 cc-switch 写入的新版本必须留给下一次同步。
+      if (parsed.statSig && autoSyncHostConfig) {
+        this.lastSyncedHostStat.set(target.id, parsed.statSig)
+      } else {
+        this.lastSyncedHostStat.delete(target.id)
+      }
+
+      const doneMessage =
+        mode === 'relogin'
+          ? '网关配置已更新，官方 agy 已识别该地址'
+          : autoActivated
+            ? '官方 agy 已识别网关地址，已导入并切换到该账号'
+            : '官方 agy 已识别网关地址，已导入；点「使用此账号」切换'
+      const doneMessageKey =
+        mode === 'relogin'
+          ? 'rpc.auth.gatewayUpdated'
+          : autoActivated
+            ? 'rpc.auth.gatewayDoneActivated'
+            : 'rpc.auth.gatewayDone'
+      this.setAuth({ phase: 'done', message: doneMessage, messageKey: doneMessageKey, accountId: target.id })
+      this.emitChange({ kind: 'login', accountId: target.id })
+      return { snapshot: this.snapshot(), message: doneMessage, messageKey: doneMessageKey }
+    } catch (error) {
+      await removePathQuietly(target.staging, this.log)
+      if (movedToTarget) await this.rollbackMovedTarget(target)
+      const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
+      if (!isStale()) {
+        this.setAuth({ phase: 'failed', message, accountId: target.id })
+        this.log?.warn?.('antigravity-acp: 网关配置导入失败', message)
+      }
+      throw new Error(message)
+    } finally {
+      if (this.activeOp === op) this.activeOp = undefined
+      resolveDone()
+    }
+  }
+
+  /** 手动将宿主机 `~/.gemini/config/config.json` 同步到指定隔离网关账号（保留对话目录，零历史丢失）。 */
+  async syncHostGateway(id: string): Promise<AccountActionResult> {
+    this.syncFromDisk()
+    const record = this.requireAccountKind(id, 'gateway')
+    const host = readHostGatewayConfig(this.hostHomeDir)
+    if (!host) {
+      throw new Error('未在宿主机 ~/.gemini/config/config.json 检测到已启用的网关配置')
+    }
+    const current = readVerifiedGatewayConfig(record.dir)
+    if (current && current.digest === host.summary.digest && hasVerifiedIsolatedSignIn(record.dir)) {
+      this.invalidateAutoSync(id)
+      if (record.autoSyncHostConfig) this.lastSyncedHostStat.set(id, host.statSig)
+      return {
+        snapshot: this.snapshot(),
+        message: '已与本机网关配置一致，无需更新',
+        messageKey: 'rpc.auth.gatewaySyncUpToDate',
+      }
+    }
+    const res = await this.importGatewayConfig({
+      mode: 'relogin',
+      id: record.id,
+      source: 'host',
+      ...(record.autoSyncHostConfig !== undefined ? { autoSyncHostConfig: record.autoSyncHostConfig } : {}),
+    })
+    return {
+      ...res,
+      message: `已从本机同步网关配置（${host.summary.host}）`,
+      messageKey: 'rpc.auth.gatewaySynced',
+      messageParams: { host: host.summary.host },
+    }
+  }
+
+  /** 切换指定网关账号的「自动跟随本机 `~/.gemini/config/config.json` 同步」开关。 */
+  async setAutoSyncHostConfig(id: string, enabled: boolean): Promise<AccountActionResult> {
+    this.syncFromDisk()
+    const record = this.requireAccountKind(id, 'gateway')
+    if (this.activeOp?.target.id === id) throw new Error('请等待当前账号导入完成后再修改自动同步设置')
+    record.autoSyncHostConfig = enabled
+    this.persist()
+    if (!enabled) {
+      this.invalidateAutoSync(id)
+      this.lastSyncedHostStat.delete(id)
+    } else {
+      await this.syncHostGatewayIfNeeded(id).catch((error) => {
+        this.log?.warn?.('antigravity-acp: 开启自动同步后首次检查失败', error)
+      })
+    }
+    this.emitChange({ kind: 'update', accountId: id })
+    return {
+      snapshot: this.snapshot(),
+      message: enabled ? '已开启本机网关配置自动同步' : '已关闭本机网关配置自动同步',
+      messageKey: enabled ? 'rpc.accounts.autoSyncOn' : 'rpc.accounts.autoSyncOff',
+    }
+  }
+
+  /**
+   * 自动同步引擎（供 `listAccounts`、`listModels`、新回合读取账号前等安全边界调用）：
+   * - 未开启 `autoSyncHostConfig` 时不读取宿主机网关配置；
+   * - 宿主机 `config.json` stat 未变化时仅做单次 `statSync`，零 JSON 解析与零子进程；
+   * - 宿主机文件缺失、半写或网关被禁用时严格 fail-closed，保留隔离账号现有可用配置绝不破坏；
+   * - 发生真实变更时先在临时目录经 `agy login --status` 核对地址，再原子覆写隔离 `config.json` 并递增 revision，
+   *   自动触发旧 ACP 进程优雅排空与模型目录刷新（不中断在途对话、不丢失对话历史）。
+   */
+  async syncHostGatewayIfNeeded(accountId?: string): Promise<{ synced: boolean; accountId?: string }> {
+    const driver = this.authDriver
+    if (this.disposed || this.activeOp || !driver) return { synced: false }
+    this.syncFromDisk()
+    const targetId = accountId ?? this.activeRecordId()
+    if (!targetId) return { synced: false }
+    const record = this.file.accounts.find((row) => row.id === targetId)
+    if (!record?.autoSyncHostConfig || this.resolveRecordAuthKind(record) !== 'gateway') {
+      return { synced: false }
+    }
+
+    const sig = readHostGatewayConfigStatSig(this.hostHomeDir)
+    if (sig === 'ENOENT' || sig === 'NOT_FILE' || sig === 'ERR') {
+      return { synced: false }
+    }
+    if (this.lastSyncedHostStat.get(record.id) === sig) {
+      return { synced: false }
+    }
+
+    const existingInflight = this.autoSyncInflight.get(record.id)
+    if (existingInflight) return existingInflight.promise
+
+    const abort = new AbortController()
+    const revision = this.revisions.get(record.id)
+    const task = (async (): Promise<{ synced: boolean; accountId?: string }> => {
+      try {
+        const host = readHostGatewayConfig(this.hostHomeDir)
+        if (!host) return { synced: false }
+        const current = readVerifiedGatewayConfig(record.dir)
+        if (current && current.digest === host.summary.digest && hasVerifiedIsolatedSignIn(record.dir)) {
+          this.lastSyncedHostStat.set(record.id, host.statSig)
+          return { synced: false }
+        }
+        const staging = join(this.baseDir, `.staging-gw-sync-${record.id}-${randomBytes(8).toString('hex')}`)
+        try {
+          ensureAccountSubdirs(staging)
+          markIsolationUnverified(staging)
+          await writeIsolatedGatewayConfig(staging, host.config)
+          abort.signal.throwIfAborted()
+          const probe = await driver.probeAccountStatus({
+            accountDir: staging,
+            timeoutMs: 20_000,
+            signal: abort.signal,
+          })
+          assertGatewayProbe(probe, host, staging)
+        } finally {
+          await removePathQuietly(staging, this.log)
+        }
+        // 即使驱动不响应 abort，也不能让旧任务在关闭开关、手动更新或删除后写回。
+        this.syncFromDisk()
+        if (
+          this.disposed ||
+          abort.signal.aborted ||
+          !record.autoSyncHostConfig ||
+          !this.file.accounts.includes(record) ||
+          this.revisions.get(record.id) !== revision ||
+          readHostGatewayConfigStatSig(this.hostHomeDir) !== host.statSig
+        )
+          return { synced: false }
+        this.applyGatewayConfigInPlace(record.id, host, {
+          authKind: 'gateway',
+          gatewayUrl: host.summary.url,
+          gatewayHost: host.summary.host,
+        })
+        this.lastSyncedHostStat.set(record.id, host.statSig)
+        this.emitChange({ kind: 'login', accountId: record.id })
+        this.log?.info?.(`antigravity-acp: 已自动同步本机网关配置到账号 ${record.id}（${host.summary.host}）`)
+        return { synced: true, accountId: record.id }
+      } catch (error) {
+        if (abort.signal.aborted) return { synced: false }
+        this.log?.warn?.(`antigravity-acp: 自动同步本机网关配置失败（${record.id}），继续沿用隔离配置`, error)
+        return { synced: false }
+      }
+    })()
+
+    const tracked = task.finally(() => {
+      if (this.autoSyncInflight.get(record.id)?.abort === abort) {
+        this.autoSyncInflight.delete(record.id)
+      }
+    })
+    this.autoSyncInflight.set(record.id, { abort, promise: tracked })
+    return tracked
+  }
+
+  private invalidateAutoSync(id: string): void {
+    const pending = this.autoSyncInflight.get(id)
+    this.autoSyncInflight.delete(id)
+    pending?.abort.abort()
+  }
+
   async cancelLogin(): Promise<AccountActionResult> {
-    const target = this.attempt
-    if (!target) return { snapshot: this.snapshot(), message: 'Сейчас нет активного процесса входа' }
-    const active = this.login
-    this.attempt = undefined
-    this.nativeSubmit = undefined
-    this.nativeAbort?.abort()
-    this.nativeAbort = undefined
-    this.login = undefined
-    this.setAuth({ phase: 'cancelled', mode: target.kind, message: 'Вход отменён', accountId: target.id })
-    active?.cancel()
-    await active?.listener.close().catch(() => undefined)
-    return { snapshot: this.snapshot(), message: 'Вход отменён' }
+    const op = this.activeOp
+    if (!op) return { snapshot: this.snapshot(), message: '当前没有进行中的登录', messageKey: 'rpc.auth.noActiveLogin' }
+    this.activeOp = undefined
+    const done = abortAuthOp(op)
+    this.setAuth({
+      phase: 'cancelled',
+      message: '已取消登录',
+      messageKey: 'rpc.auth.cancelled',
+      accountId: op.target.id,
+    })
+    const settled = await settleAuthOpBounded(done, CANCEL_SETTLE_WAIT_MS)
+    if (settled) await removePathQuietly(op.target.staging, this.log)
+    return { snapshot: this.snapshot(), message: '已取消登录', messageKey: 'rpc.auth.cancelled' }
   }
 
   activate(id: string): AccountActionResult {
     this.syncFromDisk()
-    const record = this.file.accounts.find(row => row.id === id)
-    if (!record) throw new Error('Аккаунт не найден или был удалён')
-    const previousAccountId = this.activeRecordId()
-    record.lastUsedAt = this.now()
+    if (!this.file.accounts.some((row) => row.id === id)) {
+      throw new Error('账号不存在或已删除')
+    }
+    if (!this.resolve(id)) throw new Error('Войдите в аккаунт Antigravity заново, прежде чем выбрать его.')
     this.file.activeAccountId = id
     this.persist()
-    this.emitChange({
-      kind: 'activate',
-      accountId: id,
-      ...(previousAccountId && previousAccountId !== id ? { previousAccountId } : {}),
-    })
-    return { snapshot: this.snapshot(), message: 'Текущий аккаунт переключён (применится при следующем подключении)' }
+    this.emitChange({ kind: 'activate', accountId: id })
+    return {
+      snapshot: this.snapshot(),
+      message: '已切换当前账号（将在下次连接时生效）',
+      messageKey: 'rpc.accounts.switched',
+    }
   }
 
   async remove(id: string): Promise<AccountActionResult> {
-    if (this.attempt?.id === id) await this.cancelLogin()
     this.syncFromDisk()
-    const index = this.file.accounts.findIndex(row => row.id === id)
-    if (index < 0) throw new Error('Аккаунт не найден или был удалён')
+    const index = this.file.accounts.findIndex((row) => row.id === id)
+    if (index < 0) throw new Error('账号不存在或已删除')
+    let cancelledOp: ActiveAuthOp | undefined
+    if (this.activeOp?.target.id === id) {
+      cancelledOp = this.activeOp
+      this.activeOp = undefined
+      abortAuthOp(cancelledOp)
+      this.setAuth({
+        phase: 'cancelled',
+        message: '目标账号已删除，登录已取消',
+        messageKey: 'rpc.auth.targetRemovedCancelled',
+        accountId: id,
+      })
+    }
     const [removed] = this.file.accounts.splice(index, 1)
     if (this.file.activeAccountId === id) {
-      this.file.activeAccountId = this.file.accounts[0]?.id
+      const nextActive = this.file.accounts.find((row) => hasVerifiedIsolatedSignIn(row.dir)) ?? this.file.accounts[0]
+      if (nextActive) this.file.activeAccountId = nextActive.id
+      else delete this.file.activeAccountId
     }
     this.persist()
     this.revisions.delete(id)
-    if (removed && isContainedDir(this.baseDir, removed.dir)) {
-      await rm(removed.dir, { recursive: true, force: true }).catch(() => undefined)
+    this.invalidateAutoSync(id)
+    this.lastSyncedHostStat.delete(id)
+    if (cancelledOp) {
+      await settleAuthOpBounded(cancelledOp.done, CANCEL_SETTLE_WAIT_MS)
+      await removePathQuietly(cancelledOp.target.staging, this.log)
     }
+    await this.runBeforeReplaceOrRemoveAccountDir(id)
+    await removePathQuietly(removed?.dir, this.log)
     this.emitChange({ kind: 'remove', accountId: id })
-    return { snapshot: this.snapshot(), message: `Аккаунт «${removed?.alias ?? id}» удалён` }
+    const removedName = removed?.alias ?? id
+    return {
+      snapshot: this.snapshot(),
+      message: `已删除账号「${removedName}」`,
+      messageKey: 'rpc.accounts.removed',
+      messageParams: { name: removedName },
+    }
   }
 
   async dispose(): Promise<void> {
     this.disposed = true
-    this.attempt = undefined
-    this.nativeSubmit = undefined
-    this.nativeAbort?.abort()
-    this.nativeAbort = undefined
-    if (this.authReset) { clearTimeout(this.authReset); this.authReset = undefined }
-    const active = this.login
-    this.login = undefined
-    if (active) {
-      active.cancel()
-      await active.listener.close().catch(() => undefined)
+    for (const id of this.autoSyncInflight.keys()) this.invalidateAutoSync(id)
+    if (this.authReset) {
+      clearTimeout(this.authReset)
+      this.authReset = undefined
     }
+    const op = this.activeOp
+    this.activeOp = undefined
+    if (op) {
+      const done = abortAuthOp(op)
+      await settleAuthOpBounded(done, CANCEL_SETTLE_WAIT_MS)
+      await removePathQuietly(op.target.staging, this.log)
+    }
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.dispose()
   }
 
   /* ── 内部方法 ────────────────────────────────────────────────────── */
 
-  // Запускает CLI только в чистом HOME, проверяет владельца и публикует подтверждённое состояние без выдачи standalone credentials.
-  private async finishNativeLogin(target: LoginTarget, login: NativeRelogin, abort: AbortController, terminal: boolean, noBrowser: boolean): Promise<void> {
-    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(this.loginTimeoutMs)])
-    const active = () => !this.disposed && this.attempt === target && !signal.aborted
-    const verify = () => { if (!active()) throw new Error('Вход отменён или истекло время ожидания.') }
-    const diagnosticLog: string[] = []
-    const started = Date.now()
-    // В журнал попадают только собственные диагностические события, не сырой вывод процесса.
-    const record = (event: string) => {
-      if (this.disposed || this.attempt !== target) return
-      diagnosticLog.push(`+${Date.now() - started} мс  ${event}`.slice(0, 512))
-      if (diagnosticLog.length > 64) diagnosticLog.shift()
-      this.setAuth({ ...this.auth, diagnosticLog: [...diagnosticLog] })
+  private assertReadyForAuth(): void {
+    this.syncFromDisk()
+    if (this.disposed) throw new Error('账号服务已卸载')
+    if (this.activeOp) throw new Error('已有一条登录流程在进行中；请先完成或取消当前登录')
+  }
+
+  private requireAuthDriver(): AgyAuthDriver {
+    if (!this.authDriver) {
+      throw new Error('官方 agy 登录驱动未初始化，请先确认官方 CLI 已安装')
     }
-    let stage: string | undefined
-    try {
-      record('Подготовка временного профиля официального CLI.')
-      stage = await mkdtemp(join(this.baseDir, '.native-login-'))
-      verify()
-      const result = await login({
-        home: stage,
-        signal,
-        terminal,
-        noBrowser,
-        onDiagnostic: record,
-        onCodePrompt: submit => {
-          if (active()) this.nativeSubmit = submit
-        },
-        onAuthUrl: url => {
-          if (!active()) return
-          this.setAuth({
-            ...this.auth,
-            phase: 'waiting',
-            authUrl: url,
-            ...(noBrowser ? {
-              manualCallback: true,
-              message: 'Откройте ссылку в браузере, войдите в Google и вставьте полученный код авторизации или URL обратного вызова.',
-            } : {}),
-          })
-        },
-      })
-      verify()
-      this.nativeSubmit = undefined
-      record('Проверка адреса Google для карточки.')
-      this.setAuth({ phase: 'exchanging', mode: target.kind, accountId: target.id, diagnosticLog: [...diagnosticLog], message: 'Проверка адреса Google…' })
-      const email = await fetchUserEmail(result.accessToken, (url, init) => this.fetchImpl(url, {
-        ...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
-      }))
-      verify()
-      this.syncFromDisk()
-      if (target.kind === 'relogin') {
-        const currentCard = this.file.accounts.find(row => row.id === target.id)
-        if (!currentCard || currentCard.dir !== target.home || currentCard.email?.toLowerCase() !== target.email?.toLowerCase()) {
-          throw new Error('Карточка изменилась. Начните вход заново.')
-        }
-        if (!email) throw new Error('Google не подтвердил адрес аккаунта.')
-        if (email.toLowerCase() !== target.email?.toLowerCase()) throw new Error('Выбран другой аккаунт Google. Войдите с адресом, указанным на карточке.')
-        result.assertCurrent?.()
-        publishNativeRelogin(this.baseDir, target.home, stage, result.files, () => this.persist())
-        this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
-      } else {
-        const before = this.file
-        if (!isContainedDir(this.baseDir, target.home) || before.accounts.some(row => row.id === target.id) || existsSync(target.home)) {
-          throw new Error('Карточка изменилась. Начните вход заново.')
-        }
-        result.assertCurrent?.()
-        const next = {
-          ...before,
-          accounts: [...before.accounts, {
-            id: target.id,
-            dir: target.home,
-            alias: this.nextAlias(before.accounts, target.alias),
-            createdAt: this.now(),
-            ...(email ? { email } : {}),
-          }],
-          activeAccountId: this.activeRecordId() || target.id,
-        }
-        publishNativeAdd(this.baseDir, target.home, stage, result.files, () => saveAccountsFile(this.baseDir, next, this.knownIds))
-        this.file = next
-        this.lastDiskSig = this.readDiskSig()
-        this.knownIds.add(target.id)
-        this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
-      }
-      // Уведомления происходят после фиксации: сбой подписчика не должен выдавать уже состоявшийся вход за отказ.
-      try { this.emitChange({ kind: 'login', accountId: target.id }) }
-      catch { this.log?.warn?.('antigravity-acp: не удалось уведомить о смене профиля CLI') }
-      let message = 'Вход подтверждён официальным CLI; каталог моделей получен.'
-      try { this.onNativeConfirmed?.(target.id, result.configOptions) }
-      catch { message = 'Вход подтверждён официальным CLI. Обновите каталог моделей.' }
-      record('Профиль CLI сохранён.')
-      this.setAuth({ phase: 'done', mode: target.kind, accountId: target.id, diagnosticLog: [...diagnosticLog], message })
-    } catch (error) {
-      if (!this.disposed && this.attempt === target) this.setAuth({ phase: 'failed', mode: target.kind, accountId: target.id, diagnosticLog: [...diagnosticLog],
-        message: redactSensitiveText(error instanceof Error ? error.message : 'Не удалось завершить вход CLI.') })
-    } finally {
-      if (this.nativeAbort === abort) {
-        this.nativeAbort = undefined
-        this.nativeSubmit = undefined
-      }
-      if (this.attempt === target) this.attempt = undefined
-      if (stage) await rm(stage, { recursive: true, force: true }).catch(() => undefined)
-    }
+    return this.authDriver
   }
 
   private async finishLogin(
-    active: ActiveLogin,
-    client: OAuthClientMeta,
-    callbackPromise: Promise<{ code: string; state: string }>,
+    active: Extract<ActiveAuthOp, { kind: 'interactive' }>,
+    beforeStore: ReadonlyMap<string, StoreFileStat>,
   ): Promise<void> {
-    const { target, verifier, redirectUri } = active
+    const { target } = active
+    let movedToTarget = false
+    const isStale = () => active.cancelled || this.disposed || this.activeOp !== active
     try {
-      const callback = await callbackPromise
-      await active.listener.close().catch(() => undefined)
-      if (this.login !== active || this.disposed) return
-
-      this.setAuth({ phase: 'exchanging', mode: target.kind, message: 'Авторизация получена, выполняется обмен токенов…', accountId: target.id, startedAt: this.auth.startedAt })
-      const tokens = await exchangeCode({
-        code: callback.code,
-        verifier,
-        client,
-        fetchImpl: this.fetchImpl,
-        redirectUri,
-        now: this.now,
-      })
-      if (this.login !== active || this.disposed) return
-      if (!tokens.refreshToken) {
-        throw new Error('Google не вернул refresh_token; повторите авторизацию и подтвердите доступ (consent)')
+      const outcome = await active.session.result
+      if (isStale()) {
+        await removePathQuietly(target.staging, this.log)
+        return
       }
-      const email = await fetchUserEmail(tokens.accessToken, this.fetchImpl)
+      const afterStore = snapshotIsolatedStoreFiles(target.staging)
+      if (afterStore.size === 0 || !hasUpdatedIsolatedStoreFile(beforeStore, afterStore)) {
+        throw new Error('官方 agy 未在隔离账号目录写入登录态，已中止以保护系统账号')
+      }
 
-      await this.saveLogin(target, client, tokens, email)
+      let email = outcome.email
+      // Для существующих чатов сверяем владельца по состоянию сохранённого входа, а не только по строке журнала.
+      if ((!email || target.kind === 'relogin') && this.authDriver) {
+        const probe = await this.authDriver.probeAccountStatus({
+          accountDir: target.staging,
+          timeoutMs: 20_000,
+          signal: active.abort.signal,
+        })
+        if (isStale()) {
+          await removePathQuietly(target.staging, this.log)
+          return
+        }
+        if (!probe.signedIn || probe.authKind === 'gateway') {
+          throw new Error(probe.error ? `隔离账号登录后验证失败：${probe.error}` : '隔离账号登录后未检测到有效登录态')
+        }
+        if (target.kind === 'relogin' && email && email.toLowerCase() !== probe.email?.toLowerCase()) {
+          throw new Error('CLI не подтвердил адрес владельца карточки. Начните вход заново.')
+        }
+        email = probe.email
+      }
+      if (isStale()) {
+        await removePathQuietly(target.staging, this.log)
+        return
+      }
+
+      clearIsolationUnverified(target.staging)
+      const autoActivated = await this.commitStagedAccount(
+        target,
+        email,
+        { authKind: 'oauth' },
+        isStale,
+        () => {
+          movedToTarget = true
+        },
+        false,
+      )
+      if (autoActivated === undefined) return
+
+      if (this.activeOp === active) this.activeOp = undefined
+      const doneMessage = autoActivated ? '登录成功，已切换到该账号' : '登录成功；点「使用此账号」切换'
+      const doneMessageKey = autoActivated ? 'rpc.auth.loginDoneActivated' : 'rpc.auth.loginDone'
+      this.setAuth({ phase: 'done', message: doneMessage, messageKey: doneMessageKey, accountId: target.id })
+      this.emitChange({ kind: 'login', accountId: target.id })
     } catch (error) {
-      await active.listener.close().catch(() => undefined)
-      if (this.disposed || this.attempt !== target) return
-      if (error instanceof CallbackRejected && error.reason === 'cancelled') return
+      const ownedLock = this.activeOp === active
+      if (ownedLock) this.activeOp = undefined
+      await removePathQuietly(target.staging, this.log)
+      if (movedToTarget) await this.rollbackMovedTarget(target)
+      if (active.cancelled || this.disposed || !ownedLock) return
       const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
-      this.setAuth({ phase: 'failed', mode: target.kind, message, accountId: target.id })
-      this.log?.warn?.('antigravity-acp: ошибка авторизации', message)
-    } finally {
-      if (this.login === active) this.login = undefined
-      if (this.attempt === target) this.attempt = undefined
+      this.setAuth({ phase: 'failed', message, accountId: target.id })
+      this.log?.warn?.('antigravity-acp: 账号登录失败', message)
     }
   }
 
-  // Фиксирует адресата до первого await: вторая попытка не может занять чужой callback.
-  private beginAttempt(input: { mode?: 'add' | 'relogin'; id?: string; alias?: string }): LoginTarget {
-    if (this.disposed) throw new Error('Сервис аккаунтов выгружен')
-    if (this.attempt) throw new Error('Процесс входа уже выполняется; сначала завершите или отмените текущий вход')
+  private resolveRecordAuthKind(record: AccountRecord): AccountAuthKind {
+    if (record.authKind) return record.authKind
+    return readVerifiedGatewayConfig(resolveEffectiveAccountDir(record.dir)) ? 'gateway' : 'oauth'
+  }
+
+  /** Для старой карточки без адреса невозможно доказать, что история принадлежит новому входу. */
+  private requireReloginOwner(id: string): void {
+    if (!this.requireAccountKind(id, 'oauth').email) {
+      throw new Error(
+        'В карточке нет подтверждённого адреса. Чтобы сохранить прежнюю историю, добавьте отдельный аккаунт.',
+      )
+    }
+  }
+
+  private requireAccountKind(id: string, kind: AccountAuthKind): AccountRecord {
+    const record = this.file.accounts.find((row) => row.id === id)
+    if (!record || !isContainedDir(this.baseDir, record.dir)) throw new Error('账号不存在或已删除')
+    if (this.resolveRecordAuthKind(record) !== kind) {
+      throw new Error('不能在网关账号与 OAuth 账号之间切换认证类型，请新增独立账号')
+    }
+    return record
+  }
+
+  private parseGatewayImportInput(input: ImportGatewayConfigRequest): ParsedGatewayConfig & { statSig?: string } {
+    if (input.source === 'host') {
+      const host = readHostGatewayConfig(this.hostHomeDir)
+      if (!host) {
+        throw new Error('未在宿主机 ~/.gemini/config/config.json 检测到已启用的网关配置')
+      }
+      return host
+    }
+    if (input.source === 'json') {
+      return parseGatewayConfigJsonText(input.configJson ?? '')
+    }
+    return buildManualGatewayConfig({
+      url: input.url ?? '',
+      apiKey: input.apiKey,
+      wireProtocol: input.wireProtocol,
+      defaultModelId: input.defaultModelId,
+    })
+  }
+
+  /**
+   * 原子更新已有网关账号的 `<accountDir>/.gemini/config/config.json` 与元数据，
+   * 保留该账号目录下的对话历史（`conversations/*.db`）与设置，仅递增 revision 以优雅排空旧常驻 ACP 进程。
+   */
+  private applyGatewayConfigInPlace(
+    accountId: string,
+    parsed: ParsedGatewayConfig,
+    metadata: AccountCommitMetadata,
+  ): void {
+    // 从最终校验到配置与账号元数据提交之间不让出事件循环，避免取消/删除插入写回窗口。
+    const record = this.requireAccountKind(accountId, 'gateway')
+    ensureAccountSubdirs(record.dir)
+    writeAtomicJsonSync(userConfigPathOf(record.dir), parsed.config, 0o600)
+    clearIsolationUnverified(record.dir)
+    const oldDefaultAlias = record.gatewayHost ? `Gateway (${record.gatewayHost})` : undefined
+    record.authKind = 'gateway'
+    if (metadata.gatewayUrl) record.gatewayUrl = metadata.gatewayUrl
+    if (metadata.gatewayHost) record.gatewayHost = metadata.gatewayHost
+    if (metadata.autoSyncHostConfig !== undefined) record.autoSyncHostConfig = metadata.autoSyncHostConfig
+    if (metadata.gatewayHost && (!record.alias || (oldDefaultAlias && record.alias === oldDefaultAlias))) {
+      record.alias = `Gateway (${metadata.gatewayHost})`
+    }
+    delete record.email
+    this.persist()
+    this.revisions.set(accountId, (this.revisions.get(accountId) ?? 0) + 1)
+  }
+
+  /**
+   * 统一的暂存目录提交事务（`finishLogin`、`importRefreshToken` 与 `importGatewayConfig` 共用）：
+   * 返回 `boolean` 表示是否自动切换为当前账号；仅在 `throwOnCancel=false` 且被取消/删除时返回 `undefined`。
+   */
+  private async commitStagedAccount(
+    target: LoginTarget,
+    email: string | undefined,
+    metadata: AccountCommitMetadata,
+    isStale: () => boolean,
+    onMoved: () => void,
+    throwOnCancel: boolean,
+  ): Promise<boolean | undefined> {
+    const abortOrReturn = async (reason?: string): Promise<undefined> => {
+      if (throwOnCancel) throw new Error(reason ?? (this.disposed ? '插件已停止，导入已取消' : '导入已取消'))
+      await removePathQuietly(target.staging, this.log)
+      if (reason) {
+        if (this.activeOp?.target.id === target.id) this.activeOp = undefined
+        this.setAuth({
+          phase: 'cancelled',
+          message: reason,
+          messageKey: 'rpc.auth.targetRemovedCancelled',
+          accountId: target.id,
+        })
+      }
+      return undefined
+    }
+
+    if (target.kind === 'relogin') {
+      this.syncFromDisk(true)
+      if (!this.file.accounts.some((row) => row.id === target.id)) {
+        return abortOrReturn('目标账号已删除，登录已取消')
+      }
+      assertReloginOwner(target, this.requireAccountKind(target.id, 'oauth'), email)
+      const verifiedStore = snapshotIsolatedStoreFiles(target.staging)
+      await this.beforeReplaceOrRemoveAccountDir?.(target.id)
+      if (isStale()) return abortOrReturn()
+      this.syncFromDisk(true)
+      if (!this.file.accounts.some((row) => row.id === target.id)) {
+        return abortOrReturn('目标账号已删除，登录已取消')
+      }
+      // После ожидания старого ACP не уступаем управление до фиксации. Реестр и привязка владельца не меняются.
+      assertReloginOwner(target, this.requireAccountKind(target.id, 'oauth'), email)
+      publishRelogin(this.baseDir, target, verifiedStore)
+      this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
+      void removePathQuietly(target.staging, this.log)
+      return false
+    }
+
+    await publishNewAccount(target)
+    onMoved()
+    if (isStale()) {
+      await this.rollbackMovedTarget(target)
+      return abortOrReturn()
+    }
+
+    const autoActivated = this.commitNewAccount(target, target.home, email, metadata)
+    this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
+    return autoActivated
+  }
+
+  private async rollbackMovedTarget(target: LoginTarget): Promise<void> {
+    if (target.kind === 'add') await removePathQuietly(target.home, this.log)
+  }
+
+  private commitNewAccount(
+    target: LoginTarget,
+    dir: string,
+    email: string | undefined,
+    metadata: AccountCommitMetadata,
+  ): boolean {
     this.syncFromDisk()
-    if (input.mode === 'relogin') {
-      const record = this.file.accounts.find(row => row.id === input.id?.trim())
-      if (!record || !this.resolve(record.id)) throw new Error('Аккаунт не найден или был удалён')
-      return this.attempt = { kind: 'relogin', id: record.id, alias: record.alias, home: record.dir, email: record.email }
+    const prevActiveId = this.activeRecordId()
+    const prevActive = prevActiveId ? this.file.accounts.find((row) => row.id === prevActiveId) : undefined
+    const activeReady = prevActive ? hasVerifiedIsolatedSignIn(prevActive.dir) : false
+    const defaultAlias =
+      metadata.authKind === 'gateway' && metadata.gatewayHost
+        ? `Gateway (${metadata.gatewayHost})`
+        : (email ?? `账号 ${this.file.accounts.length + 1}`)
+    const record: AccountRecord = {
+      id: target.id,
+      alias: target.alias ?? defaultAlias,
+      ...(email ? { email } : {}),
+      authKind: metadata.authKind,
+      ...(metadata.gatewayUrl ? { gatewayUrl: metadata.gatewayUrl } : {}),
+      ...(metadata.gatewayHost ? { gatewayHost: metadata.gatewayHost } : {}),
+      ...(metadata.autoSyncHostConfig !== undefined ? { autoSyncHostConfig: metadata.autoSyncHostConfig } : {}),
+      dir,
+      createdAt: this.now(),
     }
-    const id = this.randomId()
-    if (!isValidAccountId(id)) throw new Error('Сгенерированный идентификатор аккаунта некорректен')
-    const home = accountDirFor(this.baseDir, id)
-    if (this.resolve(id) || existsSync(home)) throw new Error('Каталог этого аккаунта уже существует.')
-    return this.attempt = { kind: 'add', id, alias: input.alias?.trim().slice(0, 80), home }
+    this.file.accounts.push(record)
+    this.knownIds.add(record.id)
+    if (!activeReady) this.file.activeAccountId = record.id
+    this.persist()
+    return !activeReady
   }
 
-  // Готовит файлы вне рабочей карточки; только полностью завершённая авторизация меняет её ревизию.
-  private async saveLogin(target: LoginTarget, client: OAuthClientMeta, tokens: TokenSet, email?: string): Promise<void> {
-    const verify = () => {
-      if (this.attempt !== target || this.disposed) throw new Error('Вход отменён.')
-      this.syncFromDisk()
-      const current = this.file.accounts.find(row => row.id === target.id)
-      if (!isContainedDir(this.baseDir, target.home) || (target.kind === 'relogin'
-        ? current?.dir !== target.home : current || existsSync(target.home))) throw new Error('Карточка изменилась. Начните вход заново.')
-      const expectedEmail = current?.email || target.email
-      if (expectedEmail && !email) throw new Error('Google не подтвердил адрес аккаунта. Повторите вход с этой карточки.')
-      if (expectedEmail && email?.toLowerCase() !== expectedEmail.toLowerCase()) {
-        throw new Error('Выбран другой аккаунт Google. Войдите с адресом, указанным на карточке.')
-      }
-    }
-    verify()
-    await mkdir(this.baseDir, { recursive: true, mode: 0o700 })
-    const stage = await mkdtemp(join(this.baseDir, '.staging-'))
+  private async runBeforeReplaceOrRemoveAccountDir(accountId: string): Promise<void> {
+    if (!this.beforeReplaceOrRemoveAccountDir) return
     try {
-      const settings = join(target.home, SETTINGS_REL)
-      if (target.kind === 'relogin' && existsSync(settings)) {
-        if (!isContainedDir(this.baseDir, settings)) throw new Error('Недопустимый путь настроек профиля.')
-        mkdirSync(dirname(join(stage, SETTINGS_REL)), { recursive: true, mode: 0o700 })
-        copyFileSync(settings, join(stage, SETTINGS_REL))
-      }
-      await writeCliTokenFile(stage, tokens)
-      await this.writeCredentials({ home: stage, client, tokens })
-      await initializeAuthGuard(stage)
-      verify()
-      const { id, home } = target
-      const before = this.file
-      const accounts = target.kind === 'add' ? [...before.accounts, {
-        id, dir: home, alias: this.nextAlias(before.accounts, target.alias), createdAt: this.now(), ...(email ? { email } : {}),
-      }] : before.accounts.map(row => row.id === id && email ? { ...row, email } : row)
-      const next = { ...before, accounts, activeAccountId: this.activeRecordId() || id }
-      const persist = () => saveAccountsFile(this.baseDir, next, this.knownIds)
-      if (target.kind === 'add') {
-        renameSync(stage, home)
-        try { persist() } catch (error) { renameSync(home, stage); throw error }
-      } else publishRelogin(this.baseDir, home, stage, persist)
-      this.file = next
-      this.lastDiskSig = this.readDiskSig()
-      this.knownIds.add(id)
-      this.revisions.set(id, (this.revisions.get(id) ?? 0) + 1)
-      this.setAuth({ phase: 'done', mode: target.kind, accountId: id })
-      this.emitChange({ kind: 'login', accountId: id })
-    } finally {
-      await rm(stage, { recursive: true, force: true }).catch(() => undefined)
+      await this.beforeReplaceOrRemoveAccountDir(accountId)
+    } catch (error) {
+      this.log?.warn?.(`antigravity-acp: 账号 ${accountId} 替换/删除前退位钩子执行失败`, error)
     }
-  }
-
-  private nextAlias(accounts: readonly { alias: string }[], preferred?: string): string {
-    if (preferred) return preferred
-    const numbers = new Set(accounts.map(row => /^(?:账号|Аккаунт|Account) (\d+)$/i.exec(row.alias)?.[1]))
-    let number = 1
-    while (numbers.has(String(number))) number++
-    return `Аккаунт ${number}`
   }
 
   private setAuth(next: AccountAuthView): void {
     this.auth = next
-    if (this.authReset) { clearTimeout(this.authReset); this.authReset = undefined }
+    if (this.authReset) {
+      clearTimeout(this.authReset)
+      this.authReset = undefined
+    }
     if (next.phase === 'done' || next.phase === 'cancelled') {
       this.authReset = setTimeout(() => {
         if (this.auth === next) this.auth = { phase: 'idle' }
@@ -730,28 +1151,36 @@ export class AccountsManager {
       const stat = statSync(accountsFilePath(this.baseDir))
       return `${stat.ino}:${stat.mtimeMs}:${stat.size}`
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'ENOENT'
-      return `err:${this.now()}`
+      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'ENOENT' : `err:${this.now()}`
     }
   }
 
   private emitChange(event: AccountChangeEvent): void {
-    this.onChange?.()
+    try {
+      this.onChange?.()
+    } catch (error) {
+      this.log?.warn?.('antigravity-acp: не удалось отправить уведомление об изменении аккаунта', error)
+    }
     for (const listener of this.changeListeners) {
-      try { listener(event) } catch { /* ошибка подписчика не влияет на конечный автомат аккаунтов */ }
+      try {
+        listener(event)
+      } catch {
+        /* 订阅方异常不影响账号状态机 */
+      }
     }
   }
 
-  private syncFromDisk(): void {
+  private syncFromDisk(requireCurrent = false): void {
     const sig = this.readDiskSig()
-    if (sig === this.lastDiskSig) return
+    if (!requireCurrent && sig === this.lastDiskSig) return
     try {
       const latest = loadAccountsFile(this.baseDir)
       this.file = latest
       this.lastDiskSig = sig
       for (const row of latest.accounts) this.knownIds.add(row.id)
-    } catch {
-      // 保留内存快照，避免瞬时读盘失败打断运行。
+    } catch (error) {
+      if (requireCurrent) throw error
+      this.log?.warn?.('antigravity-acp: 同步账号配置失败，继续沿用内存快照', error)
     }
   }
 
@@ -760,15 +1189,10 @@ export class AccountsManager {
     this.lastDiskSig = this.readDiskSig()
   }
 
-  private activeRecordId(): string {
+  private activeRecordId(): string | null {
     const id = this.file.activeAccountId
-    if (id && this.file.accounts.some(row => row.id === id)) return id
-    return this.file.accounts[0]?.id ?? ''
+    if (id && this.file.accounts.some((row) => row.id === id)) return id
+    const fallback = this.file.accounts.find((row) => hasVerifiedIsolatedSignIn(row.dir)) ?? this.file.accounts[0]
+    return fallback?.id ?? null
   }
-
-  private tokenExists(home: string): boolean {
-    return [join(home, ...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME), join(home, ...CLI_TOKEN_SUBPATH), join(home, '.native-cli', ...CLI_TOKEN_SUBPATH)]
-      .some(path => isContainedDir(this.baseDir, path) && existsSync(path))
-  }
-
 }

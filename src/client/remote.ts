@@ -1,329 +1,682 @@
+import type { ClientRemote } from '@deepseek-ai/dsh-api-remotes/client'
+import type {} from '@deepseek-ai/dsh-api-settings-controller/remote'
+import type { SettingsPathOpView } from '@deepseek-ai/dsh-settings/types'
+import type { RemoteResult, TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
 /**
- * Web Client 侧 `remote.antigravity` 挂载与调用封装。
+ * Web Client 侧 `remote:antigravity` 挂载、一元 RPC 调用与 `watchEvents` 实时事件流封装。
  *
- * 复用 `src/shared/rpc-contract.ts` 的唯一契约（不再手写第二份 codec），
- * 通过短轮询等待已挂载的贡献型 remote 服务就绪（绝不把 `remote.antigravity` 写进 inject）。
+ * 复用 `src/shared/rpc-contract.ts` 的唯一契约；绝不把 `remote:antigravity` 写进插件 `inject`。
  */
+import { isRecord } from '../shared/guards.js'
 import {
+  type AccountsResult,
   ANTIGRAVITY_REMOTE_INVOCATIONS,
-  PACKAGE_NAME,
-  PROVIDER_ID,
-  REMOTE_SERVICE_NAME,
-  SETTINGS_ENTRY_ID,
+  type AntigravityEvent,
+  type AntigravityRawRemoteFace,
+  type ImportGatewayConfigRequest,
+  type ImportRefreshTokenRequest,
+  type InstallCliResult,
+  isMatchingSettingsNamespaceId,
+  type ModelsResult,
   matchSettingsNamespace,
   normalizeQuotaPillPlacement,
   normalizeQuotaPillStyle,
+  PACKAGE_NAME,
+  parseAntigravityEvent,
+  type QuotaPillPlacement,
+  type QuotaPillStyle,
+  type QuotaSnapshot,
+  type ReadQuotaRequest,
+  type StartLoginRequest,
+  type StorageMaintenanceAction,
+  type StorageStatsResult,
 } from '../shared/rpc-contract.js'
-import type {
-  AccountIdRequest,
-  AccountView,
-  AccountsResult,
-  ImportRefreshTokenRequest,
-  InstallCliResult,
-  ListModelsRequest,
-  ModelsResult,
-  QuotaPillPlacement,
-  QuotaPillStyle,
-  QuotaSnapshot,
-  ReadQuotaRequest,
-  SettingsNamespaceLike,
-  StartLoginRequest,
-  SubmitCallbackRequest,
-} from '../shared/rpc-contract.js'
+import { type ClientLocaleServiceLike, resolveClientTranslator, resolveLocalizedError } from './i18n.js'
 
-export interface RemoteEnvelope<T> {
-  ok: boolean
-  value?: T
-  error?: { message?: string }
-}
-
-export function unwrapEnvelope<T>(result: T | RemoteEnvelope<T>): T {
-  if (result && typeof result === 'object' && 'ok' in result) {
-    const env = result as RemoteEnvelope<T>
-    if (env.ok) return env.value as T
-    throw new Error(env.error?.message || 'Неизвестная ошибка')
+declare module '@deepseek-ai/dsh-typert-protocol' {
+  interface TypertRemoteNamespaceMap {
+    antigravity: AntigravityRawRemoteFace
   }
-  return result as T
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+export function unwrapEnvelope<T>(result: RemoteResult<T>): T {
+  if (!result.ok) throw new Error(result.error.message)
+  return result.value
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: () => string, signal?: AbortSignal): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
+  let cancel: (() => void) | undefined
   return Promise.race([
     Promise.resolve(promise),
     new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), ms)
+      cancel = () => reject(signal?.reason)
+      if (signal?.aborted) return cancel()
+      signal?.addEventListener('abort', cancel, { once: true })
+      timer = setTimeout(() => reject(new Error(message())), ms)
     }),
   ]).finally(() => {
     if (timer !== undefined) clearTimeout(timer)
+    if (cancel) signal?.removeEventListener('abort', cancel)
   })
 }
 
-export interface ClientContextLike {
-  get?(name: string): unknown
-  remote?: {
-    $mount?(spec: { package: string; descriptors: unknown[] }): () => void
-    $on?(event: string, listener: (ns?: string) => void): () => void
-    settings?: {
-      describe(): Promise<unknown>
-      mutate(entryId: string, ops: Array<{ op: 'set'; path: string[]; value: unknown }>, revision: number): Promise<unknown>
+// Остановка подписки снимает также таймеры повторных попыток, не дожидаясь их срабатывания.
+function waitForRetry(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', done)
+      resolve()
     }
-    llm?: {
-      listProviders?(): Promise<unknown>
-    }
-  }
+    const timer = setTimeout(done, ms)
+    if (signal.aborted) done()
+    else signal.addEventListener('abort', done, { once: true })
+  })
 }
 
-interface RawRemoteFace {
-  readQuota?(req?: ReadQuotaRequest): Promise<unknown>
-  listModels?(req?: ListModelsRequest): Promise<unknown>
-  listAccounts?(): Promise<unknown>
-  startAccountLogin?(req: StartLoginRequest): Promise<unknown>
-  importAccountRefreshToken?(req: ImportRefreshTokenRequest): Promise<unknown>
-  submitAccountCallback?(req: SubmitCallbackRequest): Promise<unknown>
-  cancelAccountLogin?(): Promise<unknown>
-  activateAccount?(req: AccountIdRequest): Promise<unknown>
-  removeAccount?(req: AccountIdRequest): Promise<unknown>
-  installCli?(): Promise<unknown>
+export type SettingsMutationOp = SettingsPathOpView
+
+export interface ClientMountContext {
+  remote: Pick<TypertClientRemote, '$mount'>
+}
+
+export type SettingsRemote = Pick<ClientRemote, '$on'> & {
+  settings: Pick<ClientRemote['settings'], 'describe' | 'mutate'>
+}
+
+export interface QuotaPillSettings {
+  showComposerQuota: boolean
+  quotaPillPlacement: QuotaPillPlacement
+  quotaPillStyle: QuotaPillStyle
+}
+
+/** Не переносим в плашку весь документ настроек, в частности адрес прокси. */
+export function extractQuotaPillSettings(value: unknown): QuotaPillSettings {
+  const fields = isRecord(value) ? value : {}
+  return {
+    showComposerQuota: fields.showComposerQuota !== false,
+    quotaPillPlacement: normalizeQuotaPillPlacement(fields.quotaPillPlacement),
+    quotaPillStyle: normalizeQuotaPillStyle(fields.quotaPillStyle),
+  }
 }
 
 export interface ActiveAccountSummary {
   readonly id: string
   readonly alias: string
   readonly email?: string
-  readonly duplicateEmailLocalPart?: boolean
+  readonly duplicateEmailLocalPart: boolean
 }
 
-export interface CurrentQuotaSnapshot extends QuotaSnapshot {
-  readonly account?: ActiveAccountSummary
-}
-
-export interface QuotaPillSettings {
-  readonly placement: QuotaPillPlacement
-  readonly style: QuotaPillStyle
-}
-
-export const DEFAULT_QUOTA_PILL_SETTINGS: QuotaPillSettings = {
-  placement: 'input-right',
-  style: 'bars',
+/** Отличаем одинаковые имена ящиков в разных доменах, не сохраняя список всех аккаунтов. */
+function summarizeActiveAccount({ accounts, activeAccountId }: AccountsResult): ActiveAccountSummary | undefined {
+  const account = accounts.find(({ id }) => id === activeAccountId)
+  if (!account) return undefined
+  const email = account.email?.trim()
+  const localPart = email?.toLowerCase().split('@')[0]
+  const duplicateEmailLocalPart = Boolean(
+    localPart &&
+      accounts.some((row) => row.id !== account.id && row.email?.trim().toLowerCase().startsWith(`${localPart}@`)),
+  )
+  return { id: account.id, alias: account.alias, email, duplicateEmailLocalPart }
 }
 
 export interface AntigravityClientApi {
-  /** 读取当前账号额度并广播给额度药丸。 */
-  readCurrentQuota(req?: Omit<ReadQuotaRequest, 'accountId'>): Promise<CurrentQuotaSnapshot | null>
-  /** 读取指定账号额度（不广播给药丸，用于设置页逐账号卡片）。 */
+  readCurrentQuota(req?: Omit<ReadQuotaRequest, 'accountId'>): Promise<QuotaSnapshot>
   readAccountQuota(accountId: string, force?: boolean): Promise<QuotaSnapshot>
-  /** 订阅当前账号最新额度（药丸用）。 */
-  subscribeCurrentQuota(listener: (snapshot: CurrentQuotaSnapshot) => void): () => void
-  /** 账号切换/登录/删除后通知药丸重新取数。 */
-  notifyAccountChanged(): void
+  getCachedCurrentQuota(): QuotaSnapshot | null
+  getCachedAccountQuota(accountId: string): QuotaSnapshot | null
+  subscribeCurrentQuota(listener: (snapshot: QuotaSnapshot) => void): () => void
+  subscribeAccountQuota(accountId: string, listener: (snapshot: QuotaSnapshot) => void): () => void
+  notifyAccountChanged(options?: { invalidate?: boolean }): void
   subscribeAccountChanged(listener: () => void): () => void
-  /** Текущие настройки расположения и вида плашки квоты (реактивно обновляются из настроек). */
-  getQuotaPillSettings?(): QuotaPillSettings
-  subscribeQuotaPillSettings?(listener: () => void): () => void
-  updateQuotaPillSettings?(next: Partial<QuotaPillSettings>): void
-  /** Подписывается на события хоста (`llm/models-updated`, `settings/document-updated`) для live-синхронизации. */
-  connectHostSync(): () => void
+  subscribeHostEvents(listener: (event: AntigravityEvent) => void): () => void
+  /** 启动 Host `watchEvents` 流订阅（自动重连，由 Cordis 子作用域卸载时取消）。 */
+  startEventStream(): () => void
+  /** 当前 `watchEvents` 实时事件流是否处于已连接状态。 */
+  isEventStreamConnected(): boolean
+  /** 订阅 `watchEvents` 断线重连成功事件（供 UI 在宿主重启恢复后静默重同步 SWR 快照）。 */
+  subscribeStreamReconnected(listener: () => void): () => void
+  getQuotaPillSettings(): QuotaPillSettings | undefined
+  setQuotaPillSettings(patch: Partial<QuotaPillSettings>): void
+  subscribeQuotaPillSettings(listener: () => void, remote?: SettingsRemote): () => void
+  getActiveAccount(): ActiveAccountSummary | undefined
+  subscribeActiveAccount(listener: () => void): () => void
 
   listModels(force?: boolean): Promise<ModelsResult>
   listAccounts(): Promise<AccountsResult>
   startAccountLogin(req: StartLoginRequest): Promise<AccountsResult>
   importAccountRefreshToken(req: ImportRefreshTokenRequest): Promise<AccountsResult>
+  importAccountGateway(req: ImportGatewayConfigRequest): Promise<AccountsResult>
+  syncAccountHostGateway(id: string): Promise<AccountsResult>
+  setAccountAutoSync(id: string, enabled: boolean): Promise<AccountsResult>
   submitAccountCallback(callbackUrl: string): Promise<AccountsResult>
   cancelAccountLogin(): Promise<AccountsResult>
   activateAccount(id: string): Promise<AccountsResult>
   removeAccount(id: string): Promise<AccountsResult>
   installCli(): Promise<InstallCliResult>
+  getStorageStats(): Promise<StorageStatsResult>
+  maintainStorage(action: StorageMaintenanceAction, expectedAccountId: string): Promise<StorageStatsResult>
 }
 
-const REMOTE_KEY = `remote.${REMOTE_SERVICE_NAME}`
-const MOUNT_WAIT_MS = 20_000
-const CALL_TIMEOUT_MS = 45_000
+const CALL_TIMEOUT_MS = 35_000
+/**
+ * 客户端等待 `installCli` RPC 的总超时上限（16.5 分钟）。
+ * 必须严格大于宿主侧 `AGY_CLI_INSTALL_TIMEOUT_MS`（60s manifest）+ `AGY_CLI_DOWNLOAD_TIMEOUT_MS`（15m 下载）
+ * 与 Windows Defender 重命名重试余量，避免 333 MB 未压缩 Windows `.exe` 在慢网下被客户端提前误报超时。
+ */
+export const INSTALL_CLI_TIMEOUT_MS = 16 * 60_000 + 30_000
+const STREAM_RECONNECT_MS = 3_000
+const TRANSIENT_TRANSPORT_RE = /\bHTTP\s*(?:502|503|504)\b|transport failure|failed to fetch|networkerror|load failed/i
+const READ_RETRY_DELAYS_MS = [350, 1_100] as const
 
-async function waitForRemoteFace(ctx: ClientContextLike): Promise<RawRemoteFace> {
-  const deadline = Date.now() + MOUNT_WAIT_MS
-  for (;;) {
-    const face = ctx.get?.(REMOTE_KEY) as RawRemoteFace | undefined
-    if (face && typeof face.readQuota === 'function') return face
-    if (Date.now() >= deadline) {
-      throw new Error(`Служба хоста ${REMOTE_KEY} не готова; убедитесь, что Host-плагин включён и версии совпадают`)
-    }
-    await new Promise((resolve) => setTimeout(resolve, 80))
-  }
+/** 判断错误是否属于网关/代理瞬态传输故障（如宿主短暂重启导致的 HTTP 502/503/504）。 */
+export function isTransientTransportError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return TRANSIENT_TRANSPORT_RE.test(message)
 }
 
-/** 挂载 `remote.antigravity` 客户端描述符（每包仅执行一次）。 */
-export function mountAntigravityRemote(ctx: ClientContextLike): () => void {
-  if (typeof ctx.remote?.$mount !== 'function') return () => undefined
+/** 通过 Cordis 的可追踪代理调用，不能解构 $mount 后再调用，否则会丢失 Gateway 的 shadow context。 */
+export function mountAntigravityRemote(ctx: ClientMountContext): Promise<() => void | Promise<void>> {
   return ctx.remote.$mount({
     package: PACKAGE_NAME,
     descriptors: [...ANTIGRAVITY_REMOTE_INVOCATIONS],
   })
 }
 
-function summarizeActiveAccount(accounts: readonly AccountView[], account: AccountView): ActiveAccountSummary {
-  const email = account.email?.trim()
-  const localPart = email && email.includes('@') ? email.slice(0, email.indexOf('@')).toLowerCase() : undefined
-  const duplicateEmailLocalPart = localPart !== undefined && accounts.some((row) => {
-    if (row.system || row.id === account.id || !row.email) return false
-    const other = row.email.trim()
-    const at = other.indexOf('@')
-    if (at <= 0) return false
-    return other.slice(0, at).toLowerCase() === localPart && other.toLowerCase() !== email!.toLowerCase()
-  })
-  return {
-    id: account.id,
-    alias: account.alias,
-    ...(email ? { email } : {}),
-    ...(duplicateEmailLocalPart ? { duplicateEmailLocalPart: true } : {}),
-  }
-}
+/** Оба слота используют один снимок настроек и одну подписку на изменения документа DSH. */
+function createQuotaPillStore() {
+  const listeners = new Set<() => void>()
+  let settings: QuotaPillSettings | undefined
+  let offRemote: (() => void) | undefined
+  let sequence = 0
 
-export function createAntigravityClientApi(ctx: ClientContextLike): AntigravityClientApi {
-  const quotaListeners = new Set<(snapshot: CurrentQuotaSnapshot) => void>()
-  const accountListeners = new Set<() => void>()
-  const pillSettingsListeners = new Set<() => void>()
-  let pillSettings: QuotaPillSettings = DEFAULT_QUOTA_PILL_SETTINGS
-  let accountVersion = 0
-  let lastKnownActiveAccountId: string | undefined
-
-  const applyPillSettings = (next: Partial<QuotaPillSettings>): void => {
-    const placement = next.placement !== undefined ? normalizeQuotaPillPlacement(next.placement) : pillSettings.placement
-    const style = next.style !== undefined ? normalizeQuotaPillStyle(next.style) : pillSettings.style
-    if (placement === pillSettings.placement && style === pillSettings.style) return
-    pillSettings = { placement, style }
-    for (const listener of pillSettingsListeners) listener()
+  // Сохранённое изменение имеет приоритет над уже отправленным запросом describe.
+  function setQuotaPillSettings(patch: Partial<QuotaPillSettings>) {
+    if (!('showComposerQuota' in patch || 'quotaPillPlacement' in patch || 'quotaPillStyle' in patch)) return
+    sequence += 1
+    const next = extractQuotaPillSettings({ ...settings, ...patch })
+    if (
+      settings?.showComposerQuota === next.showComposerQuota &&
+      settings.quotaPillPlacement === next.quotaPillPlacement &&
+      settings.quotaPillStyle === next.quotaPillStyle
+    )
+      return
+    settings = next
+    for (const listener of listeners) listener()
   }
 
-  const syncPillSettingsFromHost = async (): Promise<void> => {
-    if (typeof ctx.remote?.settings?.describe !== 'function') return
+  // При сбое повторного чтения оставляем проверенную позицию, а не дублируем плашку в поле ввода.
+  async function sync(remote?: SettingsRemote) {
+    if (!remote?.settings?.describe && settings) return
+    const request = ++sequence
     try {
-      const doc = unwrapEnvelope(await ctx.remote.settings.describe()) as { namespaces?: SettingsNamespaceLike[] }
-      const ns = matchSettingsNamespace(doc?.namespaces)
-      const val = ns?.value
-      if (!val) return
-      applyPillSettings({
-        placement: normalizeQuotaPillPlacement(val.quotaPillPlacement),
-        style: normalizeQuotaPillStyle(val.quotaPillStyle),
-      })
+      const doc = remote?.settings?.describe ? unwrapEnvelope(await remote.settings.describe()) : undefined
+      if (request === sequence)
+        setQuotaPillSettings(extractQuotaPillSettings(matchSettingsNamespace(doc?.namespaces)?.value))
     } catch {
-      // Игнорируем временный сбой чтения настроек плашки квоты
+      if (request === sequence && !settings) setQuotaPillSettings(extractQuotaPillSettings(undefined))
     }
   }
 
-  const call = async <T>(
-    invoke: (face: RawRemoteFace) => Promise<unknown> | undefined,
-    timeoutMs = CALL_TIMEOUT_MS,
-  ): Promise<T> => {
-    const face = await waitForRemoteFace(ctx)
-    const raw = invoke(face)
-    if (!raw) throw new Error('Удалённый метод недоступен')
-    return unwrapEnvelope<T>(await withTimeout(raw, timeoutMs, 'Таймаут запроса к Host; повторите попытку позже') as T | RemoteEnvelope<T>)
+  return {
+    getQuotaPillSettings: () => settings,
+    setQuotaPillSettings,
+    subscribeQuotaPillSettings(listener: () => void, remote?: SettingsRemote) {
+      listeners.add(listener)
+      if (listeners.size === 1) {
+        offRemote = remote?.$on?.('settings/document-updated', (ns) => {
+          if (isMatchingSettingsNamespaceId(ns)) void sync(remote)
+        })
+        void sync(remote)
+      }
+      return () => {
+        listeners.delete(listener)
+        if (listeners.size === 0) {
+          sequence += 1
+          offRemote?.()
+          offRemote = undefined
+        }
+      }
+    },
+  }
+}
+
+export function createAntigravityClientApi(
+  face: AntigravityRawRemoteFace,
+  locale?: ClientLocaleServiceLike,
+): AntigravityClientApi {
+  const quotaListeners = new Set<(snapshot: QuotaSnapshot) => void>()
+  const accountQuotaListeners = new Map<string, Set<(snapshot: QuotaSnapshot) => void>>()
+  const accountListeners = new Set<() => void>()
+  const hostEventListeners = new Set<(event: AntigravityEvent) => void>()
+  const activeAccountListeners = new Set<() => void>()
+  const reconnectListeners = new Set<() => void>()
+
+  let activeAccount: ActiveAccountSummary | undefined
+  let currentQuotaCache: QuotaSnapshot | null = null
+  const accountQuotaCache = new Map<string, QuotaSnapshot>()
+  /** `undefined` 表示尚未同步过账号列表；`null` 表示已知当前无账号；`string` 为当前活跃账号 ID。 */
+  let activeAccountIdCache: string | null | undefined
+  let streamConnected = false
+  let reads = new AbortController()
+  let accountsEpoch = 0
+  let mutationEpoch = 0
+  let globalQuotaEpoch = 0
+  let currentQuotaEpoch = 0
+  const accountQuotaEpochs = new Map<string, number>()
+  const inflightCurrent = new Map<string, Promise<QuotaSnapshot>>()
+  const inflightAccount = new Map<string, Promise<QuotaSnapshot>>()
+  let inflightListAccounts: Promise<AccountsResult> | undefined
+
+  const accountEpochFor = (accountId: string): number => accountQuotaEpochs.get(accountId) ?? 0
+
+  const bumpAccountsEpoch = (): number => {
+    accountsEpoch += 1
+    inflightListAccounts = undefined
+    return accountsEpoch
   }
 
-  const callAccountAction = async (invoke: (face: RawRemoteFace) => Promise<unknown> | undefined): Promise<AccountsResult> => {
-    const result = await call<AccountsResult>(invoke)
-    lastKnownActiveAccountId = result.activeAccountId
+  const invalidateCurrentQuota = (): void => {
+    currentQuotaEpoch += 1
+    currentQuotaCache = null
+    inflightCurrent.clear()
+  }
+
+  const clearInflightForAccount = (accountId: string): void => {
+    const prefix = `${accountId}:`
+    for (const key of inflightAccount.keys()) {
+      if (key.startsWith(prefix)) inflightAccount.delete(key)
+    }
+  }
+
+  const emitCurrentQuota = (snapshot: QuotaSnapshot): void => {
+    currentQuotaCache = snapshot
+    for (const listener of quotaListeners) listener(snapshot)
+  }
+
+  const notifyCurrentQuota = (snapshot: QuotaSnapshot): void => {
+    for (const listener of quotaListeners) listener(snapshot)
+  }
+
+  const emitAccountQuota = (accountId: string, snapshot: QuotaSnapshot): void => {
+    accountQuotaCache.set(accountId, snapshot)
+    const set = accountQuotaListeners.get(accountId)
+    if (set) {
+      for (const listener of set) listener(snapshot)
+    }
+  }
+
+  const notifyAccountQuota = (accountId: string, snapshot: QuotaSnapshot): void => {
+    const set = accountQuotaListeners.get(accountId)
+    if (set) {
+      for (const listener of set) listener(snapshot)
+    }
+  }
+
+  const notifyAccountChanged = (options?: { invalidate?: boolean }): void => {
+    bumpAccountsEpoch()
+    if (options?.invalidate) {
+      globalQuotaEpoch += 1
+      currentQuotaEpoch += 1
+      currentQuotaCache = null
+      accountQuotaCache.clear()
+      inflightCurrent.clear()
+      inflightAccount.clear()
+    }
+    for (const listener of accountListeners) listener()
+  }
+
+  // Обновление подписи не должно перезапускать загрузку квоты или список аккаунтов.
+  const setActiveAccount = (next: ActiveAccountSummary | undefined): void => {
+    if (
+      activeAccount?.id === next?.id &&
+      activeAccount?.alias === next?.alias &&
+      activeAccount?.email === next?.email &&
+      activeAccount?.duplicateEmailLocalPart === next?.duplicateEmailLocalPart
+    )
+      return
+    activeAccount = next
+    for (const listener of activeAccountListeners) listener()
+  }
+
+  const observeAccounts = (result: AccountsResult, options?: { forceSwitch?: boolean }): AccountsResult => {
+    const prevActive = activeAccountIdCache
+    activeAccountIdCache = result.activeAccountId
+    setActiveAccount(summarizeActiveAccount(result))
+    const switched =
+      options?.forceSwitch === true || (prevActive !== undefined && result.activeAccountId !== prevActive)
+    if (switched) {
+      currentQuotaEpoch += 1
+      inflightCurrent.clear()
+      const cachedForNext = result.activeAccountId ? accountQuotaCache.get(result.activeAccountId) : undefined
+      if (cachedForNext && cachedForNext.status === 'ok') {
+        emitCurrentQuota(cachedForNext)
+      } else {
+        currentQuotaCache = null
+      }
+    }
     return result
+  }
+
+  const call = async <T>(
+    invoke: (face: AntigravityRawRemoteFace) => Promise<RemoteResult<T>>,
+    timeoutMs = CALL_TIMEOUT_MS,
+    signal?: AbortSignal,
+  ): Promise<T> => {
+    try {
+      const raw = invoke(face)
+      return unwrapEnvelope(
+        await withTimeout(raw, timeoutMs, () => resolveClientTranslator(locale)('remote.requestTimeout'), signal),
+      )
+    } catch (error) {
+      const message = resolveLocalizedError(resolveClientTranslator(locale), error)
+      if (error instanceof Error && error.message === message) throw error
+      throw new Error(message, { cause: error })
+    }
+  }
+
+  /** 幂等读操作专用：遭遇 HTTP 502/503/504 等瞬态传输抖动时短退避自动重试，平滑吸收宿主重启或代理闪断。 */
+  const callRead = async <T>(
+    invoke: (face: AntigravityRawRemoteFace) => Promise<RemoteResult<T>>,
+    timeoutMs = CALL_TIMEOUT_MS,
+  ): Promise<T> => {
+    let attempt = 0
+    const { signal } = reads
+    while (true) {
+      signal.throwIfAborted()
+      try {
+        return await call<T>(invoke, timeoutMs, signal)
+      } catch (error) {
+        if (!isTransientTransportError(error) || attempt >= READ_RETRY_DELAYS_MS.length) {
+          throw error
+        }
+        const delay = READ_RETRY_DELAYS_MS[attempt]!
+        attempt += 1
+        await waitForRetry(delay, signal)
+      }
+    }
+  }
+
+  const handleIncomingHostEvent = (raw: unknown): void => {
+    let event: AntigravityEvent
+    try {
+      event = parseAntigravityEvent(raw)
+    } catch {
+      return
+    }
+    if (event.kind === 'quota-invalidated') {
+      if (event.accountId) {
+        accountQuotaEpochs.set(event.accountId, accountEpochFor(event.accountId) + 1)
+        accountQuotaCache.delete(event.accountId)
+        clearInflightForAccount(event.accountId)
+        if (activeAccountIdCache === event.accountId || activeAccountIdCache === undefined) {
+          invalidateCurrentQuota()
+        }
+      } else {
+        notifyAccountChanged({ invalidate: true })
+      }
+    } else if (event.kind === 'quota-updated' && event.snapshot) {
+      const snapshot = event.snapshot
+      if (event.accountId) {
+        if (snapshot.status === 'ok') emitAccountQuota(event.accountId, snapshot)
+        else notifyAccountQuota(event.accountId, snapshot)
+        if (activeAccountIdCache === event.accountId || activeAccountIdCache === undefined) {
+          if (snapshot.status === 'ok') emitCurrentQuota(snapshot)
+          else notifyCurrentQuota(snapshot)
+        }
+      } else if (snapshot.status === 'ok') {
+        emitCurrentQuota(snapshot)
+      } else {
+        notifyCurrentQuota(snapshot)
+      }
+    } else if (event.kind === 'accounts-changed') {
+      // accountId события может быть удалённым аккаунтом. Новый активный профиль подтверждает listAccounts.
+      invalidateCurrentQuota()
+      setActiveAccount(undefined)
+      notifyAccountChanged()
+    }
+    for (const listener of hostEventListeners) {
+      try {
+        listener(event)
+      } catch {
+        // 隔离单个 UI 订阅者异常
+      }
+    }
+  }
+
+  const mutateAccounts = (
+    invoke: (face: AntigravityRawRemoteFace) => Promise<RemoteResult<AccountsResult>>,
+    options?: { forceSwitch?: boolean; before?: () => void; after?: () => void },
+  ): Promise<AccountsResult> => {
+    const startMutationEpoch = ++mutationEpoch
+    bumpAccountsEpoch()
+    options?.before?.()
+    return call<AccountsResult>(invoke).then((res) => {
+      options?.after?.()
+      if (startMutationEpoch !== mutationEpoch) return res
+      bumpAccountsEpoch()
+      return observeAccounts(res, options?.forceSwitch ? { forceSwitch: true } : undefined)
+    })
   }
 
   return {
     async readCurrentQuota(req) {
-      // Не запрашиваем квоту без ID: старые хосты в этом случае используют системный CLI.
-      const version = accountVersion
-      const { accounts, activeAccountId } = await callAccountAction((face) => face.listAccounts?.())
-      const account = accounts.find(row => row.id === activeAccountId && !row.system)
-      if (!account || version !== accountVersion) return null
-      const summary = summarizeActiveAccount(accounts, account)
-      if (!account.ready) return {
-        status: 'error',
-        groups: [],
-        updatedAt: new Date().toISOString(),
-        account: summary,
-        error: { code: 'token-missing', message: 'Нажмите «Войти заново» на активной карточке в настройках Antigravity ACP.' },
-      }
-      const snapshot = await call<QuotaSnapshot>((face) => face.readQuota?.({ ...req, accountId: account.id }))
-      if (version !== accountVersion) return null
-      const enriched: CurrentQuotaSnapshot = { ...snapshot, account: summary }
-      if (enriched.status === 'ok') {
-        for (const listener of quotaListeners) listener(enriched)
-      }
-      return enriched
+      const force = req?.force === true
+      const inflightKey = `${force ? '1' : '0'}:${req?.model ?? ''}`
+      const existing = inflightCurrent.get(inflightKey)
+      if (existing) return existing
+      const activeAtStart = activeAccountIdCache
+      const startGlobalEpoch = globalQuotaEpoch
+      const startCurrentEpoch = currentQuotaEpoch
+      const startAccountEpoch = activeAtStart ? accountEpochFor(activeAtStart) : 0
+      const task = (async () => {
+        const swrReq: ReadQuotaRequest = { ...req, mode: 'swr' }
+        const snapshot = await callRead<QuotaSnapshot>((face) => face.readQuota(swrReq))
+        const stillCurrent =
+          startGlobalEpoch === globalQuotaEpoch &&
+          startCurrentEpoch === currentQuotaEpoch &&
+          (activeAtStart === undefined || activeAtStart === activeAccountIdCache)
+        if (stillCurrent) {
+          if (snapshot.accountId) {
+            activeAccountIdCache = snapshot.accountId
+          } else if (snapshot.status === 'error' && snapshot.error?.code === 'account-missing') {
+            activeAccountIdCache = null
+            currentQuotaCache = null
+            setActiveAccount(undefined)
+          }
+        }
+        const effectiveAccountId = snapshot.accountId ?? (typeof activeAtStart === 'string' ? activeAtStart : undefined)
+        if (snapshot.status === 'ok' && stillCurrent) {
+          emitCurrentQuota(snapshot)
+          if (
+            effectiveAccountId &&
+            (activeAtStart === undefined || accountEpochFor(effectiveAccountId) === startAccountEpoch)
+          ) {
+            emitAccountQuota(effectiveAccountId, snapshot)
+          }
+        }
+        return snapshot
+      })().finally(() => {
+        if (inflightCurrent.get(inflightKey) === task) inflightCurrent.delete(inflightKey)
+      })
+      inflightCurrent.set(inflightKey, task)
+      return task
     },
     async readAccountQuota(accountId, force = false) {
-      return call<QuotaSnapshot>((face) => face.readQuota?.({ accountId, force }))
+      const inflightKey = `${accountId}:${force ? '1' : '0'}`
+      const existing = inflightAccount.get(inflightKey)
+      if (existing) return existing
+      const startGlobalEpoch = globalQuotaEpoch
+      const startAccountEpoch = accountEpochFor(accountId)
+      const task = (async () => {
+        const snapshot = await callRead<QuotaSnapshot>((face) => face.readQuota({ accountId, force, mode: 'swr' }))
+        const stillValid = startGlobalEpoch === globalQuotaEpoch && accountEpochFor(accountId) === startAccountEpoch
+        if (snapshot.status === 'ok' && stillValid) {
+          emitAccountQuota(accountId, snapshot)
+          if (activeAccountIdCache === accountId) emitCurrentQuota(snapshot)
+        }
+        return snapshot
+      })().finally(() => {
+        if (inflightAccount.get(inflightKey) === task) inflightAccount.delete(inflightKey)
+      })
+      inflightAccount.set(inflightKey, task)
+      return task
+    },
+    getCachedCurrentQuota() {
+      return currentQuotaCache
+    },
+    getCachedAccountQuota(accountId) {
+      const direct = accountQuotaCache.get(accountId)
+      if (direct) return direct
+      if (activeAccountIdCache === accountId && currentQuotaCache) return currentQuotaCache
+      return null
     },
     subscribeCurrentQuota(listener) {
       quotaListeners.add(listener)
-      return () => { quotaListeners.delete(listener) }
+      return () => {
+        quotaListeners.delete(listener)
+      }
     },
-    notifyAccountChanged() {
-      accountVersion++
-      for (const listener of accountListeners) listener()
+    subscribeAccountQuota(accountId, listener) {
+      let set = accountQuotaListeners.get(accountId)
+      if (!set) {
+        set = new Set()
+        accountQuotaListeners.set(accountId, set)
+      }
+      set.add(listener)
+      return () => {
+        set?.delete(listener)
+        if (set && set.size === 0) accountQuotaListeners.delete(accountId)
+      }
     },
+    notifyAccountChanged,
     subscribeAccountChanged(listener) {
       accountListeners.add(listener)
-      return () => { accountListeners.delete(listener) }
-    },
-    getQuotaPillSettings() {
-      return pillSettings
-    },
-    subscribeQuotaPillSettings(listener) {
-      pillSettingsListeners.add(listener)
-      return () => { pillSettingsListeners.delete(listener) }
-    },
-    updateQuotaPillSettings(next) {
-      applyPillSettings(next)
-    },
-    connectHostSync() {
-      void syncPillSettingsFromHost()
-      if (typeof ctx.remote?.$on !== 'function') return () => undefined
-      let checking = false
-      let rerun = false
-      const sync = async () => {
-        if (checking) {
-          rerun = true
-          return
-        }
-        checking = true
-        try {
-          do {
-            rerun = false
-            const result = await call<AccountsResult>((face) => face.listAccounts?.())
-            const prev = lastKnownActiveAccountId
-            lastKnownActiveAccountId = result.activeAccountId
-            if (prev !== undefined && result.activeAccountId !== prev) {
-              accountVersion++
-              for (const listener of accountListeners) listener()
-            }
-          } while (rerun)
-        } catch {
-          // Игнорируем временный сбой фоновой проверки активного аккаунта
-        } finally {
-          checking = false
-        }
-      }
-      const offModels = ctx.remote.$on('llm/models-updated', (providerId) => {
-        if (providerId !== undefined && providerId !== PROVIDER_ID) return
-        if (accountListeners.size === 0) return
-        void sync()
-      })
-      const offSettings = ctx.remote.$on('settings/document-updated', (ns) => {
-        if (ns && ns !== SETTINGS_ENTRY_ID && !ns.endsWith(`:${SETTINGS_ENTRY_ID}`)) return
-        void syncPillSettingsFromHost()
-      })
       return () => {
-        if (typeof offModels === 'function') offModels()
-        if (typeof offSettings === 'function') offSettings()
+        accountListeners.delete(listener)
       }
     },
-    listModels: (force = false) => call<ModelsResult>((face) => face.listModels?.({ force })),
-    listAccounts: () => callAccountAction((face) => face.listAccounts?.()),
-    startAccountLogin: (req) => callAccountAction((face) => face.startAccountLogin?.(req)),
-    importAccountRefreshToken: (req) => callAccountAction((face) => face.importAccountRefreshToken?.(req)),
-    submitAccountCallback: (callbackUrl) => callAccountAction((face) => face.submitAccountCallback?.({ callbackUrl })),
-    cancelAccountLogin: () => callAccountAction((face) => face.cancelAccountLogin?.()),
-    activateAccount: (id) => callAccountAction((face) => face.activateAccount?.({ id })),
-    removeAccount: (id) => callAccountAction((face) => face.removeAccount?.({ id })),
-    installCli: () => call<InstallCliResult>((face) => face.installCli?.(), 180_000),
+    subscribeHostEvents(listener) {
+      hostEventListeners.add(listener)
+      return () => {
+        hostEventListeners.delete(listener)
+      }
+    },
+    startEventStream() {
+      let stopped = false
+      let hadDisconnect = false
+      let controller: AbortController | undefined
+      if (reads.signal.aborted) reads = new AbortController()
+      const currentReads = reads
+
+      const run = async (): Promise<void> => {
+        while (!stopped) {
+          try {
+            controller = new AbortController()
+            const iterable = face.watchEvents(controller.signal)
+            streamConnected = true
+            if (hadDisconnect) {
+              hadDisconnect = false
+              for (const listener of reconnectListeners) {
+                try {
+                  listener()
+                } catch {
+                  // 隔离单个重连监听异常
+                }
+              }
+            }
+            for await (const raw of iterable) {
+              if (stopped) break
+              handleIncomingHostEvent(raw)
+            }
+          } catch {
+            // 流断开或重连退避；前端仍保留按需拉取与低频兜底轮询
+          } finally {
+            streamConnected = false
+          }
+          if (stopped) return
+          hadDisconnect = true
+          await waitForRetry(STREAM_RECONNECT_MS, currentReads.signal)
+        }
+      }
+
+      void run()
+
+      return () => {
+        stopped = true
+        streamConnected = false
+        currentReads.abort()
+        controller?.abort()
+      }
+    },
+    isEventStreamConnected() {
+      return streamConnected
+    },
+    subscribeStreamReconnected(listener) {
+      reconnectListeners.add(listener)
+      return () => {
+        reconnectListeners.delete(listener)
+      }
+    },
+    ...createQuotaPillStore(),
+    getActiveAccount: () => activeAccount,
+    subscribeActiveAccount(listener) {
+      activeAccountListeners.add(listener)
+      return () => {
+        activeAccountListeners.delete(listener)
+      }
+    },
+    listModels: (force = false) => callRead<ModelsResult>((face) => face.listModels({ force })),
+    listAccounts() {
+      if (inflightListAccounts) return inflightListAccounts
+      const startAccountsEpoch = accountsEpoch
+      const task = callRead<AccountsResult>((face) => face.listAccounts())
+        .then((res) => (startAccountsEpoch === accountsEpoch ? observeAccounts(res) : res))
+        .finally(() => {
+          if (inflightListAccounts === task) inflightListAccounts = undefined
+        })
+      inflightListAccounts = task
+      return task
+    },
+    startAccountLogin: (req) => mutateAccounts((face) => face.startAccountLogin(req)),
+    importAccountRefreshToken: (req) => {
+      const wasCold = activeAccountIdCache === undefined || activeAccountIdCache === null
+      return mutateAccounts((face) => face.importAccountRefreshToken(req), { forceSwitch: wasCold })
+    },
+    importAccountGateway: (req) => {
+      const wasCold = activeAccountIdCache === undefined || activeAccountIdCache === null
+      return mutateAccounts((face) => face.importAccountGateway(req), { forceSwitch: wasCold })
+    },
+    syncAccountHostGateway: (id) =>
+      mutateAccounts((face) => face.syncAccountHostGateway({ id }), { forceSwitch: activeAccountIdCache === id }),
+    setAccountAutoSync: (id, enabled) => mutateAccounts((face) => face.setAccountAutoSync({ id, enabled })),
+    submitAccountCallback: (callbackUrl) => mutateAccounts((face) => face.submitAccountCallback({ callbackUrl })),
+    cancelAccountLogin: () => mutateAccounts((face) => face.cancelAccountLogin()),
+    activateAccount: (id) =>
+      mutateAccounts((face) => face.activateAccount({ id }), {
+        forceSwitch: true,
+        before: invalidateCurrentQuota,
+      }),
+    removeAccount: (id) => {
+      const affectedCurrent = activeAccountIdCache === id || activeAccountIdCache === undefined
+      const purge = (): void => {
+        accountQuotaEpochs.set(id, accountEpochFor(id) + 1)
+        accountQuotaCache.delete(id)
+        clearInflightForAccount(id)
+      }
+      return mutateAccounts((face) => face.removeAccount({ id }), {
+        forceSwitch: affectedCurrent,
+        before: () => {
+          purge()
+          if (affectedCurrent) invalidateCurrentQuota()
+        },
+        after: purge,
+      })
+    },
+    installCli: () => call<InstallCliResult>((face) => face.installCli(), INSTALL_CLI_TIMEOUT_MS),
+    getStorageStats: () => callRead<StorageStatsResult>((face) => face.getStorageStats()),
+    maintainStorage: (action, expectedAccountId) =>
+      call<StorageStatsResult>((face) => face.maintainStorage({ action, expectedAccountId }), 130_000),
   }
 }

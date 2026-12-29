@@ -1,3 +1,5 @@
+> Архив описания исходной базы 1.x. Для текущей редакции см. [обзор DevOS](README.md) и [upstream 3.0.3](https://github.com/AlaIchhe/dsh-antigravity-acp/tree/f940926a723ac3cd08a2d7415765f089f37890e5).
+
 <div align="center">
 
 > **这是 `AlaIchhe/dsh-antigravity-acp` 的二次开源 fork**（上游：`KouzakiUmi/dsh-antigravity-acp`）。

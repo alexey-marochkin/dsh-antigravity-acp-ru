@@ -1,0 +1,608 @@
+{
+  "generatedBy": "scripts/sync-agy-contract-fixtures.mjs",
+  "capturedAt": "2026-12-24T07:05:02.123Z",
+  "contentSha256": "687809d7ebee1cb3c52496937abb0bdbede4682294738750f7e5dfceb667c0f4",
+  "snapshot": {
+    "schemaVersion": 1,
+    "agyVersion": "1.6.4",
+    "binarySha256": "043f28fec0cb2dcf11e48e3789bef1c3588ed820a852bb0f02ddcd666132c9b9",
+    "cli": {
+      "rootFlags": [
+        "--add-dir",
+        "--agent",
+        "--continue",
+        "--conversation",
+        "--dangerously-skip-permissions",
+        "--disable-slash-commands",
+        "--effort",
+        "--hub",
+        "--hub-port",
+        "--input-format",
+        "--json-schema",
+        "--log-file",
+        "--mode",
+        "--model",
+        "--new-project",
+        "--no-server",
+        "--output-format",
+        "--print",
+        "--print-timeout",
+        "--project",
+        "--prompt",
+        "--prompt-interactive",
+        "--remote-agent",
+        "--remote-control",
+        "--resume",
+        "--sandbox",
+        "--server",
+        "--settings",
+        "-c",
+        "-i",
+        "-p",
+        "-r"
+      ],
+      "subcommands": [
+        "acp",
+        "agent",
+        "agents",
+        "agentview",
+        "changelog",
+        "conversations",
+        "help",
+        "install",
+        "login",
+        "logout",
+        "mcp",
+        "mic-serve",
+        "models",
+        "plugin",
+        "plugins",
+        "remote-control",
+        "server",
+        "update",
+        "usage"
+      ],
+      "effortValues": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "modeValues": [
+        "accept-edits",
+        "auto",
+        "plan"
+      ],
+      "subcommandFlags": {
+        "acp": [
+          "--add-dir",
+          "--agent",
+          "--app-data-dir",
+          "--app_data_dir",
+          "--cli_dir_name",
+          "--cli_log_file",
+          "--cloud_code_endpoint",
+          "--dangerously-skip-permissions",
+          "--disable-telemetry",
+          "--disable_telemetry",
+          "--gemini-dir",
+          "--gemini_dir",
+          "--help",
+          "--ide-mcp-port",
+          "--ide_mcp_port",
+          "--include-default-customizations",
+          "--is_google3_workspace",
+          "--is_google_internal",
+          "--log-file",
+          "--login",
+          "--override_user_agent_name",
+          "--process-per-session",
+          "--sandbox",
+          "--stdio",
+          "--use_stubby_auth",
+          "--worker",
+          "-h"
+        ],
+        "usage": [
+          "--help",
+          "--json",
+          "--output-format",
+          "-h"
+        ],
+        "models": [
+          "--help",
+          "-h"
+        ],
+        "login": [
+          "--help",
+          "--no-browser",
+          "--status",
+          "-h"
+        ],
+        "conversations list": [
+          "--help",
+          "--limit",
+          "--sort",
+          "-h"
+        ],
+        "conversations clean": [
+          "--dry-run",
+          "--help",
+          "--keep-recent",
+          "--min-size",
+          "--older-than",
+          "--yes",
+          "-h",
+          "-y"
+        ],
+        "conversations compact": [
+          "--delete-backups",
+          "--dry-run",
+          "--help",
+          "--undo",
+          "--yes",
+          "-h",
+          "-y"
+        ]
+      },
+      "conversationsSubcommands": [
+        "clean",
+        "compact",
+        "list"
+      ]
+    },
+    "envVarsVerifiedInBinary": [
+      "AGY_CLI_AUTO_COMPACT_OVERRIDE",
+      "AGY_CLI_DISABLE_AUTO_UPDATE",
+      "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+      "ANTIGRAVITY_APP_DATA_DIR",
+      "ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP",
+      "ANTIGRAVITY_GEMINI_DIR",
+      "ANTIGRAVITY_OTEL_ENABLED",
+      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_COMPRESSION",
+      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_ENDPOINT",
+      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_HEADERS",
+      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_INSECURE",
+      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_PROTOCOL",
+      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_COMPRESSION",
+      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_INSECURE",
+      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+      "ANTIGRAVITY_OTEL_EXPORTER_OTLP_TRACES_TIMEOUT",
+      "ANTIGRAVITY_OTEL_LOGS_EXPORTER",
+      "ANTIGRAVITY_OTEL_RESOURCE_ATTRIBUTES",
+      "ANTIGRAVITY_OTEL_SERVICE_NAME",
+      "ANTIGRAVITY_OTEL_TRACES_EXPORTER"
+    ],
+    "otelAttributesVerifiedInBinary": [
+      "antigravity.execution_id",
+      "antigravity.gen_ai.usage",
+      "antigravity.generator.index",
+      "antigravity.usage.thinking_output_tokens",
+      "event.name",
+      "gen_ai.conversation.id",
+      "gen_ai.response.id",
+      "gen_ai.usage.cache_creation.input_tokens",
+      "gen_ai.usage.cache_read.input_tokens",
+      "gen_ai.usage.input_tokens",
+      "gen_ai.usage.output_tokens"
+    ],
+    "protocolTokensVerifiedInBinary": [
+      "No saved conversations found",
+      "OAuth: authenticated successfully as ",
+      "PreToolUse",
+      "Saved conversations:",
+      "Signed in as",
+      "antigravity-cli",
+      "antigravity/alwaysLoad",
+      "applyAuthResult: email=",
+      "autoReview",
+      "disableBuiltInTools",
+      "eagerMcpServers",
+      "excludeDefaultComponents",
+      "force_ask",
+      "inheritCustomizations",
+      "inheritMcp",
+      "oauth-token",
+      "systemPrompt",
+      "turnUsage"
+    ],
+    "settingsConfigKeys": [
+      "agentMode",
+      "agentViewOnStart",
+      "allowNonWorkspaceAccess",
+      "altScreenMode",
+      "artifactReviewPolicy",
+      "bots",
+      "clearScrollbackOnResize",
+      "colorScheme",
+      "copyOnSelect",
+      "customModelsConfig",
+      "darkColorScheme",
+      "disableSlashCommands",
+      "editor",
+      "editorMode",
+      "enableTerminalSandbox",
+      "gcp",
+      "hideActiveItems",
+      "historySize",
+      "lightColorScheme",
+      "model",
+      "modelProvider",
+      "notifications",
+      "orchestrator",
+      "permissions",
+      "pickerGrouping",
+      "queuedMessages",
+      "runningLightSpeed",
+      "sandboxProxy",
+      "seasonalThemesOff",
+      "seasonalThemesOptIn",
+      "sharedServer",
+      "showFeedbackSurvey",
+      "showHeadlessSessions",
+      "showThinking",
+      "showTips",
+      "statusLine",
+      "terminalTitle",
+      "title",
+      "toolPermission",
+      "trustedWorkspaces",
+      "usageIndicators",
+      "useG1Credits",
+      "useTerminalCursor",
+      "verbosity",
+      "vimInsertFirst"
+    ],
+    "l3Envelope": {
+      "keys": [
+        "command",
+        "conversation_id",
+        "duration_seconds",
+        "num_turns",
+        "response",
+        "status",
+        "usage"
+      ],
+      "usageKeys": [
+        "cache_read_tokens",
+        "input_tokens",
+        "output_tokens",
+        "thinking_tokens",
+        "total_tokens"
+      ],
+      "slashDataKeys": {
+        "/agents": [
+          "agents"
+        ],
+        "/changelog": [
+          "changelog"
+        ],
+        "/config": [
+          "config"
+        ],
+        "/credits": [
+          "remaining_credits",
+          "upgrade_uri"
+        ],
+        "/effort": [
+          "adjustable",
+          "available",
+          "current"
+        ],
+        "/help": [
+          "commands"
+        ],
+        "/hooks": [
+          "hooks"
+        ],
+        "/model": [
+          "effort",
+          "id",
+          "is_default",
+          "label"
+        ],
+        "/permissions": [
+          "permissions"
+        ],
+        "/skills": [
+          "skills"
+        ],
+        "/usage": [
+          "description",
+          "groups"
+        ]
+      },
+      "samples": {
+        "usage": {
+          "conversation_id": "",
+          "status": "SUCCESS",
+          "response": "Gemini Models\tWeekly Limit Remaining\t1%\t2026-12-27T02:00:09Z\nGemini Models\tFive Hour Limit Remaining\t100%\t2026-12-24T10:02:27Z\nClaude and GPT models\tWeekly Limit Remaining\t50%\t2026-12-29T15:41:52Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\n",
+          "duration_seconds": 0,
+          "num_turns": 0,
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "thinking_tokens": 0,
+            "cache_read_tokens": 0,
+            "total_tokens": 0
+          },
+          "command": {
+            "name": "usage",
+            "data": {
+              "description": "Within each group, models share a weekly limit and a 5-hour limit. Quota is consumed proportionally to the cost of the tokens. Thus, limits will last longer with shorter tasks or using more cost-effective models. The 5-hour limit smooths out aggregate demand to fairly distribute global capacity across all users, while your weekly limit is tied directly to your individual tier.",
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "description": "Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)",
+                  "buckets": [
+                    {
+                      "id": "gemini-weekly",
+                      "name": "Weekly Limit Remaining",
+                      "description": "You have used some of your weekly limit, it will fully refresh in 2 days, 20 hours.",
+                      "window": "weekly",
+                      "remaining_fraction": 0.011967116966843605,
+                      "reset_time": "2026-12-27T02:00:09Z"
+                    },
+                    {
+                      "id": "gemini-5h",
+                      "name": "Five Hour Limit Remaining",
+                      "window": "5h",
+                      "remaining_fraction": 1,
+                      "reset_time": "2026-12-24T10:02:27Z"
+                    }
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                  "buckets": [
+                    {
+                      "id": "3p-weekly",
+                      "name": "Weekly Limit Remaining",
+                      "description": "You have used some of your weekly limit, it will fully refresh in 5 days, 10 hours.",
+                      "window": "weekly",
+                      "remaining_fraction": 0.5,
+                      "reset_time": "2026-12-29T15:41:52Z"
+                    },
+                    {
+                      "id": "3p-5h",
+                      "name": "Five Hour Limit Remaining",
+                      "window": "5h",
+                      "remaining_fraction": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "model": {
+          "conversation_id": "",
+          "status": "SUCCESS",
+          "response": "gemini-4-neon-high\tGemini Neon (High)\n",
+          "duration_seconds": 0,
+          "num_turns": 0,
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "thinking_tokens": 0,
+            "cache_read_tokens": 0,
+            "total_tokens": 0
+          },
+          "command": {
+            "name": "model",
+            "data": {
+              "id": "gemini-4-neon-high",
+              "label": "Gemini Neon (High)",
+              "effort": "high",
+              "is_default": false
+            }
+          }
+        }
+      }
+    },
+    "l4Stream": {
+      "eventTypes": [
+        "init",
+        "result",
+        "step_update"
+      ],
+      "permissionMode": "request-review",
+      "initTools": [
+        "ask_custom_permission",
+        "ask_permission",
+        "ask_question",
+        "browser_click_element",
+        "browser_drag_pixel_to_pixel",
+        "browser_get_dom",
+        "browser_get_network_request",
+        "browser_input",
+        "browser_list_network_requests",
+        "browser_mouse_down",
+        "browser_mouse_up",
+        "browser_move_mouse",
+        "browser_press_key",
+        "browser_refresh_page",
+        "browser_resize_window",
+        "browser_scroll",
+        "browser_scroll_dom",
+        "browser_select_option",
+        "browser_subagent",
+        "call_mcp_tool",
+        "capture_browser_console_logs",
+        "capture_browser_screenshot",
+        "click_browser_pixel",
+        "command_status",
+        "define_subagent",
+        "delete_knowledge",
+        "execute_browser_javascript",
+        "find_by_name",
+        "finish",
+        "generate_image",
+        "grep_search",
+        "invoke_subagent",
+        "list_browser_pages",
+        "list_dir",
+        "list_permissions",
+        "list_plugin_accounts",
+        "list_resources",
+        "manage_inbox",
+        "manage_subagents",
+        "manage_task",
+        "multi_replace_file_content",
+        "notebook_edit",
+        "notebook_execution",
+        "open_browser_url",
+        "read_browser_page",
+        "read_resource",
+        "read_url_content",
+        "replace_file_content",
+        "run_command",
+        "run_workflow",
+        "schedule",
+        "search_marketplace",
+        "search_web",
+        "sed_file",
+        "send_command_input",
+        "send_message",
+        "view_file",
+        "wait",
+        "wait_5_seconds",
+        "write_to_file"
+      ]
+    },
+    "l5ToolParams": {
+      "aspectRatios": [
+        "1:1",
+        "2:3",
+        "3:2",
+        "3:4",
+        "4:3",
+        "9:16",
+        "16:9"
+      ],
+      "verifiedFields": {
+        "AbsolutePath": {
+          "occurrences": 1,
+          "requiredInAny": true
+        },
+        "AspectRatio": {
+          "occurrences": 2,
+          "requiredInAny": false
+        },
+        "EndLine": {
+          "occurrences": 4,
+          "requiredInAny": true
+        },
+        "ImageName": {
+          "occurrences": 2,
+          "requiredInAny": true
+        },
+        "ImagePaths": {
+          "occurrences": 2,
+          "requiredInAny": false
+        },
+        "Path": {
+          "occurrences": 5,
+          "requiredInAny": true
+        },
+        "Prompt": {
+          "occurrences": 7,
+          "requiredInAny": true
+        },
+        "StartLine": {
+          "occurrences": 4,
+          "requiredInAny": true
+        }
+      }
+    },
+    "reflectJsonTags": {
+      "AutoReview": [
+        "autoReview"
+      ],
+      "Decision": [
+        "decision"
+      ],
+      "Mode": [
+        "mode"
+      ],
+      "Trigger": [
+        "trigger"
+      ]
+    },
+    "acp": {
+      "initializeResponse": {
+        "protocolVersion": 1,
+        "agentCapabilities": {
+          "loadSession": true,
+          "load_session": true,
+          "promptCapabilities": {
+            "image": true,
+            "audio": true,
+            "embeddedContext": true
+          },
+          "sessionCapabilities": {
+            "resume": {},
+            "close": {},
+            "load": {},
+            "list": {},
+            "additionalDirectories": {},
+            "fork": {}
+          },
+          "session_capabilities": {
+            "resume": {},
+            "close": {},
+            "load": {},
+            "list": {},
+            "additionalDirectories": {},
+            "fork": {}
+          },
+          "mcpCapabilities": {
+            "http": true
+          },
+          "mcp_capabilities": {
+            "http": true
+          },
+          "auth": {
+            "logout": {}
+          },
+          "_meta": {
+            "antigravity": {
+              "tier": true,
+              "systemPrompt": {
+                "append": true
+              },
+              "autoReview": true,
+              "turnUsage": true
+            }
+          }
+        },
+        "agentInfo": {
+          "name": "Antigravity ACP Server",
+          "version": "1.6.4"
+        },
+        "authMethods": [
+          {
+            "id": "oauth-personal",
+            "name": "Continue with Google",
+            "description": "Log in with your Google account"
+          },
+          {
+            "id": "gemini-api-key",
+            "name": "Gemini API key",
+            "description": "Use an API key with Gemini Developer API"
+          },
+          {
+            "id": "agent-platform",
+            "name": "Gemini Enterprise Agent Platform",
+            "description": "Use Gemini Enterprise Agent Platform (formerly Vertex AI) with Application Default Credentials"
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,11 +1,12 @@
 /**
- * 账号列表的持久化：统一经 `atomic-json.ts` 原子写，严格校验目录包含性。
+ * 账号列表的持久化：统一经 `atomic-fs.ts` 原子写，严格校验目录包含性（含符号链接逃逸防护）与 schema 版本。
  */
 import { lstatSync, readFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { writeAtomicJsonSync } from '../storage/atomic-json.js'
+import { isRecord } from '../core/guards.js'
+import { writeAtomicJsonSync } from '../storage/atomic-fs.js'
 import { accountsFilePath } from './paths.js'
-import { SYSTEM_ACCOUNT_ID, type AccountRecord } from './types.js'
+import type { AccountRecord } from './types.js'
 
 const FILE_VERSION = 1
 
@@ -18,53 +19,63 @@ export interface AccountsFile {
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,80}$/
 
 export function isValidAccountId(id: unknown): id is string {
-  return typeof id === 'string' && ID_PATTERN.test(id) && id !== SYSTEM_ACCOUNT_ID
+  return typeof id === 'string' && ID_PATTERN.test(id) && id !== 'primary' && id !== 'system'
 }
 
+/** Не принимаем за карточку ссылку или junction, даже если она указывает на соседний аккаунт. */
 export function isContainedDir(baseDir: string, dir: unknown): dir is string {
-  if (typeof dir !== 'string' || dir.length === 0) return false
-  const root = resolve(baseDir)
-  const target = resolve(dir)
-  const rel = relative(root, target)
-  if (!isAbsolute(dir) || !rel || rel.startsWith('..') || isAbsolute(rel)) return false
-  // Не принимаем junction/симлинки внутри реестра за собственный каталог аккаунта.
-  let path = root
-  for (const part of rel.split(sep)) {
-    path = join(path, part)
-    try { if (lstatSync(path).isSymbolicLink()) return false }
-    catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' }
+  if (typeof dir !== 'string' || !isAbsolute(dir)) return false
+  let current = resolve(baseDir)
+  const rel = relative(current, dir)
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return false
+  try {
+    for (const part of rel.split(sep)) {
+      current = join(current, part)
+      const stat = lstatSync(current, { throwIfNoEntry: false })
+      if (!stat) return true
+      if (!stat.isDirectory()) return false
+    }
+    return true
+  } catch {
+    return false
   }
-  return true
 }
 
 export function normalizeAccounts(baseDir: string, raw: unknown): AccountRecord[] {
-  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  const source = isRecord(raw) ? raw : {}
   const rows = Array.isArray(source.accounts) ? source.accounts : []
   const seen = new Set<string>()
   const accounts: AccountRecord[] = []
   for (const row of rows) {
-    if (!row || typeof row !== 'object' || Array.isArray(row)) continue
-    const value = row as Record<string, unknown>
-    const id = value.id
-    if (value.system === true || !isValidAccountId(id) || seen.has(id)) continue
-    const dir = value.dir
+    if (!isRecord(row)) continue
+    const id = row.id
+    if (row.system === true || !isValidAccountId(id) || seen.has(id)) continue
+    const dir = row.dir
     if (!isContainedDir(baseDir, dir)) continue
-    const alias = typeof value.alias === 'string' && value.alias.trim()
-      ? value.alias.trim().slice(0, 80)
-      : `Аккаунт ${accounts.length + 1}`
-    const email = typeof value.email === 'string' && value.email.trim()
-      ? value.email.trim().slice(0, 254)
-      : undefined
-    const createdAt = typeof value.createdAt === 'number' && Number.isFinite(value.createdAt) ? value.createdAt : Date.now()
-    const lastUsedAt = typeof value.lastUsedAt === 'number' && Number.isFinite(value.lastUsedAt) ? value.lastUsedAt : undefined
+    const email = typeof row.email === 'string' && row.email.trim() ? row.email.trim().slice(0, 254) : undefined
+    const authKind = row.authKind === 'gateway' || row.authKind === 'oauth' ? row.authKind : undefined
+    const gatewayUrl =
+      typeof row.gatewayUrl === 'string' && row.gatewayUrl.trim() ? row.gatewayUrl.trim().slice(0, 2048) : undefined
+    const gatewayHost =
+      typeof row.gatewayHost === 'string' && row.gatewayHost.trim() ? row.gatewayHost.trim().slice(0, 255) : undefined
+    const autoSyncHostConfig = typeof row.autoSyncHostConfig === 'boolean' ? row.autoSyncHostConfig : undefined
+    const alias =
+      typeof row.alias === 'string' && row.alias.trim()
+        ? row.alias.trim().slice(0, 80)
+        : (email ?? (gatewayHost ? `Gateway (${gatewayHost})` : `账号 ${accounts.length + 1}`))
+    const createdAt = typeof row.createdAt === 'number' && Number.isFinite(row.createdAt) ? row.createdAt : Date.now()
     seen.add(id)
     accounts.push({
       id,
       alias,
       ...(email ? { email } : {}),
+      ...(authKind ? { authKind } : {}),
+      ...(gatewayUrl ? { gatewayUrl } : {}),
+      ...(gatewayHost ? { gatewayHost } : {}),
+      ...(autoSyncHostConfig !== undefined ? { autoSyncHostConfig } : {}),
       dir,
       createdAt,
-      ...(lastUsedAt === undefined ? {} : { lastUsedAt }),
+      ...(typeof row.lastUsedAt === 'number' && Number.isFinite(row.lastUsedAt) ? { lastUsedAt: row.lastUsedAt } : {}),
     })
   }
   return accounts
@@ -79,15 +90,17 @@ function readAccountsFile(file: string): AccountsFile | undefined {
     throw error
   }
   const parsed = JSON.parse(raw) as unknown
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`Некорректная структура файла аккаунтов (не объект): ${file}`)
+  if (!isRecord(parsed)) {
+    throw new Error(`账号文件结构无效（不是对象）: ${file}`)
   }
-  const value = parsed as Record<string, unknown>
-  if (!Array.isArray(value.accounts)) throw new Error(`В файле аккаунтов отсутствует массив accounts: ${file}`)
+  if (typeof parsed.version === 'number' && parsed.version > FILE_VERSION) {
+    throw new Error(`不支持的账号文件版本 ${parsed.version}（当前仅支持 <= ${FILE_VERSION}）: ${file}`)
+  }
+  if (!Array.isArray(parsed.accounts)) throw new Error(`账号文件缺少 accounts 数组: ${file}`)
   return {
     version: FILE_VERSION,
-    accounts: value.accounts as AccountRecord[],
-    ...(typeof value.activeAccountId === 'string' ? { activeAccountId: value.activeAccountId } : {}),
+    accounts: parsed.accounts as AccountRecord[],
+    ...(typeof parsed.activeAccountId === 'string' ? { activeAccountId: parsed.activeAccountId } : {}),
   }
 }
 

@@ -1,16 +1,25 @@
 /**
  * 多账号领域内部类型（对外视图统一复用 `src/shared/rpc-contract.ts`）。
  */
-export type { AccountAuthPhase, AccountAuthView, AccountView } from '../shared/rpc-contract.js'
+export type {
+  AccountAuthKind,
+  AccountAuthPhase,
+  AccountAuthView,
+  AccountView,
+  HostGatewayView,
+} from '../shared/rpc-contract.js'
 
-export const SYSTEM_ACCOUNT_ID = 'primary'
+import type { AccountAuthKind } from '../shared/rpc-contract.js'
 
 export interface AccountRecord {
   id: string
   alias: string
   email?: string
+  authKind?: AccountAuthKind
+  gatewayUrl?: string
+  gatewayHost?: string
+  autoSyncHostConfig?: boolean
   dir: string
-  system?: boolean
   createdAt: number
   lastUsedAt?: number
 }
@@ -18,7 +27,12 @@ export interface AccountRecord {
 export interface ResolvedAccount {
   id: string
   alias: string
-  system: false
+  authKind?: AccountAuthKind
+  gatewayHost?: string
+  /** 仅用于宿主侧目录缓存隔离，不进入账号视图。 */
+  gatewayDigest?: string
+  autoSyncHostConfig?: boolean
+  /** Оба пути ведут в рабочий HOME CLI, а не обязательно в корень карточки из реестра. */
   home: string
   dir: string
   revision: number

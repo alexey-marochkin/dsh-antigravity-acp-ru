@@ -1,68 +1,37 @@
 /**
- * 设置页「连接与高级」标签：可视化编辑全部热更新配置项
- * （proxyUrl、agentMode、agyCliPath、resumeSessions、idleRecycleMs、cancelGraceMs）。
+ * 设置页「连接与高级」标签（
+ * `useOptimisticSettings` 乐观即时更新 + `useCommittedInput` CJK 安全输入 + `SettingsRow` 行内 `busy` / `error` / `onRetry`）。
  */
-import React from 'react'
-import { Field, SegmentedControl, SwitchRow, TextInput } from 'dsh-provider-ui'
+
 import {
-  normalizeAcpBackend,
-  normalizeQuotaPillPlacement,
-  normalizeQuotaPillStyle,
+  Button,
+  Card,
+  Notice,
+  type OptimisticSettingsState,
+  Row,
+  SegmentedControl,
+  SettingsGroup,
+  SettingsRow,
+  Stack,
+  Switch,
+  Text,
+  TextInput,
+  useCommittedInput,
+} from 'dsh-provider-ui'
+import React from 'react'
+import { errorMessage } from '../../shared/guards.js'
+import {
+  QUOTA_PILL_PLACEMENTS,
+  QUOTA_PILL_STYLES,
+  type StorageMaintenanceAction,
+  type StorageStatsResult,
 } from '../../shared/rpc-contract.js'
-import type { AcpBackendOption, QuotaPillPlacement, QuotaPillStyle } from '../../shared/rpc-contract.js'
-import type { TranslateFn } from '../i18n.js'
-
-export type AcpBackendDraft = AcpBackendOption
-export { normalizeAcpBackend, normalizeQuotaPillPlacement, normalizeQuotaPillStyle }
-
-export interface AdvancedSettingsDraft {
-  acpBackend: AcpBackendDraft
-  proxyUrl: string
-  agentMode: string
-  agyCliPath: string
-  resumeSessions: boolean
-  autoSwitchAccountOnQuota: boolean
-  quotaPillPlacement: QuotaPillPlacement
-  quotaPillStyle: QuotaPillStyle
-  idleRecycleMs: string
-  cancelGraceMs: string
-}
-
-export function extractAdvancedSettings(value: Record<string, unknown> | undefined): AdvancedSettingsDraft {
-  const idleRaw = typeof value?.idleRecycleMs === 'number' && Number.isFinite(value.idleRecycleMs)
-    ? String(Math.trunc(value.idleRecycleMs))
-    : '900000'
-  const graceRaw = typeof value?.cancelGraceMs === 'number' && Number.isFinite(value.cancelGraceMs)
-    ? String(Math.trunc(value.cancelGraceMs))
-    : '30000'
-  return {
-    acpBackend: normalizeAcpBackend(value?.acpBackend),
-    proxyUrl: typeof value?.proxyUrl === 'string' ? value.proxyUrl : '',
-    agentMode: typeof value?.agentMode === 'string' ? value.agentMode : '',
-    agyCliPath: typeof value?.agyCliPath === 'string' ? value.agyCliPath : '',
-    resumeSessions: value?.resumeSessions !== false,
-    autoSwitchAccountOnQuota: value?.autoSwitchAccountOnQuota !== false,
-    quotaPillPlacement: normalizeQuotaPillPlacement(value?.quotaPillPlacement),
-    quotaPillStyle: normalizeQuotaPillStyle(value?.quotaPillStyle),
-    idleRecycleMs: idleRaw,
-    cancelGraceMs: graceRaw,
-  }
-}
-
-export function sameAdvancedSettings(a: AdvancedSettingsDraft, b: AdvancedSettingsDraft): boolean {
-  return (
-    a.acpBackend === b.acpBackend
-    && a.proxyUrl.trim() === b.proxyUrl.trim()
-    && a.agentMode.trim() === b.agentMode.trim()
-    && a.agyCliPath.trim() === b.agyCliPath.trim()
-    && a.resumeSessions === b.resumeSessions
-    && a.autoSwitchAccountOnQuota === b.autoSwitchAccountOnQuota
-    && a.quotaPillPlacement === b.quotaPillPlacement
-    && a.quotaPillStyle === b.quotaPillStyle
-    && a.idleRecycleMs.trim() === b.idleRecycleMs.trim()
-    && a.cancelGraceMs.trim() === b.cancelGraceMs.trim()
-  )
-}
+import { ActionButton } from '../ActionButton.js'
+import { ConfirmAction } from '../ConfirmAction.js'
+import type { AntigravitySettingsValues } from '../hooks.js'
+import { resolveLocalizedMessage, type TranslateFn } from '../i18n.js'
+import { displayAccountAlias } from '../quota-view.js'
+import type { AntigravityClientApi } from '../remote.js'
 
 export function parseBoundedInt(raw: string, min: number, max: number): number | undefined {
   const trimmed = raw.trim()
@@ -72,152 +41,457 @@ export function parseBoundedInt(raw: string, min: number, max: number): number |
   return num
 }
 
+function formatRowError(error: unknown): string | undefined {
+  if (!error) return undefined
+  return errorMessage(error)
+}
+
+function useBoundedIntInput(value: number, min: number, max: number, onCommit: (next: number) => void) {
+  const committedStr = String(value)
+  const [invalidDraft, setInvalidDraft] = React.useState<{ base: string; text: string } | null>(null)
+  const activeInvalid = invalidDraft?.base === committedStr ? invalidDraft.text : null
+
+  const input = useCommittedInput({
+    value: activeInvalid ?? committedStr,
+    trim: true,
+    onCommit: (raw) => {
+      const parsed = parseBoundedInt(raw, min, max)
+      if (parsed === undefined) {
+        setInvalidDraft({ base: committedStr, text: raw })
+        return
+      }
+      setInvalidDraft(null)
+      if (parsed !== value) onCommit(parsed)
+    },
+  })
+
+  const valid = parseBoundedInt(input.value, min, max) !== undefined
+
+  const onKeyDown = React.useCallback(
+    (event: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      if (event.key === 'Escape' && !event.nativeEvent.isComposing && activeInvalid !== null) {
+        event.preventDefault()
+        input.revert()
+        setInvalidDraft(null)
+        return
+      }
+      input.inputProps.onKeyDown(event)
+    },
+    [input, activeInvalid],
+  )
+
+  return {
+    valid,
+    inputProps: {
+      ...input.inputProps,
+      onKeyDown,
+    },
+  }
+}
+
 export function AdvancedTab({
-  draft,
+  settings,
   disabled,
-  onChange,
+  api,
+  active,
   t,
 }: {
-  draft: AdvancedSettingsDraft
+  settings: OptimisticSettingsState<AntigravitySettingsValues>
   disabled: boolean
-  onChange: (next: AdvancedSettingsDraft) => void
+  api?: AntigravityClientApi
+  active?: boolean
   t: TranslateFn
 }) {
-  const idleValid = parseBoundedInt(draft.idleRecycleMs, 0, 3_600_000) !== undefined
-  const graceValid = parseBoundedInt(draft.cancelGraceMs, 0, 60_000) !== undefined
+  const proxyInput = useCommittedInput({
+    value: settings.value.proxyUrl,
+    trim: true,
+    onCommit: (next) => {
+      void settings.setField('proxyUrl', next)
+    },
+  })
+
+  const cliPathInput = useCommittedInput({
+    value: settings.value.agyCliPath,
+    trim: true,
+    onCommit: (next) => {
+      void settings.setField('agyCliPath', next)
+    },
+  })
+
+  const idleInput = useBoundedIntInput(settings.value.idleRecycleMs, 0, 3_600_000, (next) => {
+    void settings.setField('idleRecycleMs', next)
+  })
+
+  const graceInput = useBoundedIntInput(settings.value.cancelGraceMs, 0, 60_000, (next) => {
+    void settings.setField('cancelGraceMs', next)
+  })
+
+  const [storage, setStorage] = React.useState<StorageStatsResult | null>(null)
+  const [storageBusy, setStorageBusy] = React.useState<'idle' | 'loading' | StorageMaintenanceAction>('idle')
+  const [cleanTarget, setCleanTarget] = React.useState<string | null>(null)
+  const storageReqRef = React.useRef(0)
+  const confirmedTarget = React.useRef<string | null>(null)
+
+  // Не переносим подтверждение на другой профиль и не принимаем запоздавший ответ старого запроса.
+  const requestStorage = React.useCallback(
+    async (action?: StorageMaintenanceAction, expectedAccountId?: string) => {
+      if (!api || (action && (!expectedAccountId || expectedAccountId !== confirmedTarget.current))) return
+      const reqId = ++storageReqRef.current
+      confirmedTarget.current = null
+      setCleanTarget(null)
+      if (!action) setStorage(null)
+      setStorageBusy(action ?? 'loading')
+      try {
+        let next =
+          action && expectedAccountId
+            ? await api.maintainStorage(action, expectedAccountId)
+            : await api.getStorageStats()
+        if (reqId !== storageReqRef.current) return
+        if (next.status === 'ok' && next.accountId && !next.alias?.trim()) {
+          const { accounts, activeAccountId } = await api.listAccounts()
+          if (reqId !== storageReqRef.current) return
+          const row = accounts.find(({ id }) => id === next.accountId && id === activeAccountId)
+          next = { ...next, alias: row?.alias }
+        }
+        if (next.status === 'ok' && next.accountId?.trim() && next.alias?.trim()) {
+          confirmedTarget.current = next.accountId
+        }
+        setStorage(next)
+      } catch (error) {
+        if (reqId === storageReqRef.current) {
+          setStorage({
+            status: 'error',
+            count: 0,
+            totalSize: '0 B',
+            message: errorMessage(error),
+          })
+        }
+      } finally {
+        if (reqId === storageReqRef.current) setStorageBusy('idle')
+      }
+    },
+    [api],
+  )
+
+  React.useEffect(() => {
+    if (!api || !active) return
+    const reload = () => void requestStorage()
+    reload()
+    const offAccount = api.subscribeAccountChanged(reload)
+    const offReconnect = api.subscribeStreamReconnected(reload)
+    return () => {
+      storageReqRef.current += 1
+      confirmedTarget.current = null
+      offAccount()
+      offReconnect()
+    }
+  }, [active, api, requestStorage])
+
+  const storageTarget =
+    storage?.status === 'ok' && storage.accountId?.trim() && storage.alias?.trim()
+      ? { id: storage.accountId, name: displayAccountAlias(storage.alias, t) }
+      : null
+  const canMaintain = active && !disabled && storageBusy === 'idle' && Boolean(storageTarget)
 
   return (
-    <div style={{ display: 'grid', gap: '12px' }}>
-      <span className="dpui-muted">{t('advanced.hint')}</span>
-
-      <Field
-        label={t('advanced.acpBackend.label')}
-        description={t(`advanced.acpBackend.desc.${draft.acpBackend}`)}
-      >
-        <SegmentedControl<AcpBackendDraft>
-          ariaLabel={t('advanced.acpBackend.label')}
-          value={draft.acpBackend}
-          onChange={(acpBackend) => onChange({ ...draft, acpBackend })}
-          options={[
-            { value: 'auto', label: t('advanced.acpBackend.auto'), disabled },
-            { value: 'standalone', label: t('advanced.acpBackend.standalone'), disabled },
-            { value: 'cli', label: t('advanced.acpBackend.cli'), disabled },
-          ]}
-        />
-      </Field>
-
-      <Field label={t('advanced.proxyUrl.label')} description={t('advanced.proxyUrl.desc')}>
-        <TextInput
-          type="text"
+    <Stack gap="16px">
+      <SettingsGroup title={t('advanced.group.connection')}>
+        <SettingsRow
+          title={t('advanced.proxyUrl.label')}
+          controlWidth="wide"
           disabled={disabled}
-          placeholder={t('advanced.proxyUrl.placeholder')}
-          value={draft.proxyUrl}
-          onChange={(e) => onChange({ ...draft, proxyUrl: e.target.value })}
+          busy={settings.isPending('proxyUrl')}
+          error={formatRowError(settings.errorOf('proxyUrl'))}
+          onRetry={() => {
+            void settings.retry('proxyUrl')
+          }}
+          control={
+            <TextInput
+              type="text"
+              aria-label={t('advanced.proxyUrl.label')}
+              disabled={disabled}
+              placeholder={t('advanced.proxyUrl.placeholder')}
+              {...proxyInput.inputProps}
+            />
+          }
         />
-      </Field>
-
-      <Field label={t('advanced.agentMode.label')} description={t('advanced.agentMode.desc')}>
-        <TextInput
-          type="text"
+        <SettingsRow
+          title={t('advanced.agyCliPath.label')}
+          controlWidth="wide"
           disabled={disabled}
-          placeholder={t('advanced.agentMode.placeholder')}
-          value={draft.agentMode}
-          onChange={(e) => onChange({ ...draft, agentMode: e.target.value })}
+          busy={settings.isPending('agyCliPath')}
+          error={formatRowError(settings.errorOf('agyCliPath'))}
+          onRetry={() => {
+            void settings.retry('agyCliPath')
+          }}
+          control={
+            <TextInput
+              type="text"
+              aria-label={t('advanced.agyCliPath.label')}
+              disabled={disabled}
+              placeholder={t('advanced.agyCliPath.placeholder')}
+              {...cliPathInput.inputProps}
+            />
+          }
         />
-      </Field>
+      </SettingsGroup>
 
-      <Field label={t('advanced.agyCliPath.label')}>
-        <TextInput
-          type="text"
+      <SettingsGroup title={t('advanced.group.behavior')}>
+        <SettingsRow
+          title={t('advanced.resumeSessions.label')}
           disabled={disabled}
-          placeholder={t('advanced.agyCliPath.placeholder')}
-          value={draft.agyCliPath}
-          onChange={(e) => onChange({ ...draft, agyCliPath: e.target.value })}
+          busy={settings.isPending('resumeSessions')}
+          error={formatRowError(settings.errorOf('resumeSessions'))}
+          onRetry={() => {
+            void settings.retry('resumeSessions')
+          }}
+          control={
+            <Switch
+              aria-label={t('advanced.resumeSessions.label')}
+              checked={settings.value.resumeSessions}
+              disabled={disabled}
+              onChange={(checked) => {
+                void settings.setField('resumeSessions', checked)
+              }}
+            />
+          }
         />
-      </Field>
-
-      <SwitchRow
-        label={t('advanced.resumeSessions.label')}
-        description={t('advanced.resumeSessions.desc')}
-        checked={draft.resumeSessions}
-        disabled={disabled}
-        onChange={(checked) => onChange({ ...draft, resumeSessions: checked })}
-      />
-
-      <SwitchRow
-        label={t('advanced.autoSwitchAccountOnQuota.label')}
-        description={t('advanced.autoSwitchAccountOnQuota.desc')}
-        checked={draft.autoSwitchAccountOnQuota}
-        disabled={disabled}
-        onChange={(checked) => onChange({ ...draft, autoSwitchAccountOnQuota: checked })}
-      />
-
-      <Field
-        label={t('advanced.quotaPillPlacement.label')}
-        description={t(`advanced.quotaPillPlacement.desc.${draft.quotaPillPlacement}`)}
-      >
-        <SegmentedControl<QuotaPillPlacement>
-          ariaLabel={t('advanced.quotaPillPlacement.label')}
-          value={draft.quotaPillPlacement}
-          onChange={(quotaPillPlacement) => onChange({ ...draft, quotaPillPlacement })}
-          options={[
-            { value: 'input-right', label: t('advanced.quotaPillPlacement.input-right'), disabled },
-            { value: 'composer-dock', label: t('advanced.quotaPillPlacement.composer-dock'), disabled },
-          ]}
+        <SettingsRow
+          title={t('advanced.autoSwitchAccountOnQuota.label')}
+          description={t('advanced.autoSwitchAccountOnQuota.desc')}
+          disabled={disabled}
+          busy={settings.isPending('autoSwitchAccountOnQuota')}
+          error={formatRowError(settings.errorOf('autoSwitchAccountOnQuota'))}
+          onRetry={() => void settings.retry('autoSwitchAccountOnQuota')}
+          control={
+            <Switch
+              aria-label={t('advanced.autoSwitchAccountOnQuota.label')}
+              checked={settings.value.autoSwitchAccountOnQuota}
+              disabled={disabled}
+              onChange={(checked) => void settings.setField('autoSwitchAccountOnQuota', checked)}
+            />
+          }
         />
-      </Field>
-
-      <Field
-        label={t('advanced.quotaPillStyle.label')}
-        description={t(`advanced.quotaPillStyle.desc.${draft.quotaPillStyle}`)}
-      >
-        <SegmentedControl<QuotaPillStyle>
-          ariaLabel={t('advanced.quotaPillStyle.label')}
-          value={draft.quotaPillStyle}
-          onChange={(quotaPillStyle) => onChange({ ...draft, quotaPillStyle })}
-          options={[
-            { value: 'bars', label: t('advanced.quotaPillStyle.bars'), disabled },
-            { value: 'inline', label: t('advanced.quotaPillStyle.inline'), disabled },
-            { value: 'compact', label: t('advanced.quotaPillStyle.compact'), disabled },
-          ]}
+        <SettingsRow
+          title={t('advanced.showComposerQuota.label')}
+          description={t('advanced.showComposerQuota.desc')}
+          disabled={disabled}
+          busy={settings.isPending('showComposerQuota')}
+          error={formatRowError(settings.errorOf('showComposerQuota'))}
+          onRetry={() => {
+            void settings.retry('showComposerQuota')
+          }}
+          control={
+            <Switch
+              aria-label={t('advanced.showComposerQuota.label')}
+              checked={settings.value.showComposerQuota}
+              disabled={disabled}
+              onChange={(checked) => {
+                void settings.setField('showComposerQuota', checked)
+              }}
+            />
+          }
         />
-      </Field>
+        <style>{`
+          .antigravity-pill-options { max-width: 100%; flex-wrap: wrap; }
+          .antigravity-pill-options [role="radio"] { min-height: 44px; overflow-wrap: anywhere; }
+        `}</style>
+        <SettingsRow
+          title={t('advanced.quotaPillPlacement.label')}
+          description={t(`advanced.quotaPillPlacement.desc.${settings.value.quotaPillPlacement}`)}
+          controlWidth="wide"
+          disabled={disabled}
+          busy={settings.isPending('quotaPillPlacement')}
+          error={formatRowError(settings.errorOf('quotaPillPlacement'))}
+          onRetry={() => void settings.retry('quotaPillPlacement')}
+          control={
+            <SegmentedControl
+              className="antigravity-pill-options"
+              ariaLabel={t('advanced.quotaPillPlacement.label')}
+              value={settings.value.quotaPillPlacement}
+              disabled={disabled}
+              options={QUOTA_PILL_PLACEMENTS.map((value) => ({
+                value,
+                label: t(`advanced.quotaPillPlacement.${value}`),
+              }))}
+              onChange={(value) => void settings.setField('quotaPillPlacement', value)}
+            />
+          }
+        />
+        <SettingsRow
+          title={t('advanced.quotaPillStyle.label')}
+          description={t(`advanced.quotaPillStyle.desc.${settings.value.quotaPillStyle}`)}
+          controlWidth="wide"
+          disabled={disabled}
+          busy={settings.isPending('quotaPillStyle')}
+          error={formatRowError(settings.errorOf('quotaPillStyle'))}
+          onRetry={() => void settings.retry('quotaPillStyle')}
+          control={
+            <SegmentedControl
+              className="antigravity-pill-options"
+              ariaLabel={t('advanced.quotaPillStyle.label')}
+              value={settings.value.quotaPillStyle}
+              disabled={disabled}
+              options={QUOTA_PILL_STYLES.map((value) => ({ value, label: t(`advanced.quotaPillStyle.${value}`) }))}
+              onChange={(value) => void settings.setField('quotaPillStyle', value)}
+            />
+          }
+        />
+        <SettingsRow
+          title={t('advanced.enableNativeImageGeneration.label')}
+          disabled={disabled}
+          busy={settings.isPending('enableNativeImageGeneration')}
+          error={formatRowError(settings.errorOf('enableNativeImageGeneration'))}
+          onRetry={() => {
+            void settings.retry('enableNativeImageGeneration')
+          }}
+          control={
+            <Switch
+              aria-label={t('advanced.enableNativeImageGeneration.label')}
+              checked={settings.value.enableNativeImageGeneration}
+              disabled={disabled}
+              onChange={(checked) => {
+                void settings.setField('enableNativeImageGeneration', checked)
+              }}
+            />
+          }
+        />
+      </SettingsGroup>
 
-      <div className="dpui-grid-2">
-        <Field
-          label={t('advanced.idleRecycleMs.label')}
-          description={t('advanced.idleRecycleMs.desc')}
-          error={!idleValid ? t('advanced.invalidRange') : undefined}
-        >
-          <TextInput
-            type="number"
-            min={0}
-            max={3_600_000}
-            step={60_000}
-            disabled={disabled}
-            aria-invalid={!idleValid}
-            value={draft.idleRecycleMs}
-            onChange={(e) => onChange({ ...draft, idleRecycleMs: e.target.value })}
-          />
-        </Field>
+      <SettingsGroup title={t('advanced.group.timeouts')}>
+        <SettingsRow
+          title={t('advanced.idleRecycleMs.label')}
+          note={!idleInput.valid ? t('advanced.invalidRange') : undefined}
+          noteTone="error"
+          disabled={disabled}
+          busy={settings.isPending('idleRecycleMs')}
+          error={formatRowError(settings.errorOf('idleRecycleMs'))}
+          onRetry={() => {
+            void settings.retry('idleRecycleMs')
+          }}
+          control={
+            <TextInput
+              type="number"
+              aria-label={t('advanced.idleRecycleMs.label')}
+              min={0}
+              max={3_600_000}
+              step={60_000}
+              disabled={disabled}
+              aria-invalid={!idleInput.valid}
+              {...idleInput.inputProps}
+            />
+          }
+        />
+        <SettingsRow
+          title={t('advanced.cancelGraceMs.label')}
+          note={!graceInput.valid ? t('advanced.invalidRange') : undefined}
+          noteTone="error"
+          disabled={disabled}
+          busy={settings.isPending('cancelGraceMs')}
+          error={formatRowError(settings.errorOf('cancelGraceMs'))}
+          onRetry={() => {
+            void settings.retry('cancelGraceMs')
+          }}
+          control={
+            <TextInput
+              type="number"
+              aria-label={t('advanced.cancelGraceMs.label')}
+              min={0}
+              max={60_000}
+              step={1_000}
+              disabled={disabled}
+              aria-invalid={!graceInput.valid}
+              {...graceInput.inputProps}
+            />
+          }
+        />
+      </SettingsGroup>
 
-        <Field
-          label={t('advanced.cancelGraceMs.label')}
-          description={t('advanced.cancelGraceMs.desc')}
-          error={!graceValid ? t('advanced.invalidRange') : undefined}
-        >
-          <TextInput
-            type="number"
-            min={0}
-            max={60_000}
-            step={1_000}
-            disabled={disabled}
-            aria-invalid={!graceValid}
-            value={draft.cancelGraceMs}
-            onChange={(e) => onChange({ ...draft, cancelGraceMs: e.target.value })}
-          />
-        </Field>
-      </div>
-    </div>
+      {api ? (
+        <SettingsGroup title={t('advanced.storage.title')}>
+          <Card>
+            <Stack gap="8px">
+              {storageBusy === 'loading' && !storage ? (
+                <Text size="xs" tone="muted">
+                  {t('advanced.storage.loading')}
+                </Text>
+              ) : storage?.status === 'error' ? (
+                storage.messageKey === 'rpc.storage.accountMissing' ? (
+                  <Text size="xs" tone="muted">
+                    {resolveLocalizedMessage(t, storage)}
+                  </Text>
+                ) : (
+                  <Notice kind="error">
+                    {resolveLocalizedMessage(t, storage) || t('advanced.storage.readFailed')}
+                  </Notice>
+                )
+              ) : storage ? (
+                <Stack gap="4px">
+                  {storageTarget ? (
+                    <strong style={{ overflowWrap: 'anywhere' }}>
+                      {t('advanced.storage.account', { name: storageTarget.name })}
+                    </strong>
+                  ) : (
+                    <Notice kind="warn">{t('advanced.storage.unconfirmed')}</Notice>
+                  )}
+                  <Text size="sm">
+                    {storage.backupsSize
+                      ? t('advanced.storage.summaryWithBackups', {
+                          count: storage.count,
+                          size: storage.totalSize,
+                          backups: storage.backupsSize,
+                        })
+                      : t('advanced.storage.summary', { count: storage.count, size: storage.totalSize })}
+                  </Text>
+                  {resolveLocalizedMessage(t, storage) ? (
+                    <Notice kind="ok">{resolveLocalizedMessage(t, storage)}</Notice>
+                  ) : null}
+                </Stack>
+              ) : null}
+              <Row gap="8px" wrap>
+                <ActionButton
+                  icon="refresh"
+                  label={t('advanced.storage.refresh')}
+                  loading={storageBusy === 'loading'}
+                  disabled={storageBusy !== 'idle'}
+                  onClick={() => {
+                    void requestStorage()
+                  }}
+                />
+                <Button
+                  loading={storageBusy === 'compact'}
+                  disabled={!canMaintain}
+                  onClick={() => {
+                    if (canMaintain) void requestStorage('compact', storageTarget?.id)
+                  }}
+                >
+                  {storageBusy === 'compact' ? t('advanced.storage.compacting') : t('advanced.storage.compact')}
+                </Button>
+                <Button
+                  variant="danger"
+                  disabled={!canMaintain}
+                  loading={storageBusy === 'clean-old'}
+                  onClick={() => {
+                    if (canMaintain && storageTarget) setCleanTarget(storageTarget.id)
+                  }}
+                >
+                  {storageBusy === 'clean-old' ? t('advanced.storage.cleaning') : t('advanced.storage.cleanOld')}
+                </Button>
+              </Row>
+              {canMaintain && storageTarget && cleanTarget === storageTarget.id ? (
+                <ConfirmAction
+                  title={t('advanced.storage.cleanTitle', { name: storageTarget.name })}
+                  message={t('advanced.storage.cleanWarning')}
+                  cancelLabel={t('accounts.importRtCancel')}
+                  confirmLabel={t('advanced.storage.confirmCleanOld')}
+                  onCancel={() => setCleanTarget(null)}
+                  onConfirm={() => void requestStorage('clean-old', cleanTarget)}
+                />
+              ) : null}
+            </Stack>
+          </Card>
+        </SettingsGroup>
+      ) : null}
+    </Stack>
   )
 }

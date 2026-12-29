@@ -1,63 +1,127 @@
 /**
  * 诊断文本脱敏（纯函数，无 IO）。
  *
- * 为什么需要：官方 `agy_acp_server` 会把**完整的 Google OAuth 授权 URL** 打到
- * stderr，其中含 `state`、`code_challenge`、`code_verifier` 等本次登录流程的
- * 一次性凭据片段。宿主 `subprocess` 以 collect 模式收 stderr，而插件此前把
- * stderr 尾部直接拼进 `LlmError.message`，再经 `normalizeLlmFailure` 进入
- * finish chunk —— 于是授权 URL 会出现在用户界面、agent 日志与任何下游日志里。
+ * 为什么需要：官方 `agy` CLI / ACP 进程可能把完整的 Google OAuth 授权 URL、
+ * 凭据头或令牌片段打印到 stderr / 错误文本中（含 `state`、`code_challenge`、
+ * `code_verifier`、`code`、Bearer/Basic/OTel 令牌等）。宿主收集 stderr 后会拼接进
+ * 错误消息并进入日志与 UI，因此需要在截断与输出前先做结构化脱敏。
  *
  * 策略：只做**结构化、可证明**的替换，不做关键词猜测：
- * 1. URL userinfo（`scheme://user:pass@host`）→ `scheme://***@`；
- * 2. URL query 中命中敏感键名的参数值 → `***`；
- * 3. 形如 `code_challenge=…` / `state=…` 的裸键值对（不在 URL 里的）→ `***`；
- * 4. `Bearer <token>` 形态的凭据头（额度取数等错误文本可能携带）→ `Bearer ***`。
+ * 1. URL userinfo（`scheme://user:pass@host`，兼容密码含 `@`）→ `scheme://***@`；
+ * 2. JSON/Python 字典形式的敏感字段 → `"***"`；
+ * 3. URL query 中命中敏感键名的参数值（含 `&amp;` 与 `\u0026` 转义）→ `***`；
+ * 4. `Bearer <token>` / `Basic <token>` 形态的凭据头 → `Bearer ***` / `Basic ***`；
+ * 5. 不在 URL 里的敏感裸键值对（不含 `code`，避免误伤 `exit code: 1` / `code=EPERM`）→ `***`；
+ * 6. 裸高熵凭据字面量（Google `ya29.*`、`1//*`、`AIza*` 与三段式 JWT）→ `***`。
  *
- * 刻意不做：不删除整行（会丢掉「凭据缺失或无效，需要浏览器登录」这类真正有用
- * 的诊断信息）；不猜测未列入的键名（如泛化的 `key` 极易误伤正常日志），宁可漏脱敏
- * 也不误伤正常文案。
+ * 刻意不做：不删除整行（保留诊断上下文）；不猜测泛化键名（如 `key`）或裸 `code`，
+ * 避免误伤正常错误日志。
  */
 
-/** query 中一律打码的键（小写比较）。 */
-const SENSITIVE_QUERY_KEYS = new Set([
-  'access_token',
-  'api_key',
-  'apikey',
-  'client_secret',
-  'code',
+/** URL query 中一律打码的键（小写比较；按长度降序拼接以保证长键优先匹配）。 */
+const SENSITIVE_QUERY_KEYS = [
+  'x-agy-otel-token',
   'code_challenge',
   'code_verifier',
+  'client_secret',
+  'refresh_token',
+  'access_token',
+  'clientSecret',
+  'refreshToken',
+  'accessToken',
+  'csrf_token',
   'id_token',
   'password',
-  'refresh_token',
+  'idToken',
+  'api_key',
+  'apikey',
   'secret',
   'state',
   'token',
-])
+  'code',
+] as const
 
-/** URL 里的 userinfo：`scheme://user:pass@host` → `scheme://***@host`。 */
-const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi
+/**
+ * 键值对与 JSON/Header 字段中一律打码的键：
+ * - 刻意排除 `code`（避免把 `exit code: 1`、`code=EPERM`、`{"code":"ENOENT"}` 误打码）；
+ * - 新增 camelCase 令牌键与敏感 HTTP header（`authorization` / `cookie` / `set-cookie` / `x-agy-otel-token` / `csrf_token`）。
+ */
+const SENSITIVE_PAIR_KEYS = [
+  'proxy-authorization',
+  'x-agy-otel-token',
+  'code_challenge',
+  'code_verifier',
+  'authorization',
+  'client_secret',
+  'refresh_token',
+  'access_token',
+  'clientSecret',
+  'refreshToken',
+  'accessToken',
+  'set-cookie',
+  'csrf_token',
+  'id_token',
+  'password',
+  'idToken',
+  'api_key',
+  'apikey',
+  'cookie',
+  'secret',
+  'state',
+  'token',
+] as const
 
-/** 单个 query 参数：`name=value`，name 需命中敏感键表（值可含 URL 编码字符）。 */
+function escapeKeyPattern(keys: readonly string[]): string {
+  return [...keys]
+    .sort((a, b) => b.length - a.length)
+    .map((key) => key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|')
+}
+
+const QUERY_KEYS_PATTERN = escapeKeyPattern(SENSITIVE_QUERY_KEYS)
+const PAIR_KEYS_PATTERN = escapeKeyPattern(SENSITIVE_PAIR_KEYS)
+
+/** URL 里的 userinfo：`scheme://user:p@ss@host` → `scheme://***@host`（贪婪匹配至 authority 内最后一个 `@`）。 */
+const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^/\s?#"'<>]+@/gi
+
+/** 单个 query 参数：`name=value`，兼容 `?`/`&`/`;`/`&amp;`/`\u0026` 分隔符。 */
 const SENSITIVE_QUERY_PARAM = new RegExp(
-  `([?&;](?:${[...SENSITIVE_QUERY_KEYS].join('|')})=)([^&#\\s"']*)`,
+  `((?:&amp;|[?&;]|\\\\u0026)(?:${QUERY_KEYS_PATTERN})=)((?:(?!\\\\u0026)[^&#\\s"'])*)`,
   'gi',
 )
 
-/** 不在 URL 里的裸键值对，例如日志里的 `code_challenge: XXX` 或 `state=YYY` 片段。 */
+/**
+ * 不在 URL 里的裸键值对，例如 `code_challenge: XXX`、`state=YYY`、`x-agy-otel-token: ZZZ`。
+ * 跳过值以 `Bearer ` / `Basic ` 开头的认证头（已由 BEARER_TOKEN / BASIC_TOKEN 保留 scheme 并打码密文）。
+ */
 const BARE_SENSITIVE_PAIR = new RegExp(
-  `\\b(${[...SENSITIVE_QUERY_KEYS].join('|')})(\\s*[:=]\\s*)("[^"]*"|'[^']*'|[^\\s,;&)"']+)`,
+  `(?<![A-Za-z0-9_-])(${PAIR_KEYS_PATTERN})(\\s*[:=]\\s*)(?!(?:Bearer|Basic)\\s)("[^"]*"|'[^']*'|(?!(?:\\\\u0026))(?:(?!\\\\u0026)[^\\s,;&)"'])+)`,
   'gi',
 )
 
 /** JSON/Python 字典形式的敏感字段；保留键与引号，兼容转义字符。 */
 const QUOTED_SENSITIVE_PAIR = new RegExp(
-  `(["'](?:${[...SENSITIVE_QUERY_KEYS].join('|')})["']\\s*:\\s*)("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s,}\\]]+)`,
+  `(["'](?:${PAIR_KEYS_PATTERN})["']\\s*:\\s*)("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s,}\\]]+)`,
   'gi',
 )
 
 /** `Authorization: Bearer <token>` / `Bearer <token>` 形态的凭据值。 */
 const BEARER_TOKEN = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi
+
+/** `Proxy-Authorization: Basic <base64>` / `Authorization: Basic <base64>` 形态的凭据值。 */
+const BASIC_TOKEN = /\b(Basic\s+)[A-Za-z0-9+/=]{8,}/gi
+
+/** 裸 Google OAuth access token（`ya29.*`）。 */
+const GOOGLE_ACCESS_TOKEN = /\bya29\.[A-Za-z0-9._-]+/g
+
+/** 裸 Google OAuth refresh token（`1//*`）。 */
+const GOOGLE_REFRESH_TOKEN = /(?<![A-Za-z0-9_-])1\/\/[A-Za-z0-9._-]+/g
+
+/** 裸 Google API key（`AIza*`）。 */
+const GOOGLE_API_KEY = /\bAIza[0-9A-Za-z_-]{20,}/g
+
+/** 裸三段式 JWT（`eyJ*.eyJ*.*`）。 */
+const JWT_TOKEN = /\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g
 
 /** 打码占位符；刻意不可反推原值。 */
 const MASK = '***'
@@ -69,24 +133,11 @@ export function redactSensitiveText(text: string | undefined | null): string {
     .replace(URL_USERINFO, `$1${MASK}@`)
     .replace(QUOTED_SENSITIVE_PAIR, `$1"${MASK}"`)
     .replace(SENSITIVE_QUERY_PARAM, `$1${MASK}`)
-    .replace(BARE_SENSITIVE_PAIR, `$1$2${MASK}`)
     .replace(BEARER_TOKEN, `$1${MASK}`)
-}
-
-/**
- * 把「等了很久还没拿到登录结果」翻译成人能行动的提示。
- *
- * 官方 stderr 在等待授权时的关键行是 `Launching browser login flow...`；其余部分
- * 对用户无意义且含凭据片段，因此只回传这一行加固定指引。
- */
-export function describeAuthWait(text: string | undefined | null): string | undefined {
-  const body = text ?? ''
-  if (!/launching browser login flow/i.test(body)) return undefined
-  return 'Официальный процесс открыл страницу входа Google. Завершите авторизацию в браузере — после этого запрос продолжится автоматически.'
-}
-
-// Распознаёт переход ACP-сервера во встроенный интерактивный OAuth-поток по выводу stderr.
-export function isInteractiveAuthStderr(text: string | undefined | null): boolean {
-  if (!text) return false
-  return /(?:Open the following link to authenticate the ACP server:\s*https?:\/\/|Credentials missing or invalid\.\s*Launching browser login flow)/i.test(text)
+    .replace(BASIC_TOKEN, `$1${MASK}`)
+    .replace(BARE_SENSITIVE_PAIR, `$1$2${MASK}`)
+    .replace(GOOGLE_ACCESS_TOKEN, MASK)
+    .replace(GOOGLE_REFRESH_TOKEN, MASK)
+    .replace(GOOGLE_API_KEY, MASK)
+    .replace(JWT_TOKEN, MASK)
 }

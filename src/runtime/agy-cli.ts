@@ -1,30 +1,55 @@
-import { homedir } from 'node:os'
-import { posix, win32 } from 'node:path'
+/**
+ * 官方 `agy` CLI 的只读取数与维护通道兼容汇总出口（thin barrel）。
+ *
+ * 具体实现已按职责拆分至：
+ * - `./cli-runner.ts`：子进程执行器与结构化 `AgyCliError`
+ * - `./account-refusal.ts`：Google 账号拒绝分类与验证链接白名单
+ * - `./agy-usage.ts`：`usage --json` 与 `models` 查询解析
+ * - `./agy-conversations.ts`：`conversations` 存储统计、分块清理与维护
+ * - `./binary.ts`：`agyCliCandidates` 二进制候选路径解析
+ * - `../shared/model-families.ts`：`parseAgyModels` / `foldCliModelFamilies`
+ */
 
-// Только поиск пути: обнаружение установленного CLI не требует запуска или входа.
-export function agyCliCandidates(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-  home: string = homedir(),
-  explicitPath?: string,
-  platform: NodeJS.Platform = process.platform,
-): readonly string[] {
-  const override = explicitPath?.trim() || env.AGY_CLI_BIN?.trim()
-  if (override) return [override]
-  const paths = platform === 'win32' ? win32 : posix
-  const executable = platform === 'win32' ? 'agy.exe' : 'agy'
-  const searchPath = Object.entries(env).find(([key]) =>
-    platform === 'win32' ? key.toLowerCase() === 'path' : key === 'PATH',
-  )?.[1]
-  const fromPath = (searchPath ?? '').split(paths.delimiter)
-    .map((entry) => entry.trim().replace(/^"(.*)"$/, '$1'))
-    .filter((entry) => paths.isAbsolute(entry))
-    .map((entry) => paths.join(entry, executable))
-  const localAppData = env.LOCALAPPDATA?.trim()
-  const defaults = platform === 'win32'
-    ? [
-        ...(localAppData ? [win32.join(localAppData, 'agy', 'bin', 'agy.exe')] : []),
-        win32.join(home, 'AppData', 'Local', 'agy', 'bin', 'agy.exe'),
-      ]
-    : [posix.join(home, '.local', 'bin', 'agy'), posix.join(home, 'bin', 'agy')]
-  return [...new Set([...fromPath, ...defaults])]
-}
+export {
+  type CliModelEntry,
+  foldCliModelFamilies,
+  parseAgyModels,
+} from '../shared/model-families.js'
+
+export {
+  type AgyAccountRefusal,
+  classifyAgyAccountRefusal,
+  extractVerificationUrl,
+  refusalToQuotaError,
+} from './account-refusal.js'
+export {
+  CLEAN_CONVERSATION_IDS_CHUNK_SIZE,
+  type ConversationsMaintenanceAction,
+  type ConversationsStorageSummary,
+  cleanAgyConversationIds,
+  createEphemeralConversationCleaner,
+  type EphemeralConversationCleaner,
+  fetchAgyConversationsSummary,
+  maintainAgyConversations,
+  parseAgyConversationsList,
+} from './agy-conversations.js'
+export {
+  type AgyUsageBucket,
+  type AgyUsageGroup,
+  type AgyUsageSnapshot,
+  fetchAgyModels,
+  fetchAgyUsage,
+  parseAgyUsage,
+  QUOTA_CACHE_MS,
+} from './agy-usage.js'
+export { agyCliCandidates } from './binary.js'
+export {
+  AGY_CLI_TIMEOUT_MS,
+  AgyCliError,
+  type AgyCliErrorCode,
+  CLI_AUTH_FAILURE_RE,
+  type CliRun,
+  type CliRunRequest,
+  type CliRunResult,
+  createSubprocessCliRun,
+} from './cli-runner.js'

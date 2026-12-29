@@ -2,35 +2,34 @@
  * 真实本机凭据与官方 `agy` 二进制测试辅助（绝不硬编码任何 token 或账号 ID）。
  *
  * 原则：
- * - 动态发现本机已安装的 `agy` CLI 与已有登录态（仅限插件管理的隔离账号目录）；
- * - 严格只读用户真实凭据与真实账号目录，绝不修改或删除用户的真实文件；
- * - Обычный прогон не обнаруживает рабочие аккаунты и не запускает официальный CLI.
- *   Для живого теста требуется явный AGY_REAL_ACP=1.
+ * Даже обнаружение карточек отключено без AGY_REAL_ACP=1. Для проверки протокола
+ * без генерации используется отдельный флаг, который не предоставляет доступ к карточкам.
  */
-import { spawn } from 'node:child_process'
+
 import type { ChildProcess } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
+import { CLI_TOKEN_SUBPATH, hasIsolatedStoreFile, resolveEffectiveAccountDir } from '../../src/accounts/isolation.js'
 import { resolveAccountsDir } from '../../src/accounts/paths.js'
 import { loadAccountsFile } from '../../src/accounts/store.js'
-import { ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME, CLI_TOKEN_SUBPATH } from '../../src/auth/token-store.js'
 import { agyCliCandidates } from '../../src/runtime/agy-cli.js'
-import { createLiveProxiedFetch, resolveHttpsProxy } from '../../src/runtime/proxy.js'
 import type { ManagedFetch } from '../../src/runtime/proxy.js'
+import { createLiveProxiedFetch, resolveHttpsProxy } from '../../src/runtime/proxy.js'
 
 export interface RealAccountProbe {
   id: string
   alias: string
   home: string
   dir: string
-  system: false
   hasCliToken: boolean
   hasAcpToken: boolean
 }
 
 export function findRealAgyBin(): string | undefined {
+  if (!REAL_TESTS_ENABLED && process.env.AGY_REQUIRE_LIVE_CONTRACT !== '1') return undefined
   const candidates = [
     process.env.AGY_ACP_BIN?.trim(),
     process.env.AGY_CLI_BIN?.trim(),
@@ -41,34 +40,32 @@ export function findRealAgyBin(): string | undefined {
 
 export function discoverRealAccounts(): RealAccountProbe[] {
   const accounts: RealAccountProbe[] = []
-  if (process.env.AGY_REAL_ACP !== '1') return accounts
+  if (!REAL_TESTS_ENABLED) return accounts
   try {
     const file = loadAccountsFile(resolveAccountsDir())
     for (const row of file.accounts) {
       if (!row.dir || !existsSync(row.dir)) continue
+      const dir = resolveEffectiveAccountDir(row.dir)
       accounts.push({
         id: row.id,
         alias: row.alias,
-        home: row.dir,
-        dir: row.dir,
-        system: false,
-        hasCliToken: existsSync(join(row.dir, ...CLI_TOKEN_SUBPATH)),
-        hasAcpToken: existsSync(join(row.dir, ...ACP_HOME_SUBPATH, ACP_TOKEN_FILENAME)),
+        home: dir,
+        dir,
+        hasCliToken: existsSync(join(dir, ...CLI_TOKEN_SUBPATH)),
+        hasAcpToken: hasIsolatedStoreFile(dir),
       })
     }
   } catch {
-    // Нет записей плагина — нет аккаунта для живых тестов.
+    // 无托管账号文件时返回空列表。
   }
   return accounts
 }
 
+export const REAL_TESTS_ENABLED = process.env.AGY_REAL_ACP === '1'
 export const REAL_AGY_BIN = findRealAgyBin()
 export const REAL_ACCOUNTS = discoverRealAccounts()
 export const REAL_READY_ACCOUNTS = REAL_ACCOUNTS.filter((a) => a.hasCliToken || a.hasAcpToken)
 export const REAL_CLI_TOKEN_ACCOUNTS = REAL_ACCOUNTS.filter((a) => a.hasCliToken)
-
-// Установка CLI или наличие профиля не означают согласия на живой тест.
-export const REAL_TESTS_ENABLED = process.env.AGY_REAL_ACP === '1'
 
 export function createRealProxiedFetch(): ManagedFetch {
   return createLiveProxiedFetch(() => resolveHttpsProxy(undefined))

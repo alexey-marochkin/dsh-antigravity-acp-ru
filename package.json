@@ -1,16 +1,19 @@
 {
   "name": "@devos-dsh/dsh-antigravity-acp-ru",
-  "version": "1.2.13",
-  "description": "Официальный агент Google Antigravity через ACP для DeepSeek Harness: сессии, модели и инструменты DSH. Русский интерфейс.",
+  "version": "3.0.3-devos.1",
+  "description": "Antigravity ACP для DeepSeek Harness: изолированные аккаунты, квоты и восстановление сессий. Русская редакция DevOS.",
   "displayName": "Antigravity ACP",
   "keywords": [
     "dsh",
+    "deepseek-harness",
     "dsh-plugin",
     "dsh-bundle",
     "antigravity",
     "acp",
     "agent-client-protocol",
+    "mcp",
     "gemini",
+    "claude",
     "model-provider"
   ],
   "repository": {
@@ -34,8 +37,8 @@
     "./cordis.patch.yml": "./cordis.patch.yml"
   },
   "engines": {
-    "node": ">=22.19",
-    "dsh": ">=0.0.0-0"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "^0.4.0-rc.1"
   },
   "dsh": {
     "bundle": {
@@ -46,6 +49,8 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-settings",
         "@deepseek-ai/dsh-client-ui-model-selection",
+        "@deepseek-ai/dsh-client-ui-theme",
+        "@deepseek-ai/dsh-client-ui-responsive",
         "@deepseek-ai/dsh-api-remotes"
       ]
     }
@@ -56,45 +61,80 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
+    "README.upstream.md",
+    "assets",
     "docs",
     "LICENSE"
   ],
   "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "lint": "biome check src tests scripts vitest.config.ts",
+    "lint:fix": "biome check --write src tests scripts vitest.config.ts",
+    "format": "biome format --write src tests scripts vitest.config.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
     "test": "vitest run",
-    "build": "tsc -p tsconfig.build.json && node scripts/build-client.mjs",
-    "check": "npm run typecheck && npm run build && npm run test"
+    "test:unit": "node scripts/run-with-env.mjs AGY_REAL_ACP=0 -- vitest run --exclude \"tests/real-*.test.ts\" --exclude \"tests/integration-real-agent.test.ts\"",
+    "test:fast": "npm run test:unit",
+    "test:real": "node scripts/run-with-env.mjs AGY_REAL_ACP=1 -- vitest run tests/real-session-core.test.ts",
+    "contract:sync": "node scripts/sync-agy-contract-fixtures.mjs",
+    "check:baseline": "node scripts/check-contract-baseline.mjs",
+    "check:contract": "npm run check:baseline && vitest run tests/contract-gate.test.ts tests/contract-live.test.ts",
+    "check:contract:live": "node scripts/run-with-env.mjs AGY_REQUIRE_LIVE_CONTRACT=1 -- vitest run tests/contract-live.test.ts",
+    "build": "npm run clean && tsc -p tsconfig.build.json && node scripts/build-client.mjs",
+    "check": "npm run check:baseline && npm run lint && npm run typecheck && npm run build && npm run test:unit",
+    "check:refactor": "node scripts/run-with-env.mjs AGY_CONTRACT_LOCK_BASE=HEAD -- npm run check",
+    "prepublishOnly": "node -e \"if (process.env.GITHUB_ACTIONS !== 'true') { console.error('Выпуск DevOS выполняется только через GitHub Actions.'); process.exit(1); }\""
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": ">=4.0.4 <5",
-    "@deepseek-ai/dsh-llm": ">=0.0.0-0",
-    "@deepseek-ai/dsh-subprocess": ">=0.0.0-0",
-    "@deepseek-ai/dsh-typert-protocol": ">=0.0.0-0"
+    "@deepseek-ai/cordis": "^4.3.0",
+    "@deepseek-ai/dsh-llm": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-subprocess": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-typert-protocol": "^0.4.0-rc.1"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "1.4.0",
-    "@cortexkit/antigravity-auth-core": "3.0.14",
-    "@deepseek-ai/schemastery": "^3.18.4",
-    "@modelcontextprotocol/sdk": "1.32.1",
-    "undici": "8.12.2"
+    "@deepseek-ai/schemastery": "^3.20.0",
+    "undici": "8.14.1"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.1",
-    "@deepseek-ai/dsh-attachment": "0.3.0-rc.5",
-    "@deepseek-ai/dsh-llm": "0.3.0-rc.5",
-    "@deepseek-ai/dsh-subprocess": "0.3.0-rc.5",
-    "@deepseek-ai/dsh-typert-protocol": "0.3.0-rc.5",
-    "@types/node": "^22.19.0",
-    "@types/react-test-renderer": "18.3.1",
-    "dsh-provider-ui": "^0.1.0",
-    "react": "18.3.1",
-    "react-test-renderer": "18.3.1",
+    "@agentclientprotocol/sdk": "2.16.1",
+    "@biomejs/biome": "^2.6.11",
+    "@deepseek-ai/cordis": "4.3.0",
+    "@deepseek-ai/cordis-plugin-loader": "1.3.0",
+    "@deepseek-ai/dsh-api-gateway": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-api-remotes": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-api-session-controller": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-api-settings-controller": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-attachment": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-locale": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-store": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-conversation": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-model-selection": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-plugin-manager": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-renderer": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-settings": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-client-ui-slots": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-compaction": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-llm": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-session": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-settings": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-subprocess": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-typert-protocol": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-typert-registry": "0.4.0-rc.1",
+    "@deepseek-ai/dsh-working-directory": "0.4.0-rc.1",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "@types/node": "^26.6.12",
+    "@types/react": "~19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@types/semver": "^7.8.0",
+    "dsh-provider-ui": "2.0.0",
+    "happy-dom": "^21.0.4",
+    "react": "19.3.1",
+    "react-dom": "^19.3.1",
     "rolldown": "^1.2.14",
-    "typescript": "^5.9.3",
+    "semver": "^7.8.6",
+    "typescript": "^7.1.2",
     "vitest": "^5.0.4"
   },
   "license": "MIT",
-  "publishConfig": {
-    "access": "public"
-  }
+  "publishConfig": { "access": "public" }
 }

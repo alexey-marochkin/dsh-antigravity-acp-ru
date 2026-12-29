@@ -1,6 +1,6 @@
 /** 账号根目录与文件路径。 */
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
 /** 可用环境变量覆盖账号根目录（测试与多 profile 隔离）。 */
 export const ACCOUNTS_DIR_ENV = 'AGY_ACP_ACCOUNTS_DIR'
@@ -17,7 +17,7 @@ export function resolveAccountsDir(
   home: string = homedir(),
 ): string {
   const override = env[ACCOUNTS_DIR_ENV]?.trim()
-  return override ? override : join(home, '.antigravity-acp-accounts')
+  return override ? resolve(override) : join(home, '.antigravity-acp-accounts')
 }
 
 export const ACCOUNTS_FILE = 'accounts.json'

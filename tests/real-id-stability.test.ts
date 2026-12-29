@@ -10,13 +10,14 @@
  *
  * 用真实历史快照做纯计算验证（问题 2、3），再用真机跑一轮（问题 1）。
  */
-import { describe, expect, it } from 'vitest'
-import { readFileSync, readdirSync, existsSync } from 'node:fs'
-import { join } from 'node:path'
-import { homedir } from 'node:os'
+
 import { execFileSync } from 'node:child_process'
-import { createAssistantMessage, createToolResultMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { existsSync, readdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import type { GenerateOptions, RequestMessage, ToolCallBlock } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createToolResultMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { describe, expect, it } from 'vitest'
 import { messageValue, stableJson as stable } from '../src/session/session-reuse.js'
 
 const ENABLED = process.env.AGY_REAL_ACP === '1'
@@ -28,7 +29,11 @@ function readSessionMessages(): Array<{ id: string; kind?: string; form?: string
   for (const workspace of readdirSync(root)) {
     const wsDir = join(root, workspace)
     let sessions: string[]
-    try { sessions = readdirSync(wsDir) } catch { continue }
+    try {
+      sessions = readdirSync(wsDir)
+    } catch {
+      continue
+    }
     for (const session of sessions.slice(0, 6)) {
       const file = join(wsDir, session, 'session.v4.jsonl.zstd')
       if (!existsSync(file)) continue
@@ -36,12 +41,16 @@ function readSessionMessages(): Array<{ id: string; kind?: string; form?: string
         const jsonl = execFileSync('zstd', ['-dc', file], { maxBuffer: 64 * 1024 * 1024 }).toString()
         for (const line of jsonl.split('\n')) {
           let event: { type?: string; data?: { id?: string; source?: { kind?: string; form?: string } } }
-          try { event = JSON.parse(line) } catch { continue }
+          try {
+            event = JSON.parse(line)
+          } catch {
+            continue
+          }
           if (event.type !== 'user/message') continue
           const id = event.data?.id
           if (typeof id === 'string') out.push({ id, kind: event.data?.source?.kind, form: event.data?.source?.form })
         }
-      } catch { continue }
+      } catch {}
     }
   }
   return out
@@ -54,7 +63,11 @@ function readSessionMessagesPerSession(): Array<Array<{ id: string; kind?: strin
   for (const workspace of readdirSync(root)) {
     const wsDir = join(root, workspace)
     let sessions: string[]
-    try { sessions = readdirSync(wsDir) } catch { continue }
+    try {
+      sessions = readdirSync(wsDir)
+    } catch {
+      continue
+    }
     for (const session of sessions.slice(0, 6)) {
       const file = join(wsDir, session, 'session.v4.jsonl.zstd')
       if (!existsSync(file)) continue
@@ -63,12 +76,18 @@ function readSessionMessagesPerSession(): Array<Array<{ id: string; kind?: strin
         const jsonl = execFileSync('zstd', ['-dc', file], { maxBuffer: 64 * 1024 * 1024 }).toString()
         for (const line of jsonl.split('\n')) {
           let event: { type?: string; data?: { id?: string; source?: { kind?: string; form?: string } } }
-          try { event = JSON.parse(line) } catch { continue }
+          try {
+            event = JSON.parse(line)
+          } catch {
+            continue
+          }
           if (event.type !== 'user/message') continue
           const id = event.data?.id
           if (typeof id === 'string') rows.push({ id, kind: event.data?.source?.kind, form: event.data?.source?.form })
         }
-      } catch { continue }
+      } catch {
+        continue
+      }
       grouped.push(rows)
     }
   }
@@ -104,12 +123,18 @@ describe.skipIf(!ENABLED)('message id 作为历史标识的可行性', () => {
   it('若指纹含 id：注入块插入中间不会破坏前缀判定', () => {
     const call: ToolCallBlock = { type: 'tool-call', id: ToolCallId('c1'), name: 'read', arguments: '{}' }
     const base: GenerateOptions = {
-      provider: 'p', model: 'm', system: 's',
+      provider: 'p',
+      model: 'm',
+      system: 's',
       messages: [createUserMessage({ content: [{ type: 'text', text: 'q' }], source: { kind: 'user' } })],
       tools: [{ name: 'read', description: 'R', parameters: { type: 'object' } }],
     }
     const assistant = createAssistantMessage({ content: [call], source: { provider: 'p', model: 'm' } })
-    const toolResult = createToolResultMessage({ callId: call.id, content: [{ type: 'text', text: 'r' }], isError: false })
+    const toolResult = createToolResultMessage({
+      callId: call.id,
+      content: [{ type: 'text', text: 'r' }],
+      isError: false,
+    })
 
     // 注入块在中间时，按 id 比较能看出「这是一条新消息」而不是「原消息被改」。
     const injected = createUserMessage({

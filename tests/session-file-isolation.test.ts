@@ -11,8 +11,14 @@ it('параллельные операции над разными ключам
   const a = 'synthetic-a::chat'
   const b = 'synthetic-b::chat'
   const seed: SessionMapEntry = {
-    sessionId: 'synthetic-a', cwd: '/fixture', sentCount: 1, sentHash: 'a'.repeat(64),
-    outputHash: 'b'.repeat(64), route: 'c'.repeat(64), routeVersion: 4, updatedAt: Date.now(),
+    sessionId: 'synthetic-a',
+    cwd: '/fixture',
+    sentCount: 1,
+    sentHash: 'a'.repeat(64),
+    outputHash: 'b'.repeat(64),
+    route: 'c'.repeat(64),
+    routeVersion: 4,
+    updatedAt: Date.now(),
   }
   try {
     left.set(a, seed)

@@ -1,31 +1,43 @@
 /**
- * 设置页「模型」标签：按动态推导的厂商/主前缀分组的模型显示/隐藏开关（读写 `hiddenModels`）。
+ * 设置页「模型」标签（`ModelList` + `Notice.action` + `EmptyState`）。
  */
-import React from 'react'
-import { ModelList } from 'dsh-provider-ui'
-import type { ModelListItem } from 'dsh-provider-ui'
-import { compareModelDisplayGroups, modelDisplayGroup } from '../../shared/model-groups.js'
-import type { ModelDisplayGroup } from '../../shared/model-groups.js'
-import type { ModelRowView } from '../../shared/rpc-contract.js'
-import { createStaticTranslator } from '../i18n.js'
-import type { TranslateFn } from '../i18n.js'
 
-const DEFAULT_T = createStaticTranslator('ru')
+import type { ModelItem } from 'dsh-provider-ui'
+import { Button, EmptyState, ModelList, Notice, Stack } from 'dsh-provider-ui'
+import { compareModelDisplayGroups, type ModelDisplayGroup, modelDisplayGroup } from '../../shared/model-groups.js'
+import type { ModelRowView } from '../../shared/rpc-contract.js'
+import { createStaticTranslator, type TranslateFn } from '../i18n.js'
+
+const DEFAULT_T = createStaticTranslator()
 
 export function ModelsTab({
   models,
   hiddenModels,
   disabled,
+  noAccount = false,
+  loading = false,
   refreshing,
+  saveError,
+  onRetrySave,
+  onDismissSaveError,
+  onGoToAccounts,
   onToggle,
+  onBatchToggle,
   onRefresh,
   t = DEFAULT_T,
 }: {
   models: readonly ModelRowView[]
   hiddenModels: readonly string[]
   disabled: boolean
+  noAccount?: boolean
+  loading?: boolean
   refreshing: boolean
-  onToggle: (id: string) => void
+  saveError?: string | null
+  onRetrySave?: () => void
+  onDismissSaveError?: () => void
+  onGoToAccounts?: () => void
+  onToggle: (id: string, enabled: boolean) => void
+  onBatchToggle?: (ids: readonly string[], enabled: boolean) => void
   onRefresh: () => void
   t?: TranslateFn
 }) {
@@ -41,44 +53,84 @@ export function ModelsTab({
   for (const row of rows) {
     const meta = modelDisplayGroup(row.id, otherName)
     const existing = grouped.get(meta.key)
-    if (existing) {
-      existing.rows.push(row)
-    } else {
-      grouped.set(meta.key, { meta, rows: [row] })
-    }
+    if (existing) existing.rows.push(row)
+    else grouped.set(meta.key, { meta, rows: [row] })
   }
 
   const orderedGroups = [...grouped.values()].sort((a, b) => compareModelDisplayGroups(a.meta, b.meta))
-
-  const items: ModelListItem[] = []
+  const items: ModelItem[] = []
+  const enabledIds = new Set<string>()
   for (const { meta, rows: groupRows } of orderedGroups) {
     for (const row of groupRows) {
+      const enabled = !hiddenSet.has(row.id)
+      if (enabled) enabledIds.add(row.id)
       items.push({
         id: row.id,
         name: row.name,
         group: meta.name,
-        enabled: !hiddenSet.has(row.id),
-        title: row.inCatalog ? row.id : `${row.id} · ${t('models.notInCatalog')}`,
-        meta: row.inCatalog ? [row.id] : [row.id, t('models.notInCatalog')],
+        tags: row.inCatalog ? undefined : [{ label: t('models.notInCatalog'), tone: 'warn' }],
+        disabled,
       })
     }
   }
 
-  const hiddenCount = rows.filter((row) => hiddenSet.has(row.id)).length
+  const allHidden = rows.length > 0 && enabledIds.size === 0
 
   return (
-    <ModelList
-      items={items}
-      disabled={disabled}
-      hint={t('models.hint')}
-      searchPlaceholder={t('models.search')}
-      emptyText={t('models.empty')}
-      onRefresh={onRefresh}
-      refreshing={refreshing}
-      refreshLabel={t('models.refresh')}
-      refreshingLabel={t('models.refreshing')}
-      onToggle={(id) => onToggle(id)}
-      warning={rows.length > 0 && hiddenCount === rows.length ? t('models.allHiddenWarn') : undefined}
-    />
+    <Stack gap="10px">
+      {saveError ? (
+        <Notice
+          kind="error"
+          dismissible={Boolean(onDismissSaveError)}
+          onDismiss={onDismissSaveError}
+          action={
+            onRetrySave ? (
+              <Button size="sm" onClick={onRetrySave}>
+                {t('ui.retry')}
+              </Button>
+            ) : undefined
+          }
+        >
+          {saveError}
+        </Notice>
+      ) : null}
+      {allHidden ? <Notice kind="warn">{t('models.allHiddenWarn')}</Notice> : null}
+      {noAccount && rows.length === 0 && !loading ? (
+        <EmptyState
+          surface="card"
+          align="start"
+          compact
+          title={t('models.noAccountTitle')}
+          description={t('models.noAccountDesc')}
+          action={
+            onGoToAccounts ? (
+              <Button variant="primary" size="sm" onClick={onGoToAccounts}>
+                {t('models.goToAccounts')}
+              </Button>
+            ) : undefined
+          }
+        />
+      ) : (
+        <ModelList
+          models={items}
+          enabledIds={enabledIds}
+          searchable={rows.length > 6}
+          searchPlaceholder={t('models.searchPlaceholder')}
+          showEnabledFilter={rows.length > 6 || hiddenModels.length > 0}
+          enabledOnlyLabel={t('ui.enabledOnly')}
+          collapsibleGroups
+          loading={loading}
+          onToggle={onToggle}
+          onBatchToggle={disabled ? undefined : onBatchToggle}
+          onRefresh={onRefresh}
+          refreshing={refreshing}
+          refreshLabel={t('models.refresh')}
+          refreshingLabel={t('models.refreshing')}
+          enableAllLabel={t('models.selectAll')}
+          disableAllLabel={t('models.selectNone')}
+          emptyState={<EmptyState surface="plain" compact title={t('models.empty')} />}
+        />
+      )}
+    </Stack>
   )
 }

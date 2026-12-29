@@ -9,57 +9,68 @@
  *   旧链路空闲后自动回收；同时为新账号立即冷启动独立进程；
  * - 负责 Windows Low 完整性诊断、凭据自动导入、进程异常回收与卸载清理闭环。
  */
-import { StringDecoder } from 'node:string_decoder'
-import type { ClientCapabilities } from '@agentclientprotocol/sdk'
+import { lstatSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { SubprocessHandle, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import { assertRefreshAllowed, AuthFailure } from '../auth/refresh-guard.js'
-import { ensureAcpCredentials } from '../auth/token-store.js'
-import { AgentLink, agentStreamFromSubprocess, AGY_CLIENT_INFO, AGY_LINK_ERROR, launchAcpAgent } from '../protocol/agent-link.js'
+import {
+  hasVerifiedIsolatedSignIn,
+  isolationArgsForAccount,
+  resolveEffectiveAccountDir,
+} from '../accounts/isolation.js'
+import { isContainedDir } from '../accounts/store.js'
+import type { ResolvedAccount } from '../accounts/types.js'
+import { AGY_ABORTED_CODE, withAbort } from '../core/abort.js'
 import type { AgentLinkHandlers } from '../protocol/agent-link.js'
-import { withAbort } from './abort.js'
-import { agyError } from './llm-error.js'
+import {
+  AGY_CLIENT_CAPABILITIES,
+  AGY_CLIENT_INFO,
+  AGY_LINK_ERROR,
+  AgentLink,
+  agentStreamFromSubprocess,
+  launchAcpAgent,
+} from '../protocol/agent-link.js'
+import type { AntigravityHostConfig } from '../settings.js'
+import type { RuntimeDirectory } from './binary.js'
 import {
   AGY_BINARY_ERROR,
-  AgyBinaryError,
   createRuntimeDirectory,
-  DEFAULT_ACP_SERVER_VERSION,
   ensureAgentBinary,
   releaseRuntimeDirectory,
   resolveAgentArgs,
 } from './binary.js'
-import type { RuntimeDirectory } from './binary.js'
-import { describeLowIntegrity, isLowIntegrityTarget } from './integrity.js'
+import { ensureManagedCustomAgent } from './custom-agent.js'
+import { describeLowIntegrity, isLowIntegrityTarget, runIcacls } from './integrity.js'
+import {
+  ensureIsolatedCliSettings,
+  readCliDirOverrides,
+  resolveManagedCliSettingsPaths,
+} from './isolated-cli-settings.js'
 import { ProxyConfigError, resolveProxy } from './proxy.js'
-import { isInteractiveAuthStderr, redactSensitiveText } from './redact.js'
-import type { AntigravityHostConfig } from '../settings.js'
-import type { ResolvedAccount } from '../accounts/types.js'
-import { resolveNativeCliHome } from '../accounts/credential-commit.js'
-import { isAgyCliExecutable } from './binary.js'
+import { redactSensitiveText } from './redact.js'
 
-/** 向官方 agent 声明的 client 能力：一律关闭，工具全走私有 MCP 桥回到 DSH。 */
-export const AGY_CLIENT_CAPABILITIES: ClientCapabilities = {
-  fs: { readTextFile: false, writeTextFile: false },
-  terminal: false,
-}
+export { AGY_CLIENT_CAPABILITIES }
 
 export interface AcpRuntimeLog {
   info(message: string): void
-  warn(message: string, error?: unknown): void
+  warn?(message: string, error?: unknown): void
 }
 
 export interface AcpRuntimeManagerOptions {
   subprocess: SubprocessRuntime
   readConfig: () => AntigravityHostConfig
   resolveAccount: () => ResolvedAccount | undefined
+  /** 插件缓存根目录（用于存放托管最小 CustomAgent 配置，绝不写入用户工作区）。 */
+  cacheDir?: string
+  /** 仅测试或显式关闭托管 CustomAgent 时设为 true。 */
+  disableManagedAgent?: boolean
+  /** 仅测试或显式关闭 CLI 设置隔离（`--cli_dir_name`）时设为 true。 */
+  disableIsolatedCliSettings?: boolean
   /** 判断指定链路是否仍有在途对话；切换账号时用于保护旧链路优雅排空。 */
   isLinkBusy?: (link: AgentLink) => boolean
-  fetchImpl?: typeof fetch
   log?: AcpRuntimeLog
   /** 仅测试覆写：检查 Windows Low 完整性。 */
   checkLowIntegrity?: (executable: string) => Promise<boolean>
-  /** 仅测试覆写：自定义凭据准备。 */
-  prepareCredentials?: typeof ensureAcpCredentials
 }
 
 interface ManagedRuntime {
@@ -68,38 +79,92 @@ interface ManagedRuntime {
   readonly directory: RuntimeDirectory
   readonly accountId: string
   readonly accountRevision: number
-  readonly nativeLogin: boolean
   readonly proxyKey: string
+  readonly nativeImageGen: boolean
 }
 
 interface InflightLaunch {
   readonly accountId: string
   readonly accountRevision: number
   readonly proxyKey: string
+  readonly nativeImageGen: boolean
   readonly abort: AbortController
   readonly promise: Promise<ManagedRuntime>
   waiters: number
+  settled: boolean
+  handedOff: boolean
 }
 
-// Стабильный код сообщает вызывающей стороне, нужен ли повтор, ручной вход или проверка файлов.
-function credentialError(kind: AuthFailure['kind'] = 'storage'): LlmError {
-  return agyError(new AuthFailure(kind).message, kind === 'invalid_grant' ? 'AGY_ACCOUNT_AUTH_REQUIRED'
-    : kind === 'transient' ? 'AGY_ACCOUNT_AUTH_TRANSIENT' : 'AGY_ACCOUNT_STORAGE')
+/**
+ * 一次性冷启动资源事务守卫：按确定性逆序管理 `abortListener` / `link` / `handle` / `directory`。
+ *
+ * - `commit()` 提交并解除启动取消监听，交出常驻进程所有权；
+ * - 任何未提交的失败/取消/卸载路径都通过 `rollback()` 幂等清理已分配资源。
+ */
+class LaunchTransaction {
+  directory: RuntimeDirectory | undefined
+  handle: SubprocessHandle | undefined
+  link: AgentLink | undefined
+  #abortSignal: AbortSignal | undefined
+  #abortListener: (() => void) | undefined
+  #committed = false
+  #rolledBack = false
+
+  bindAbort(signal: AbortSignal, listener: () => void): void {
+    this.unbindAbort()
+    this.#abortSignal = signal
+    this.#abortListener = listener
+    signal.addEventListener('abort', listener, { once: true })
+  }
+
+  unbindAbort(): void {
+    if (this.#abortSignal && this.#abortListener) {
+      this.#abortSignal.removeEventListener('abort', this.#abortListener)
+    }
+    this.#abortSignal = undefined
+    this.#abortListener = undefined
+  }
+
+  commit(): { readonly directory: RuntimeDirectory; readonly handle: SubprocessHandle; readonly link: AgentLink } {
+    if (!this.directory || !this.handle || !this.link) {
+      throw new Error('LaunchTransaction committed before all resources were acquired')
+    }
+    this.unbindAbort()
+    this.#committed = true
+    return { directory: this.directory, handle: this.handle, link: this.link }
+  }
+
+  async rollback(log?: AcpRuntimeLog): Promise<void> {
+    if (this.#committed || this.#rolledBack) return
+    this.#rolledBack = true
+    this.unbindAbort()
+    const handle = this.handle
+    const link = this.link
+    const directory = this.directory
+    handle?.terminate()
+    await link?.close().catch(() => undefined)
+    if (directory) {
+      const exited = !handle || (await handle.waitForExit(AbortSignal.timeout(5_000)).catch(() => false))
+      if (exited) {
+        await releaseRuntimeDirectory(directory).catch(() => undefined)
+      } else {
+        log?.warn?.('antigravity-acp: 冷启动回滚时子进程未在 5s 内退出，保留临时运行目录以避免句柄冲突')
+      }
+    }
+  }
 }
 
-export class AcpRuntimeManager {
+export class AcpRuntimeManager implements AsyncDisposable {
   #current: ManagedRuntime | undefined
   readonly #retired = new Map<AgentLink, ManagedRuntime>()
+  readonly #recycling = new Map<AgentLink, { readonly accountId: string; readonly promise: Promise<void> }>()
   readonly #inflights = new Set<InflightLaunch>()
   #disposed = false
+  #disposePromise: Promise<void> | undefined
   readonly #options: AcpRuntimeManagerOptions
 
   constructor(options: AcpRuntimeManagerOptions) {
     this.#options = options
-  }
-
-  get currentLink(): AgentLink | undefined {
-    return this.#current && !this.#current.link.closed ? this.#current.link : undefined
   }
 
   get retiredCount(): number {
@@ -108,39 +173,47 @@ export class AcpRuntimeManager {
 
   /** 获取当前账号对应的可用 `AgentLink`（按需冷启动，同账号并发调用汇聚到同一次启动）。 */
   async getLink(handlers: AgentLinkHandlers, signal?: AbortSignal): Promise<AgentLink> {
-    if (this.#disposed) throw agyError('Плагин Antigravity ACP выгружен', AGY_LINK_ERROR.LINK_CLOSED)
+    if (this.#disposed)
+      throw LlmError.fromFailure({ message: 'Плагин Antigravity ACP выгружен', code: AGY_LINK_ERROR.LINK_CLOSED })
     signal?.throwIfAborted()
 
+    // 账号同步由 adapter 在会话决策前完成。此处再次同步会让已捕获的 revision 与新链路错位。
     const account = this.#options.resolveAccount()
-    if (!account?.dir || account.system) throw agyError('Добавьте аккаунт в настройках Antigravity ACP.', 'AGY_ACCOUNT_REQUIRED')
-    // Квота могла обнаружить отказ, пока общий процесс чата оставался запущенным.
-    try { if (this.#current && !this.#current.nativeLogin && this.#current.accountId === account.id && this.#current.proxyKey === this.#currentProxyKey()) assertRefreshAllowed(account.dir, Date.now()) } catch (error) {
-      if (error instanceof AuthFailure) throw credentialError(error.kind)
-      throw error
+    if (!account?.dir) {
+      throw LlmError.fromFailure({
+        message: 'Войдите в аккаунт в разделе «Настройки → Antigravity ACP → Аккаунты».',
+        code: AGY_LINK_ERROR.LAUNCH_FAILED,
+      })
     }
     const proxyKey = this.#currentProxyKey()
+    const nativeImageGen = this.#currentNativeImageGen()
 
-    // 1. 当前链路与账号、代理均一致且存活：直接复用并补齐调用方回调。
+    // 1. 当前链路与账号、代理及托管工具配置均一致且存活：直接复用并补齐调用方回调。
     if (
-      this.#current
-      && !this.#current.link.closed
-      && this.#current.accountId === account.id
-      && this.#current.accountRevision === account.revision
-      && this.#current.proxyKey === proxyKey
+      this.#current &&
+      !this.#current.link.closed &&
+      this.#current.accountId === account.id &&
+      this.#current.accountRevision === account.revision &&
+      this.#current.proxyKey === proxyKey &&
+      this.#current.nativeImageGen === nativeImageGen
     ) {
       this.#current.link.setHandlers(handlers)
       return this.#current.link
     }
 
-    // 2. 已有同一 `(accountId, revision, proxyKey)` 的在途启动：共享等待，单方取消不误伤他人。
-    const existingInflight = this.#findInflight(account.id, account.revision, proxyKey)
+    // 2. 已有同一 `(accountId, revision, proxyKey, nativeImageGen)` 的在途启动：共享等待，单方取消不误伤他人。
+    const existingInflight = this.#findInflight(account.id, account.revision, proxyKey, nativeImageGen)
     if (existingInflight) {
       const managed = await this.#awaitInflight(existingInflight, signal)
+      if (this.#disposed) {
+        await this.#recycleManaged(managed).catch(() => undefined)
+        throw LlmError.fromFailure({ message: 'Плагин Antigravity ACP выгружен', code: AGY_LINK_ERROR.LINK_CLOSED })
+      }
       managed.link.setHandlers(handlers)
       return managed.link
     }
 
-    // 3. 若已有旧链路（已断连、属于旧账号或代理已变更）：先移入 retired（空闲立即回收，在途则等排空）。
+    // 3. 若已有旧链路（已断连、属于旧账号或运行配置已变更）：先移入 retired（空闲立即回收，在途则等排空）。
     if (this.#current) {
       this.#retireCurrent()
     }
@@ -151,44 +224,66 @@ export class AcpRuntimeManager {
       accountId: account.id,
       accountRevision: account.revision,
       proxyKey,
+      nativeImageGen,
       abort,
       waiters: 0,
+      settled: false,
+      handedOff: false,
       promise: Promise.resolve(undefined as unknown as ManagedRuntime),
     }
-    const promise = this.#launch(handlers, account, proxyKey, abort.signal).then(
-      (managed) => {
-        if (this.#disposed) {
-          void this.#recycleManaged(managed).catch(() => undefined)
-          throw agyError('Плагин Antigravity ACP выгружен', AGY_LINK_ERROR.LINK_CLOSED)
-        }
-        if (abort.signal.aborted || managed.link.closed) {
-          void this.#recycleManaged(managed).catch(() => undefined)
-          throw agyError('Запуск процесса Antigravity ACP был отменён до завершения', 'AGY_ABORTED')
+    const promise = this.#launch(handlers, account, proxyKey, nativeImageGen, abort.signal).then(
+      async (managed) => {
+        inflight.settled = true
+        if (this.#disposed || abort.signal.aborted) {
+          await this.#recycleManaged(managed).catch(() => undefined)
+          if (this.#disposed) {
+            throw LlmError.fromFailure({ message: 'Плагин Antigravity ACP выгружен', code: AGY_LINK_ERROR.LINK_CLOSED })
+          }
+          throw new LlmError('启动共享 Antigravity ACP 进程时被取消', AGY_ABORTED_CODE)
         }
         const latest = this.#options.resolveAccount()
         const latestProxyKey = this.#currentProxyKey()
-        if (!latest || latest.id !== managed.accountId || latest.revision !== managed.accountRevision) {
-          void this.#recycleManaged(managed).catch(() => undefined)
-          throw agyError('Аккаунт изменился во время запуска ACP. Повторите запрос.', 'AGY_ACCOUNT_CHANGED')
+        const latestNativeImageGen = this.#currentNativeImageGen()
+        if (this.#disposed) {
+          await this.#recycleManaged(managed).catch(() => undefined)
+          throw LlmError.fromFailure({ message: 'Плагин Antigravity ACP выгружен', code: AGY_LINK_ERROR.LINK_CLOSED })
         }
-        if (latestProxyKey === managed.proxyKey) {
+        if (
+          latest &&
+          latest.id === managed.accountId &&
+          latest.revision === managed.accountRevision &&
+          latestProxyKey === managed.proxyKey &&
+          latestNativeImageGen === managed.nativeImageGen
+        ) {
           if (this.#current && this.#current !== managed) this.#retireCurrent()
           this.#current = managed
         } else {
-          // При смене прокси текущий запрос можно завершить от того же аккаунта.
+          // 启动期间账号或运行配置又切换了：先登记为 retired，让本次调用方用完后自然排空回收。
           this.#retired.set(managed.link, managed)
+          if (inflight.waiters === 0) void this.drainRetired()
         }
         return managed
+      },
+      (error) => {
+        inflight.settled = true
+        throw error
       },
     )
     ;(inflight as { promise: Promise<ManagedRuntime> }).promise = promise
     this.#inflights.add(inflight)
     // 避免所有等待者提前取消后底层 promise 变成 unhandledRejection，并在结算后从集合移除。
-    promise.finally(() => {
-      this.#inflights.delete(inflight)
-    }).catch(() => undefined)
+    promise
+      .finally(() => {
+        inflight.settled = true
+        this.#inflights.delete(inflight)
+      })
+      .catch(() => undefined)
 
     const managed = await this.#awaitInflight(inflight, signal)
+    if (this.#disposed) {
+      await this.#recycleManaged(managed).catch(() => undefined)
+      throw LlmError.fromFailure({ message: 'Плагин Antigravity ACP выгружен', code: AGY_LINK_ERROR.LINK_CLOSED })
+    }
     return managed.link
   }
 
@@ -197,19 +292,75 @@ export class AcpRuntimeManager {
     if (!this.#current) return
     const account = this.#options.resolveAccount()
     if (!account || this.#current.accountId !== account.id || this.#current.accountRevision !== account.revision) {
-      this.#retireCurrent()
+      this.#retireCurrent(false)
       await this.drainRetired()
     }
   }
 
-  /** 热修改 `proxyUrl` / `acpBackend` / `agyCliPath` 后调用：将旧启动参数的共享进程优雅排空，新回合按新配置冷启动。 */
-  async retireIfProxyChanged(): Promise<void> {
+  /**
+   * 替换或删除隔离账号目录前调用（Windows 句柄释放，P1 #12）：
+   * 退位属于 `accountId` 的当前/在途启动进程，并真正等待全部空闲及正在回收中的该账号进程退出。
+   */
+  async retireForAccount(accountId: string): Promise<void> {
+    for (;;) {
+      const inflights = [...this.#inflights].filter((entry) => entry.accountId === accountId)
+      for (const entry of inflights) {
+        if (!entry.settled) {
+          entry.abort.abort(new Error('目标账号正在重登或删除，中止旧账号启动'))
+        }
+      }
+      if (this.#current?.accountId === accountId) {
+        this.#retireCurrent(false)
+      }
+      if (inflights.length > 0) {
+        await Promise.allSettled(inflights.map((entry) => entry.promise))
+        if (this.#current?.accountId === accountId) {
+          this.#retireCurrent(false)
+        }
+      }
+      await this.drainRetired()
+      const inFlightRecycles = [...this.#recycling.values()]
+        .filter((item) => item.accountId === accountId)
+        .map((item) => item.promise)
+      if (inFlightRecycles.length > 0) {
+        await Promise.allSettled(inFlightRecycles)
+      }
+
+      const hasMoreInflights = [...this.#inflights].some((entry) => entry.accountId === accountId)
+      const hasCurrent = this.#current?.accountId === accountId
+      const hasMoreRecycles = [...this.#recycling.values()].some((item) => item.accountId === accountId)
+      const hasDrainableRetired = [...this.#retired.values()].some(
+        (managed) =>
+          managed.accountId === accountId && (managed.link.closed || !this.#options.isLinkBusy?.(managed.link)),
+      )
+      if (!hasMoreInflights && !hasCurrent && !hasMoreRecycles && !hasDrainableRetired) {
+        return
+      }
+    }
+  }
+
+  /** 热修改 `proxyUrl` 或托管工具开关后调用：将旧配置的共享进程优雅排空，新回合按新配置冷启动。 */
+  async retireIfRuntimeConfigChanged(): Promise<void> {
     if (!this.#current) return
     const proxyKey = this.#currentProxyKey()
-    if (this.#current.proxyKey !== proxyKey) {
-      this.#retireCurrent()
+    const nativeImageGen = this.#currentNativeImageGen()
+    if (this.#current.proxyKey !== proxyKey || this.#current.nativeImageGen !== nativeImageGen) {
+      this.#retireCurrent(false)
       await this.drainRetired()
     }
+  }
+
+  /**
+   * 优雅退位指定链路（如检测到常驻 ACP 进程模型目录残缺时）：
+   * - 仅当 `link` 仍是当前活跃链路时将其移入 `#retired`，不中断同一进程上其它在途并发对话；
+   * - 对同一污染链路的并发调用天然幂等，后续 `getLink()` 共享单飞冷启新进程；
+   * - 空闲时立即经 `drainRetired()` 回收，繁忙时待其它回合结束由 `onLinkIdle` 回收。
+   */
+  async retireLink(link: AgentLink): Promise<boolean> {
+    if (this.#current?.link !== link) return false
+    this.#retireCurrent(false)
+    await this.drainRetired()
+    return true
   }
 
   /** 排空已退位且不再繁忙的旧账号链路（在回合结束或切账号时触发）。 */
@@ -245,43 +396,88 @@ export class AcpRuntimeManager {
   /** 插件卸载清理闭环：先切断链路/进程，再等待全部在途启动收尾，最后释放全部临时目录。 */
   async dispose(): Promise<void> {
     this.#disposed = true
-    const inflights = [...this.#inflights]
-    this.#inflights.clear()
-    for (const inflight of inflights) {
-      inflight.abort.abort(new Error('Плагин выгружен'))
+    if (this.#disposePromise) {
+      await this.#disposePromise
+      if (this.#inflights.size === 0 && !this.#current && this.#retired.size === 0 && this.#recycling.size === 0) {
+        return
+      }
     }
+    const run = this.#drainAllForDispose().finally(() => {
+      if (this.#disposePromise === run) this.#disposePromise = undefined
+    })
+    this.#disposePromise = run
+    await run
+  }
 
-    const toRecycle: ManagedRuntime[] = []
-    if (this.#current) {
-      toRecycle.push(this.#current)
-      this.#current = undefined
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.dispose()
+  }
+
+  async #drainAllForDispose(): Promise<void> {
+    for (;;) {
+      const inflights = [...this.#inflights]
+      this.#inflights.clear()
+      for (const inflight of inflights) {
+        inflight.abort.abort(new Error('插件已卸载'))
+      }
+
+      const toRecycle: ManagedRuntime[] = []
+      if (this.#current) {
+        toRecycle.push(this.#current)
+        this.#current = undefined
+      }
+      for (const managed of this.#retired.values()) toRecycle.push(managed)
+      this.#retired.clear()
+
+      const pending: Array<Promise<unknown>> = [
+        ...toRecycle.map((managed) => this.#recycleManaged(managed)),
+        ...[...this.#recycling.values()].map((item) => item.promise),
+        ...inflights.map((inflight) =>
+          inflight.promise.then(
+            (managed) => this.#recycleManaged(managed),
+            () => undefined,
+          ),
+        ),
+      ]
+
+      if (pending.length > 0) {
+        await Promise.allSettled(pending)
+      }
+      if (this.#inflights.size === 0 && !this.#current && this.#retired.size === 0 && this.#recycling.size === 0) {
+        return
+      }
     }
-    for (const managed of this.#retired.values()) toRecycle.push(managed)
-    this.#retired.clear()
-
-    await Promise.allSettled([
-      ...toRecycle.map((managed) => this.#recycleManaged(managed)),
-      ...inflights.map((inflight) => inflight.promise.then((managed) => this.#recycleManaged(managed), () => undefined)),
-    ])
   }
 
   /* ── 内部方法 ────────────────────────────────────────────────────── */
 
-  #findInflight(accountId: string, accountRevision: number, proxyKey: string): InflightLaunch | undefined {
+  #findInflight(
+    accountId: string,
+    accountRevision: number,
+    proxyKey: string,
+    nativeImageGen: boolean,
+  ): InflightLaunch | undefined {
     for (const entry of this.#inflights) {
-      if (entry.accountId === accountId && entry.accountRevision === accountRevision && entry.proxyKey === proxyKey) {
+      if (
+        !entry.settled &&
+        !entry.abort.signal.aborted &&
+        entry.accountId === accountId &&
+        entry.accountRevision === accountRevision &&
+        entry.proxyKey === proxyKey &&
+        entry.nativeImageGen === nativeImageGen
+      ) {
         return entry
       }
     }
     return undefined
   }
 
-  #retireCurrent(): void {
+  #retireCurrent(autoDrain = true): void {
     const prev = this.#current
     if (!prev) return
     this.#current = undefined
     this.#retired.set(prev.link, prev)
-    if (prev.link.closed || !this.#options.isLinkBusy?.(prev.link)) {
+    if (autoDrain && (prev.link.closed || !this.#options.isLinkBusy?.(prev.link))) {
       void this.drainRetired()
     }
   }
@@ -290,182 +486,233 @@ export class AcpRuntimeManager {
     signal?.throwIfAborted()
     inflight.waiters += 1
     try {
-      return await withAbort(inflight.promise, signal, 'Ожидание запуска общего процесса Antigravity ACP отменено')
+      const managed = await withAbort(inflight.promise, signal, '等待共享 Antigravity ACP 进程启动时被取消')
+      inflight.handedOff = true
+      return managed
     } finally {
       inflight.waiters -= 1
-      // 仅当所有等待者都取消（或插件卸载）时才中止底层启动，绝不因单方取消误杀同行者。
-      if (inflight.waiters === 0 && signal?.aborted) {
-        inflight.abort.abort(signal.reason ?? new Error('Все ожидающие запросы отменены'))
+      // 仅当尚未结算且所有等待者都取消时才中止底层启动，绝不因单方取消或已上线后的晚到取消误杀共享进程。
+      if (!inflight.settled && inflight.waiters === 0 && signal?.aborted) {
+        inflight.abort.abort(signal.reason ?? new Error('所有等待方已取消'))
+      } else if (inflight.settled && inflight.waiters === 0 && !inflight.handedOff && this.#retired.size > 0) {
+        // 启动完成时账号/代理已切换并将新链路登记进 #retired；若等待方在交接瞬间取消导致无人接管，
+        // 立即触发排空回收，避免该 retired 链路永久滞留。
+        void this.drainRetired()
       }
     }
   }
 
-  async #recycleManaged(managed: ManagedRuntime): Promise<void> {
-    managed.handle.terminate()
-    await managed.link.close().catch(() => undefined)
-    const exited = await managed.handle.waitForExit(AbortSignal.timeout(10_000)).catch(() => false)
-    if (!exited) {
-      throw agyError('Управляемый процесс Antigravity ACP не завершился в отведённый срок', AGY_LINK_ERROR.LINK_CLOSED)
-    }
-    await releaseRuntimeDirectory(managed.directory).catch(() => undefined)
+  #recycleManaged(managed: ManagedRuntime): Promise<void> {
+    const existing = this.#recycling.get(managed.link)
+    if (existing) return existing.promise
+    const promise = (async () => {
+      managed.handle.terminate()
+      await managed.link.close().catch(() => undefined)
+      const exited = await managed.handle.waitForExit(AbortSignal.timeout(10_000)).catch(() => false)
+      if (!exited) {
+        const error = LlmError.fromFailure({
+          message: 'Antigravity ACP 受管进程未能在回收期限内退出',
+          code: AGY_LINK_ERROR.LINK_CLOSED,
+        })
+        this.#options.log?.warn?.(
+          `antigravity-acp: 受管进程未能在回收期限内退出，跳过临时目录清理以避免句柄冲突（账号=${managed.accountId}）`,
+          error,
+        )
+        throw error
+      }
+      await releaseRuntimeDirectory(managed.directory).catch(() => undefined)
+    })().finally(() => {
+      if (this.#recycling.get(managed.link)?.promise === promise) {
+        this.#recycling.delete(managed.link)
+      }
+    })
+    this.#recycling.set(managed.link, { accountId: managed.accountId, promise })
+    return promise
   }
 
   async #launch(
     handlers: AgentLinkHandlers,
     account: ResolvedAccount,
     proxyKey: string,
+    nativeImageGen: boolean,
     launchSignal: AbortSignal,
   ): Promise<ManagedRuntime> {
     const config = this.#options.readConfig()
-
-    let directory: RuntimeDirectory | undefined
-    let handle: SubprocessHandle | undefined
-    let link: AgentLink | undefined
-    // Скользящий хвост stderr для диагностики запуска и перехвата интерактивного OAuth.
-    let stderrTail = ''
+    const tx = new LaunchTransaction()
+    const onLaunchAbort = (): void => {
+      tx.handle?.terminate()
+      void tx.link?.close().catch(() => undefined)
+    }
 
     try {
       const proxy = this.#resolveProxyOrThrow(config)
       const binary = await ensureAgentBinary({
-        backend: config.acpBackend,
-        binaryPath: config.binaryPath,
         cliPath: config.agyCliPath,
-        version: config.acpVersion ?? DEFAULT_ACP_SERVER_VERSION,
       })
+      launchSignal.throwIfAborted()
 
       const lowIntegrity = this.#options.checkLowIntegrity
         ? await this.#options.checkLowIntegrity(binary.executablePath)
-        : await isLowIntegrityTarget(binary.executablePath, (target) => this.#runIcacls(target))
+        : await isLowIntegrityTarget(binary.executablePath, (target) =>
+            runIcacls(this.#options.subprocess, process.cwd(), [target]),
+          )
       if (lowIntegrity) {
-        throw agyError(describeLowIntegrity(binary.executablePath), AGY_BINARY_ERROR.LOW_INTEGRITY)
+        throw LlmError.fromFailure({
+          message: describeLowIntegrity(binary.executablePath),
+          code: AGY_BINARY_ERROR.LOW_INTEGRITY,
+        })
       }
+      launchSignal.throwIfAborted()
 
-      const prepareCreds = this.#options.prepareCredentials ?? ensureAcpCredentials
-      const cli = isAgyCliExecutable(binary.executablePath)
-      const nativeHome = cli ? resolveNativeCliHome(account.dir) : undefined
-      if (!nativeHome) {
-        const cred = await prepareCreds({ homeDir: account.dir, fetchImpl: this.#options.fetchImpl })
-        if (!cred.ready) throw credentialError(cred.failureKind)
+      if (!hasVerifiedIsolatedSignIn(account.dir)) {
+        throw LlmError.fromFailure({
+          message: `Вход или изоляция аккаунта «${account.alias}» не подтверждены. Войдите заново в настройках.`,
+          code: AGY_LINK_ERROR.LAUNCH_FAILED,
+        })
       }
 
       launchSignal.throwIfAborted()
-      directory = await createRuntimeDirectory()
-      const extraArgs = resolveAgentArgs(binary.executablePath, config.extraArgs)
-      handle = launchAcpAgent(this.#options.subprocess, {
-        executable: binary.executablePath,
-        extraArgs,
-        tmpDir: directory.tmpDir,
-        proxy,
-        homeDir: nativeHome ?? account.dir,
-        nativeCliLogin: Boolean(nativeHome),
-        signal: launchSignal,
-      })
-
-      let recovery: Promise<never> | undefined
-      // Отказавший процесс не повторяет prompt: следующая операция возьмёт новую ссылку.
-      const recover = async (): Promise<never> => {
-        const latest = this.#options.resolveAccount()
-        if (latest?.id !== account.id || latest.revision !== account.revision) {
-          throw agyError('Аккаунт изменился. Повторите запрос.', 'AGY_ACCOUNT_CHANGED')
-        }
+      let managedAgent: { readonly rootDir: string; readonly agentName: string } | undefined
+      if (!this.#options.disableManagedAgent) {
         try {
-          if (cli) throw agyError('Официальный CLI не подтвердил вход. В настройках этой карточки нажмите «Войти заново». Запрос не повторялся.', 'AGY_ACCOUNT_AUTH_REQUIRED')
-          const result = await prepareCreds({ homeDir: account.dir!, fetchImpl: this.#options.fetchImpl, forceRefresh: true })
-          if (!result.ready) throw credentialError(result.failureKind)
-          throw agyError('Данные входа обновлены. Предыдущий запрос не повторялся; отправьте его ещё раз.', 'AGY_ACCOUNT_AUTH_REFRESHED')
-        } finally {
-          if (this.#current?.link === link && this.#current) this.#retireCurrent()
+          managedAgent = await ensureManagedCustomAgent(this.#options.cacheDir, undefined, undefined, {
+            enableNativeImageGeneration: nativeImageGen,
+          })
+        } catch (error) {
+          const detail = redactSensitiveText(error instanceof Error ? error.message : String(error))
+          throw LlmError.fromFailure({
+            message: `Не удалось подготовить управляемый агент ACP. Запуск без ограничений инструментов запрещён: ${detail}`,
+            code: AGY_LINK_ERROR.LAUNCH_FAILED,
+          })
         }
       }
-      link = new AgentLink({
-        onAuthRequired: () => recovery ??= recover(),
-        stream: agentStreamFromSubprocess(handle),
+      launchSignal.throwIfAborted()
+      tx.directory = await createRuntimeDirectory()
+      launchSignal.throwIfAborted()
+
+      // 屏蔽用户 settings.json 的 permissions / toolPermission 权限旁路（docs/claims.md #64）。
+      // 写失败即阻断启动：否则 agy 可能读到缺失的隔离设置并静默回落到用户原设置。
+      const homeDir = resolveEffectiveAccountDir(account.dir)
+      const isolationArgs = isolationArgsForAccount(homeDir)
+      if (config.extraArgs?.includes('--')) {
+        throw LlmError.fromFailure({
+          message: 'Разделитель -- в параметрах ACP отключает изоляцию аккаунта. Удалите его из настроек.',
+          code: AGY_LINK_ERROR.LAUNCH_FAILED,
+        })
+      }
+      let isolatedCliDir: { readonly dirName: string } | undefined
+      if (!this.#options.disableIsolatedCliSettings) {
+        try {
+          // 隔离账号的 `--gemini-dir` / `--app-data-dir` 追加在用户 extraArgs 之后，
+          // Go flag 包后者胜出，故优先采用它来定位隔离副本的落盘目录。
+          const overrides = readCliDirOverrides([...(config.extraArgs ?? []), ...isolationArgs])
+          const settingsInput = {
+            accountHome: homeDir,
+            ...(overrides.geminiDir ? { geminiDir: overrides.geminiDir } : {}),
+            ...(overrides.appDataDir ? { appDataDir: overrides.appDataDir } : {}),
+            ...(overrides.cliDirName ? { cliDirName: overrides.cliDirName } : {}),
+          }
+          const { targetPath } = resolveManagedCliSettingsPaths(settingsInput)
+          if (!isContainedDir(homeDir, dirname(targetPath))) throw new Error('Недопустимый каталог настроек CLI.')
+          const target = lstatSync(targetPath, { throwIfNoEntry: false })
+          if (target && (!target.isFile() || target.nlink !== 1)) throw new Error('Недопустимый файл настроек CLI.')
+          const isolated = await ensureIsolatedCliSettings(settingsInput)
+          isolatedCliDir = { dirName: isolated.cliDirName }
+          if (isolated.strippedKeys.length > 0) {
+            this.#options.log?.info(
+              `antigravity-acp: 已隔离 CLI 设置并剔除权限字段 ${isolated.strippedKeys.join('/')}（账号=${account.id}）`,
+            )
+          }
+        } catch (error) {
+          const detail = redactSensitiveText(error instanceof Error ? error.message : String(error))
+          throw LlmError.fromFailure({
+            message: `Не удалось записать изолированные настройки CLI. Запуск остановлен: ${detail}`,
+            code: AGY_LINK_ERROR.LAUNCH_FAILED,
+          })
+        }
+      }
+      launchSignal.throwIfAborted()
+
+      const extraArgs = [
+        ...resolveAgentArgs(config.extraArgs, {
+          ...(managedAgent ? { managedAgent } : {}),
+          ...(isolatedCliDir ? { isolatedCliDir } : {}),
+        }),
+        ...isolationArgs,
+      ]
+      // 不将一次性启动 launchSignal 直接传给常驻 launchAcpAgent，避免启动结算后的晚到 abort 反向击杀共享进程。
+      tx.handle = launchAcpAgent(this.#options.subprocess, {
+        executable: binary.executablePath,
+        extraArgs,
+        tmpDir: tx.directory.tmpDir,
+        proxy,
+        homeDir,
+      })
+
+      tx.link = new AgentLink({
+        stream: agentStreamFromSubprocess(tx.handle),
         clientInfo: AGY_CLIENT_INFO,
         requestTimeoutMs: config.requestTimeoutMs ?? 30_000,
         handshakeTimeoutMs: config.handshakeTimeoutMs ?? 120_000,
-        authTimeoutMs: config.authTimeoutMs ?? 300_000,
         handlers,
       })
-      if (handle.stderr) {
-        const decoder = new StringDecoder('utf8')
-        let authAborted = false
-        handle.stderr.on('data', (chunk: Buffer | string) => {
-          const piece = typeof chunk === 'string' ? chunk : decoder.write(chunk)
-          stderrTail = (stderrTail + piece).slice(-16_384)
-          if (!authAborted && isInteractiveAuthStderr(stderrTail)) {
-            authAborted = true
-            this.#options.log?.warn('antigravity-acp: перехвачен запуск интерактивного OAuth в stderr, процесс ACP завершён')
-            link?.abortForInteractiveAuth?.()
-            handle?.terminate()
-          }
-        })
-        handle.stderr.on('error', () => undefined)
+      tx.bindAbort(launchSignal, onLaunchAbort)
+      if (launchSignal.aborted) {
+        onLaunchAbort()
+        throw new LlmError('等待共享 Antigravity ACP 进程启动时被取消', AGY_ABORTED_CODE)
       }
-      link.start()
+      tx.link.start()
 
-      await link.initialize({ clientCapabilities: AGY_CLIENT_CAPABILITIES }, { signal: launchSignal })
+      await tx.link.initialize({ clientCapabilities: AGY_CLIENT_CAPABILITIES })
+      tx.unbindAbort()
 
-      if (this.#disposed) throw agyError('Плагин Antigravity ACP выгружен', AGY_LINK_ERROR.LINK_CLOSED)
-      launchSignal.throwIfAborted()
+      if (launchSignal.aborted) {
+        throw new LlmError('等待共享 Antigravity ACP 进程启动时被取消', AGY_ABORTED_CODE)
+      }
+      if (this.#disposed) {
+        throw LlmError.fromFailure({ message: 'Плагин Antigravity ACP выгружен', code: AGY_LINK_ERROR.LINK_CLOSED })
+      }
 
-      this.#options.log?.info(`antigravity-acp: общий процесс ACP готов (аккаунт=${account.id}, источник=${binary.source})`)
+      const committed = tx.commit()
+      this.#options.log?.info(`antigravity-acp: 共享 ACP 进程就绪（账号=${account.id}，来源=${binary.source}）`)
       return {
-        link,
-        handle,
-        directory,
+        ...committed,
         accountId: account.id,
         accountRevision: account.revision,
-        nativeLogin: Boolean(nativeHome),
         proxyKey,
+        nativeImageGen,
       }
     } catch (error) {
-      handle?.terminate()
-      await link?.close().catch(() => undefined)
-      if (directory) {
-        if (!handle || await handle.waitForExit(AbortSignal.timeout(5_000)).catch(() => false)) {
-          await releaseRuntimeDirectory(directory).catch(() => undefined)
-        }
-      }
+      await tx.rollback(this.#options.log)
       if (error instanceof LlmError) throw error
-      if (error instanceof AgyBinaryError) throw agyError(error.message, error.code)
-      const stderr = stderrTail || (handle?.collected?.stderr?.readFrom(0).text ?? '')
+      if (launchSignal.aborted) {
+        throw new LlmError('等待共享 Antigravity ACP 进程启动时被取消', AGY_ABORTED_CODE)
+      }
+      const stderr = tx.handle?.collected.stderr?.readFrom(0).text ?? ''
       const detail = redactSensitiveText(error instanceof Error ? error.message : String(error))
-      const tail = stderr.trim() ? ` (stderr: ${redactSensitiveText(stderr.trim().slice(-240))})` : ''
-      throw agyError(`Не удалось запустить Antigravity ACP: ${detail}${tail}`, AGY_LINK_ERROR.LAUNCH_FAILED)
+      const tail = stderr.trim() ? `（stderr: ${redactSensitiveText(stderr.trim()).slice(-240)}）` : ''
+      throw LlmError.fromFailure({
+        message: `Не удалось запустить Antigravity ACP: ${detail}${tail}`,
+        code: AGY_LINK_ERROR.LAUNCH_FAILED,
+      })
     }
   }
 
   #currentProxyKey(): string {
-    const config = this.#options.readConfig()
-    const proxy = (config.proxyUrl ?? '').trim()
-    const backend = config.acpBackend === 'standalone' || config.acpBackend === 'cli' ? config.acpBackend : 'auto'
-    const cliPath = (config.agyCliPath ?? '').trim()
-    return JSON.stringify([proxy, backend, cliPath])
+    return (this.#options.readConfig().proxyUrl ?? '').trim()
+  }
+
+  #currentNativeImageGen(): boolean {
+    return this.#options.readConfig().enableNativeImageGeneration === true
   }
 
   #resolveProxyOrThrow(config: AntigravityHostConfig) {
     try {
       return resolveProxy(config.proxyUrl ? { url: config.proxyUrl } : undefined)
     } catch (error) {
-      if (error instanceof ProxyConfigError) throw agyError(error.message, 'AGY_PROXY_INVALID')
+      if (error instanceof ProxyConfigError)
+        throw LlmError.fromFailure({ message: error.message, code: 'AGY_PROXY_INVALID' })
       throw error
-    }
-  }
-
-  async #runIcacls(target: string): Promise<string | undefined> {
-    try {
-      const handle = this.#options.subprocess.spawn({
-        argv: ['icacls', target],
-        cwd: process.cwd(),
-        stdio: { stdin: 'ignore', stdout: { maxBytes: 32 * 1024 }, stderr: { maxBytes: 8 * 1024 } },
-        graceMs: 3_000,
-        signal: AbortSignal.timeout(5_000),
-      })
-      const outcome = await handle.done
-      if (outcome.exitCode !== 0) return undefined
-      return handle.collected.stdout?.readFrom(0).text
-    } catch {
-      return undefined
     }
   }
 }
