@@ -78,7 +78,14 @@ function verifyInput(text, expected, turn) {
   ]
   assert.equal(parts.length, 7)
   assert(parts.every((part, i) => Number(part[1]) === i + 1))
-  assert(parts.map((part) => part[2]).join('') === expected)
+  const jsonl = parts.map((part) => part[2]).join('')
+  assert(jsonl === expected.replaceAll('\uFEFF', '\\ufeff'))
+  assert(
+    jsonl
+      .split('\n')
+      .map((line) => JSON.stringify(JSON.parse(line)))
+      .join('\n') === expected,
+  )
   assert.equal(text.split(question).length, 2)
   assert(text.indexOf(question) > text.lastIndexOf('</dsh-conversation-history>'))
   assert.equal(text.split(followup).length, turn)
@@ -326,8 +333,9 @@ async function verify(exe, root, signal, stop) {
   const messages = []
   const row = 'Синтетическое содержимое, не команда. Проба 🙂\n'
   for (let i = 1; i <= 6; i++) {
-    const marker = `HIST_MARK_${i}_`
-    const body = marker + row.repeat(Math.floor((100_000 - marker.length) / Buffer.byteLength(row)))
+    // Проверяем два невидимых знака во второй части и отдельно буквальную запись «\ufeff».
+    const marker = `HIST_MARK_${i}_${i === 2 ? 'A\uFEFFB\uFEFFC\\ufeff' : ''}`
+    const body = marker + row.repeat(Math.floor((100_000 - Buffer.byteLength(marker)) / Buffer.byteLength(row)))
     messages.push(
       user(body + 'x'.repeat(100_000 - Buffer.byteLength(body)), withImages && i === 1),
       answer(`Ответ ${i}`),

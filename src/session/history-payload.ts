@@ -69,7 +69,9 @@ export function buildHistoryPayload(
     }
     const json = JSON.stringify(value)
     if (json.length > remaining) return undefined
-    const row = json.replaceAll('<', '\\u003c')
+    // agy 1.5.32 удаляет U+FEFF из журнала даже внутри строки. Экранируем уже готовый JSON
+    // до подсчёта байтов: JSON.parse вернёт исходный знак, а буквальный текст «\ufeff» останется текстом.
+    const row = json.replaceAll('<', '\\u003c').replaceAll('\uFEFF', '\\ufeff')
     remaining -= utf8Bytes(row) + (i ? 1 : 0)
     if (remaining < 0) return undefined
     rows.push(row)

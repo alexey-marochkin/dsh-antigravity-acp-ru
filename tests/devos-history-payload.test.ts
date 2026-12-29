@@ -93,6 +93,28 @@ it('обезвреживает настоящие границы истории,
   expect(body.split('\n').map((line) => JSON.parse(line))).toEqual(prefix.map(messageValue))
 })
 
+it('экранирует два U+FEFF в цитатах до разбивки и отличает их от буквального \\ufeff', () => {
+  const text = `${'a'.repeat(139_300)}\uFEFF${'b'.repeat(20_100)}\uFEFF${'c'.repeat(62_500)}\\ufeff`
+  const checkpoint = createUserMessage({
+    source: { kind: 'compact-checkpoint' } as never,
+    content: [{ type: 'text', text: `<recent-messages>\n${text}\n</recent-messages>` }],
+  })
+  const { body, parts } = unpack([checkpoint, current])
+  expect(parts).toHaveLength(3)
+  expect(Buffer.byteLength(parts[1]!)).toBe(96_000)
+  expect(parts[1]!.split('\\ufeff')).toHaveLength(3)
+  expect(body.includes('\uFEFF')).toBe(false)
+  expect(JSON.parse(body)).toEqual(messageValue(checkpoint))
+})
+
+it('сохраняет U+FEFF на краях строк, не меняет другие пробелы, обратную косую черту и ID вызова', () => {
+  const text = '\uFEFF \u200b\u00a0🙂\\\uFEFF\\ufeff\uFEFF'
+  const tool = createToolResultMessage({ callId: ToolCallId(text), isError: false, content: [{ type: 'text', text }] })
+  const { body } = unpack([tool, current], 256)
+  expect(body.includes('\uFEFF')).toBe(false)
+  expect(JSON.parse(body)).toEqual(messageValue(tool))
+})
+
 it('без потерь разбивает последний результат из шести кусков по 100 000 байт с кириллицей и эмодзи', () => {
   const chunks = Array.from({ length: 6 }, (_, index) => `${index}Ж😀漢`.repeat(10_000))
   for (const chunk of chunks) expect(Buffer.byteLength(chunk)).toBe(100_000)
@@ -251,7 +273,7 @@ it('передаёт новый вопрос ровно один раз посл
 })
 
 it('не создаёт многомегабайтный массив частей за пределами бюджета, в том числе после экранирования', () => {
-  for (const text of ['A'.repeat(2_000_001), '<'.repeat(350_000)]) {
+  for (const text of ['A'.repeat(2_000_001), '<'.repeat(350_000), '\uFEFF'.repeat(333_334)]) {
     expect(buildHistoryPayload([createSystemMessage(text), current])).toBeUndefined()
   }
 })
