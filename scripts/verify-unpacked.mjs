@@ -99,6 +99,8 @@ async function verifyPackage(dir, cacheDir) {
   for (const lang of ['ru', 'en', 'zh']) {
     const { meta, ui } = JSON.parse(await text(`locale/${lang}.json`))
     assert(meta.title.trim() && meta.description.trim() && ui['settings.pageTitle'].trim())
+    assert.equal(ui['advanced.modelQuotaMode.acp'], 'ACP')
+    assert.equal(ui['advanced.modelQuotaMode.cli'], 'CLI')
     keys ??= Object.keys(ui).sort()
     assert.deepEqual(Object.keys(ui).sort(), keys)
     if (lang === 'ru') {
@@ -119,6 +121,10 @@ async function verifyPackage(dir, cacheDir) {
   assert.equal(rpc.REMOTE_SERVICE_NAME, 'antigravity')
   assert.equal(rpc.SETTINGS_ENTRY_ID, host.name)
   assert.equal(rpc.PROVIDER_ID, host.AGY_PROVIDER_ID)
+  const { liveHostConfig } = await load('dist/settings.js')
+  assert.equal(liveHostConfig(host.Config({ acpBackend: 'cli' })).modelQuotaMode, 'acp')
+  assert.equal(liveHostConfig(host.Config({ modelQuotaMode: 'cli' })).modelQuotaMode, 'cli')
+  await file('dist/runtime/code-assist-quota.js')
 
   phase = 'регистрация Web Client с React 19'
   verifyClient(await text('dist/client.js'), createRequire(join(dir, 'package.json')))
@@ -187,6 +193,32 @@ async function verifyCatalog(CatalogStore, cacheDir) {
   )
   reopened.selectAccount({ id: 'other', revision: 1 })
   assert.deepEqual(await reopened.listAllModels(), [])
+
+  // Файл 1.2.13 подходит только своему профилю CLI, без запуска подпроцесса и без смены аккаунта.
+  const id = 'old-card'
+  const accountId = `${id}::cli`
+  const acpVersion = '1.5.2'
+  const filename = createHash('sha256')
+    .update(JSON.stringify([accountId, acpVersion]))
+    .digest('hex')
+  const folder = join(cacheDir, 'catalogs')
+  await mkdir(folder, { recursive: true })
+  const original = JSON.stringify({
+    format: 4,
+    accountId,
+    acpVersion,
+    models: [{ id: 'gemini-4-carbon', name: 'Carbon', contextWindow: 1048576 }],
+  })
+  const file = join(folder, `${filename}.json`)
+  await writeFile(file, original)
+  const old = new CatalogStore({ cacheDir, modelQuotaMode: 'acp', loadCliModels: deny })
+  old.selectAccount({ id, revision: 0, authKind: 'oauth' })
+  assert.deepEqual(
+    (await old.listVisibleModels()).map((row) => row.id),
+    ['gemini-4-carbon'],
+  )
+  assert.equal((await old.resolveModel('antigravity-acp', 'gemini-4-carbon')).context.contextWindow, 786432)
+  assert.equal(await readFile(file, 'utf8'), original)
 }
 
 // Проверяем импорт, барьер inFlight, повторное открытие и удаление на синтетических привязках.

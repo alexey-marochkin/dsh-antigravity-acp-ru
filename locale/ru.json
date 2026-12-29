@@ -6,7 +6,7 @@
   },
   "ui": {
     "settings.pageTitle": "Antigravity ACP",
-    "settings.pageDesc": "Аккаунты agy CLI, видимость моделей, прокси и восстановление сессий.",
+    "settings.pageDesc": "Аккаунты Antigravity, модели и квоты, прокси и восстановление сессий.",
     "settings.tablist": "Вкладки настроек Antigravity",
     "settings.tab.account": "Аккаунты",
     "settings.tab.models": "Модели",
@@ -129,7 +129,8 @@
     "models.refreshing": "Обновление каталога…",
     "models.selectAll": "Показать все",
     "models.selectNone": "Скрыть все",
-    "models.empty": "Каталог моделей пуст. Нажмите «Обновить каталог» или начните чат.",
+    "models.empty": "Нажмите «Обновить каталог», чтобы загрузить список моделей.",
+    "models.cached": "Показан сохранённый каталог, данные могут быть устаревшими.",
     "models.noAccountTitle": "Аккаунт не подключён",
     "models.noAccountDesc": "Чтобы загрузить доступные модели, откройте вкладку «Аккаунты». Войдите через Google, добавьте аккаунт по токену или импортируйте настройки шлюза.",
     "models.goToAccounts": "Перейти к аккаунтам",
@@ -138,9 +139,14 @@
     "models.allHiddenWarn": "Если скрыть все модели, Antigravity исчезнет из списка моделей.",
 
     "advanced.hint": "Настройки применяются сразу после сохранения без перезапуска DSH.",
-    "advanced.group.connection": "Подключение и CLI",
+    "advanced.group.connection": "Подключение",
     "advanced.group.behavior": "Сессии и интерфейс",
     "advanced.group.timeouts": "Завершение процесса и отмена",
+    "advanced.modelQuotaMode.label": "Модели и квоты",
+    "advanced.modelQuotaMode.acp": "ACP",
+    "advanced.modelQuotaMode.cli": "CLI",
+    "advanced.modelQuotaMode.desc": "ACP: модели через ACP или из кэша, квоты — отдельным HTTP-запросом к Google Code Assist. CLI: команды agy models и agy usage.",
+    "advanced.modelQuotaMode.note": "Чат всегда работает через agy acp. Аккаунт менять не нужно. Региональные ограничения сохраняются.",
     "advanced.proxyUrl.label": "Адрес исходящего прокси",
     "advanced.proxyUrl.placeholder": "http://127.0.0.1:7890 (пусто — прокси хоста)",
     "advanced.proxyUrl.desc": "Поддерживаются HTTP, HTTPS и SOCKS5. Запросы к localhost, 127.0.0.1 и ::1 всегда идут напрямую.",
@@ -386,6 +392,8 @@
     "rpc.accounts.autoSyncOn": "Автосинхронизация с config.json на хосте включена.",
     "rpc.accounts.autoSyncOff": "Автосинхронизация с config.json на хосте выключена.",
     "rpc.models.noAccount": "Нет подключённого аккаунта Antigravity. На вкладке «Аккаунты» войдите через Google, добавьте аккаунт по токену или импортируйте настройки шлюза.",
+    "rpc.models.regionUnavailable": "Google ограничил доступ к списку моделей в вашем регионе.",
+    "rpc.models.refreshFailed": "Не удалось обновить каталог моделей.",
     "rpc.cli.alreadyInstalled": "Официальный CLI уже установлен: {path}",
     "rpc.cli.installed": "Установлен официальный CLI {version} ({path}).",
     "rpc.storage.cliMissing": "Официальный agy CLI не найден.",
@@ -393,6 +401,12 @@
     "rpc.storage.accountChanged": "Аккаунт изменился. Обновите статистику и подтвердите действие заново.",
     "rpc.quota.cliMissing": "Официальный agy CLI не найден. Установите его или укажите путь к нему (agyCliPath) на вкладке «Подключение и доп. настройки».",
     "rpc.quota.accountMissing": "Вход в Antigravity не выполнен. Откройте «Настройки → Antigravity ACP → Аккаунты» и войдите в аккаунт.",
-    "rpc.quota.gatewayUnsupported": "Для аккаунтов Enterprise LLM Gateway данные о квоте недоступны в agy. Квотой управляет шлюз."
+    "rpc.quota.regionUnavailable": "Google ограничил запросы квоты в вашем регионе. Это сообщение относится только к проверке квоты.",
+    "rpc.quota.httpExpired": "Срок доступа к квоте истёк. После подключения к ACP обновите квоту. Если ошибка повторится, войдите заново.",
+    "rpc.quota.httpFailed": "Не удалось получить квоту от Google Code Assist.",
+    "rpc.quota.httpInvalid": "Не удалось распознать ответ Google Code Assist о квоте.",
+    "rpc.quota.httpForbidden": "Google отказал в доступе к данным о квоте.",
+    "rpc.quota.httpMissing": "В изолированном профиле нет действующего входа. Войдите в аккаунт в настройках Antigravity ACP.",
+    "rpc.quota.gatewayUnsupported": "Для аккаунтов Enterprise LLM Gateway квотой управляет шлюз."
   }
 }

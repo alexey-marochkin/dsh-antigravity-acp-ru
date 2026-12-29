@@ -20,8 +20,10 @@ import { errorMessage, isRecord } from '../shared/guards.js'
 import { canonicalHiddenModels } from '../shared/model-groups.js'
 import {
   isMatchingSettingsNamespaceId,
+  type ModelQuotaMode,
   type ModelRowView,
   matchSettingsNamespace,
+  normalizeModelQuotaMode,
   normalizeQuotaPillPlacement,
   normalizeQuotaPillStyle,
   type QuotaSnapshot,
@@ -85,6 +87,20 @@ export interface UseQuotaSnapshotOptions {
 const FALLBACK_REFRESH_DELAYS_MS = [1_500, 2_500, 4_000, 4_000, 5_000, 5_000, 5_000, 5_000] as const
 const STREAM_SAFETY_RESYNC_MS = 20_000
 
+// Для меню, карточек и плашки очистка кэша квот так же важна, как смена аккаунта.
+export function subscribeQuotaReset(api: AntigravityClientApi, reset: () => void): () => void {
+  const offAccount = api.subscribeAccountChanged(reset)
+  const offReconnect = api.subscribeStreamReconnected(reset)
+  const offEvents = api.subscribeHostEvents((event) => {
+    if (event.kind === 'quota-invalidated' && !event.accountId) reset()
+  })
+  return () => {
+    offAccount()
+    offReconnect()
+    offEvents()
+  }
+}
+
 export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: UseQuotaSnapshotOptions): {
   data: QuotaSnapshot | null
   refreshing: boolean
@@ -143,50 +159,28 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
   React.useEffect(() => {
     let alive = true
     setData(readCached())
-
-    if (!enabled) {
-      setLocalRefreshing(false)
-      const offQuota = accountId
-        ? api.subscribeAccountQuota(accountId, (next) => {
-            if (alive) setData((prev) => mergeQuotaUpdate(prev, next))
-          })
-        : api.subscribeCurrentQuota((next) => {
-            if (alive) setData((prev) => mergeQuotaUpdate(prev, next))
-          })
-      const offAccount = api.subscribeAccountChanged(() => {
-        if (!alive) return
-        seqRef.current += 1
-        setLocalRefreshing(false)
-        setData(readCached())
-      })
-      return () => {
-        alive = false
-        offQuota()
-        offAccount()
-      }
+    const update = (next: QuotaSnapshot) => {
+      if (alive) setData((prev) => mergeQuotaUpdate(prev, next))
     }
-
-    const isPageHidden = (): boolean => typeof document !== 'undefined' && document.visibilityState === 'hidden'
-
-    void load(false)
-    const offQuota = accountId
-      ? api.subscribeAccountQuota(accountId, (next) => {
-          if (alive) setData((prev) => mergeQuotaUpdate(prev, next))
-        })
-      : api.subscribeCurrentQuota((next) => {
-          if (alive) setData((prev) => mergeQuotaUpdate(prev, next))
-        })
-    const offAccount = api.subscribeAccountChanged(() => {
+    const offQuota = accountId ? api.subscribeAccountQuota(accountId, update) : api.subscribeCurrentQuota(update)
+    const offReset = subscribeQuotaReset(api, () => {
       if (!alive) return
       seqRef.current += 1
       setLocalRefreshing(false)
       setData(readCached())
-      void load(false)
+      if (enabled) void load(false)
     })
-    const offReconnect = api.subscribeStreamReconnected(() => {
-      if (!alive || isPageHidden()) return
-      void load(false)
-    })
+    if (!enabled) {
+      setLocalRefreshing(false)
+      return () => {
+        alive = false
+        offQuota()
+        offReset()
+      }
+    }
+
+    const isPageHidden = (): boolean => typeof document !== 'undefined' && document.visibilityState === 'hidden'
+    void load(false)
 
     let timer: ReturnType<typeof setInterval> | undefined
     const onVisibilityChange = (): void => {
@@ -208,8 +202,7 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
       seqRef.current += 1
       setLocalRefreshing(false)
       offQuota()
-      offAccount()
-      offReconnect()
+      offReset()
       if (timer !== undefined) clearInterval(timer)
       if (pollIntervalMs && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('visibilitychange', onVisibilityChange)
@@ -300,6 +293,7 @@ export function useBundleChanging(pluginChanges: Context['pluginChanges'] | unde
 }
 
 export interface AntigravitySettingsValues extends QuotaPillSettings {
+  modelQuotaMode: ModelQuotaMode
   hiddenModels: string[]
   proxyUrl: string
   agyCliPath: string
@@ -312,6 +306,7 @@ export interface AntigravitySettingsValues extends QuotaPillSettings {
 
 export function extractAntigravitySettings(value: Record<string, unknown> | undefined): AntigravitySettingsValues {
   return {
+    modelQuotaMode: normalizeModelQuotaMode(value?.modelQuotaMode),
     hiddenModels: canonicalHiddenModels(value?.hiddenModels),
     proxyUrl: typeof value?.proxyUrl === 'string' ? value.proxyUrl : '',
     agyCliPath: typeof value?.agyCliPath === 'string' ? value.agyCliPath : '',
@@ -344,6 +339,7 @@ class SettingsConflict extends Error {
 
 function normalizeSettingsPatch(patch: Partial<AntigravitySettingsValues>): Partial<AntigravitySettingsValues> {
   const next: Partial<AntigravitySettingsValues> = { ...patch }
+  if (next.modelQuotaMode !== undefined) next.modelQuotaMode = normalizeModelQuotaMode(next.modelQuotaMode)
   if (next.hiddenModels !== undefined) {
     next.hiddenModels = canonicalHiddenModels(next.hiddenModels)
   }
@@ -450,14 +446,10 @@ export function useAntigravitySettings(
       try {
         const res = await api.listModels(force)
         if (!aliveRef.current || reqId !== modelsReqRef.current) return
-        if (res.status === 'ok') {
-          setModels(res.models)
-          setNoAccount(res.reason === 'no-account')
-          setModelsError(null)
-        } else {
-          setNoAccount(false)
-          setModelsError(resolveLocalizedMessage(t, res) ?? t('models.empty'))
-        }
+        // При ошибке Host возвращает последний каталог именно этого аккаунта, в том числе пустой.
+        setModels(res.models)
+        setNoAccount(res.reason === 'no-account')
+        setModelsError(res.status === 'ok' ? null : resolveLocalizedMessage(t, res) || t('rpc.models.refreshFailed'))
       } catch (error) {
         if (aliveRef.current && reqId === modelsReqRef.current) {
           setModelsError(errorMessage(error))
@@ -474,27 +466,34 @@ export function useAntigravitySettings(
 
   React.useEffect(() => {
     void loadSettings()
+    if (form || typeof remote?.$on !== 'function') return
+    return remote.$on('settings/document-updated', (ns) => {
+      if (isMatchingSettingsNamespaceId(ns, metaRef.current.ns)) void loadSettings()
+    })
+  }, [form, remote, loadSettings])
+
+  React.useEffect(() => {
     void loadModels(false)
-    const offRemote =
-      !form && typeof remote?.$on === 'function'
-        ? remote.$on('settings/document-updated', (ns) => {
-            if (isMatchingSettingsNamespaceId(ns, metaRef.current.ns)) {
-              void loadSettings()
-            }
-          })
-        : undefined
-    const offAccount = api.subscribeAccountChanged(() => {
+    // Убираем предыдущий каталог сразу, даже если чтение нового затянется или завершится ошибкой.
+    const resetModels = () => {
+      setModels([])
+      setNoAccount(false)
+      setModelsError(null)
+      setLoadingModels(true)
+      setRefreshingModels(false)
       void loadModels(false)
-    })
+    }
+    const offAccount = api.subscribeAccountChanged(resetModels)
     const offEvents = api.subscribeHostEvents((event) => {
-      if (event.kind === 'models-changed') void loadModels(false)
+      if (event.kind === 'models-changed') resetModels()
     })
+    const offReconnect = api.subscribeStreamReconnected(resetModels)
     return () => {
-      offRemote?.()
       offAccount()
       offEvents()
+      offReconnect()
     }
-  }, [api, form, remote, loadModels, loadSettings])
+  }, [api, loadModels])
 
   const mutateWithRevisionRetry = React.useCallback(
     async (ops: SettingsMutationOp[], patch: Partial<AntigravitySettingsValues>): Promise<void> => {
@@ -540,22 +539,29 @@ export function useAntigravitySettings(
 
   const source = formSource ?? remoteSource
   const revision = form ? form.state.revision : remoteRevision
-  const writable = form ? form.state.writable : remoteWritable
+  const writable = form ? form.state.status === 'ready' && form.state.writable : remoteWritable
   const settingsLoaded = form ? form.state.status !== 'loading' : remoteLoaded
 
   const handleCommit = React.useCallback(
     async (patch: Partial<AntigravitySettingsValues>): Promise<boolean> => {
       const normalized = normalizeSettingsPatch(patch)
-      const connectionChanged = 'proxyUrl' in normalized || 'agyCliPath' in normalized
-
-      if (form) {
-        if (!form.state.writable) throw new Error(t('settings.readonly'))
-        const accepted = await commitDshConfigForm(form, normalized as Partial<Record<string, unknown>>)
-        if (!accepted) throw new Error(t('settings.saveFailed'))
+      // Без watchEvents после успешной записи обновим каталог и квоты локально.
+      const onSaved = () => {
         api.setQuotaPillSettings(normalized)
-        if (connectionChanged) {
+        if (
+          'proxyUrl' in normalized ||
+          'agyCliPath' in normalized ||
+          ('modelQuotaMode' in normalized && !api.isEventStreamConnected())
+        ) {
           api.notifyAccountChanged({ invalidate: true })
         }
+      }
+
+      if (form) {
+        if (form.state.status !== 'ready' || !form.state.writable) throw new Error(t('settings.readonly'))
+        const accepted = await commitDshConfigForm(form, normalized as Partial<Record<string, unknown>>)
+        if (!accepted) throw new Error(t('settings.saveFailed'))
+        onSaved()
         return true
       }
 
@@ -563,13 +569,10 @@ export function useAntigravitySettings(
       if (ops.length === 0) return true
       try {
         await mutateWithRevisionRetry(ops, normalized)
+        onSaved()
         if (!aliveRef.current) return true
         setRemoteSource((prev) => ({ ...prev, ...normalized }))
         setRemoteRevision(metaRef.current.revision ?? undefined)
-        api.setQuotaPillSettings(normalized)
-        if (connectionChanged) {
-          api.notifyAccountChanged({ invalidate: true })
-        }
         void loadSettings()
         return true
       } catch (error) {

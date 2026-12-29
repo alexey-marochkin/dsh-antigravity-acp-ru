@@ -8,11 +8,17 @@ import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
  * 零 `react-test-renderer`、零 `act()` 警告、100% 离线确定性执行。
  */
 
-import { UiProvider } from 'dsh-provider-ui'
+import { type DshConfigPageForm, UiProvider } from 'dsh-provider-ui'
 import React from 'react'
 import { describe, expect, it, vi } from 'vitest'
 import { extractAntigravitySettings, mergeQuotaUpdate } from '../src/client/hooks.js'
-import { CLIENT_LOCALE_EN, CLIENT_LOCALE_RU, CLIENT_LOCALE_ZH, createStaticTranslator } from '../src/client/i18n.js'
+import {
+  CLIENT_LOCALE_EN,
+  CLIENT_LOCALE_RU,
+  CLIENT_LOCALE_ZH,
+  createStaticTranslator,
+  resolveLocalizedMessage,
+} from '../src/client/i18n.js'
 import { AgYModelMenuOption, AgYModelMenuPane, MODEL_MENU_PANE_KEY } from '../src/client/model-menu.js'
 import { AgYQuotaPill, type ModelDirectoryStoreLike, summarizeModelQuota } from '../src/client/quota-view.js'
 import {
@@ -28,6 +34,7 @@ import {
   type AccountsResult,
   type AntigravityEvent,
   type AntigravityRawRemoteFace,
+  type ModelsResult,
   PROVIDER_ID,
   type QuotaSnapshot,
   SETTINGS_ENTRY_ID,
@@ -220,6 +227,268 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
     const tEn = createStaticTranslator('en')
     expect(tEn('quota.remainingCount', { n: 12 })).toBe('12 remaining')
     expect(tEn('advanced.storage.readFailed')).toBe('Failed to read stats')
+  })
+
+  it('локализует источники моделей и квот и не показывает исходные подробности ошибок RPC', () => {
+    for (const t of [tRu, tZh, createStaticTranslator('en')]) {
+      for (const term of ['ACP', 'HTTP', 'Google Code Assist', 'agy models', 'agy usage']) {
+        expect(t('advanced.modelQuotaMode.desc')).toContain(term)
+      }
+      expect(t('advanced.modelQuotaMode.note')).toContain('agy acp')
+      for (const messageKey of [
+        'rpc.models.refreshFailed',
+        'rpc.models.regionUnavailable',
+        'rpc.quota.regionUnavailable',
+        'rpc.quota.httpExpired',
+        'rpc.quota.httpFailed',
+        'rpc.quota.httpInvalid',
+        'rpc.quota.httpForbidden',
+        'rpc.quota.httpMissing',
+      ]) {
+        const message = resolveLocalizedMessage(t, { messageKey, message: 'raw-error' })
+        expect(message).toBe(t(messageKey))
+        expect(message).not.toMatch(/raw-error|^rpc\.|[{}]/)
+      }
+    }
+  })
+
+  it('сохраняет только modelQuotaMode через settings, откатывает ошибку и поддерживает клавиатуру', async () => {
+    for (const value of [undefined, null, 'CLI', 'unknown', false]) {
+      expect(extractAntigravitySettings({ modelQuotaMode: value, acpBackend: 'cli' }).modelQuotaMode).toBe('acp')
+    }
+    const settings = createFakeSettingsRemote({ acpBackend: 'cli', hiddenModels: ['legacy-id'] })
+    const api = clientForHost({
+      listAccounts: async () => makeAccounts({ accounts: [], activeAccountId: null }),
+      listModels: async () => ({ status: 'ok', models: [] }),
+      getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
+      readQuota: async () => makeQuota(),
+    })
+    await api.readCurrentQuota()
+    const mounted = await mountInDom(React.createElement(AntigravitySettingsCard, { api, remote: settings.remote }))
+    try {
+      await clickElement(ruButton(mounted.container, 'settings.tab.models'))
+      expect(mounted.container.textContent).toContain(tRu('models.empty'))
+      expect(ruButton(mounted.container, 'models.refresh')).not.toBeNull()
+      await clickElement(ruButton(mounted.container, 'settings.tab.advanced'))
+      const group = mounted.container.querySelector('[role="radiogroup"][aria-label="Модели и квоты"]')!
+      const options = [...group.querySelectorAll('button[role="radio"]')]
+      expect(options.map((button) => button.textContent)).toEqual(['ACP', 'CLI'])
+      const selected = () => group.querySelector('[aria-checked="true"]')
+      expect(selected()).toBe(options[0])
+      settings.failNextMutates(1, 'Запись отклонена')
+      await pressKey(selected(), 'ArrowRight')
+      expect(selected()).toBe(options[0])
+      expect(api.getCachedCurrentQuota()).not.toBeNull()
+      expect(mounted.container.querySelector('[role="alert"]')?.textContent).toContain('Запись отклонена')
+      await clickElement(ruButton(mounted.container, 'ui.retry'))
+      expect(selected()).toBe(options[1])
+      expect(api.getCachedCurrentQuota()).toBeNull()
+      await pressKey(selected(), 'Home')
+      expect(selected()).toBe(options[0])
+      expect(mounted.document.activeElement).toBe(options[0])
+      expect(settings.mutations.map(({ ops }) => ops)).toEqual(
+        ['cli', 'cli', 'acp'].map((value) => [{ op: 'set', path: ['modelQuotaMode'], value }]),
+      )
+    } finally {
+      await mounted.unmount()
+    }
+  })
+
+  it('во встроенной форме учитывает ревизию, ожидание записи и режим только для чтения', async () => {
+    const pending = Promise.withResolvers<boolean>()
+    const mutate = vi.fn<DshConfigPageForm['mutate']>(() => pending.promise)
+    const api = clientForHost({
+      listAccounts: async () => makeAccounts({ accounts: [], activeAccountId: null }),
+      listModels: async () => ({ status: 'ok', models: [] }),
+      getStorageStats: async () => ({ status: 'ok', count: 0, totalSize: '0 B' }),
+    })
+    const render = (writable: boolean) =>
+      React.createElement(
+        UiProvider,
+        { embedded: true },
+        React.createElement(AntigravitySettingsCard, {
+          api,
+          remote: undefined,
+          form: {
+            state: { status: 'ready', writable, revision: 23, value: { modelQuotaMode: 'cli' }, base: {}, user: {} },
+            mutate,
+          },
+        }),
+      )
+    const mounted = await mountInDom(render(true))
+    try {
+      await clickElement(ruButton(mounted.container, 'settings.tab.advanced'))
+      const group = mounted.container.querySelector('[role="radiogroup"][aria-label="Модели и квоты"]')!
+      const [acp, cli] = group.querySelectorAll<HTMLButtonElement>('[role="radio"]')
+      expect(cli?.getAttribute('aria-checked')).toBe('true')
+      await clickElement(acp!)
+      expect(acp?.getAttribute('aria-checked')).toBe('true')
+      expect(cli?.disabled).toBe(true)
+      expect(group.closest('[aria-busy="true"]')).not.toBeNull()
+      expect(mutate).toHaveBeenCalledExactlyOnceWith([{ op: 'set', path: ['modelQuotaMode'], value: 'acp' }], 23)
+      await React.act(async () => pending.resolve(false))
+      expect(cli?.getAttribute('aria-checked')).toBe('true')
+      expect(mounted.container.textContent).toContain(tRu('settings.saveFailed'))
+      await mounted.rerender(render(false))
+      expect(group.querySelectorAll('button:disabled')).toHaveLength(2)
+      expect(mounted.container.textContent).toContain(tRu('settings.readonly'))
+    } finally {
+      await mounted.unmount()
+    }
+  })
+
+  it('при смене режима сбрасывает каталог и квоты один раз, игнорирует запоздавшие ответы и показывает кэш с предупреждением', async () => {
+    const change = Promise.withResolvers<void>()
+    const oldModels = Promise.withResolvers<ModelsResult>()
+    const oldQuota = Promise.withResolvers<QuotaSnapshot>()
+    const newModels = Promise.withResolvers<ModelsResult>()
+    const newQuota = Promise.withResolvers<QuotaSnapshot>()
+    const cached = [{ id: 'cache', name: 'Cached model' }]
+    const listModels = vi
+      .fn()
+      .mockResolvedValueOnce({ status: 'ok', models: [{ id: 'old', name: 'Old model' }] })
+      .mockReturnValueOnce(oldModels.promise)
+      .mockReturnValueOnce(newModels.promise)
+      .mockResolvedValueOnce({ status: 'error', models: cached, messageKey: 'rpc.models.refreshFailed' })
+      .mockResolvedValueOnce({ status: 'error', models: cached, messageKey: 'rpc.models.regionUnavailable' })
+      .mockResolvedValue({ status: 'error', models: [], messageKey: 'rpc.models.regionUnavailable' })
+    let changed = false
+    const api = clientForHost({
+      listModels,
+      listAccounts: async () => makeAccounts(),
+      readQuota: ({ force }: { force: boolean }) =>
+        force ? makeQuota({ accountId: 'acc-1' }) : changed ? newQuota.promise : oldQuota.promise,
+      async *watchEvents(signal: AbortSignal) {
+        await change.promise
+        changed = true
+        yield { kind: 'quota-invalidated', timestamp: Date.now() }
+        yield { kind: 'models-changed', timestamp: Date.now() }
+        await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }))
+      },
+    })
+    const stop = api.startEventStream()
+    await api.readCurrentQuota({ force: true })
+    const store = createModelStore({ provider: PROVIDER_ID, model: 'gemini-4-neon' })
+    const { remote } = createFakeSettingsRemote()
+    const mounted = await mountInDom(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(AntigravitySettingsCard, { remote, api }),
+        React.createElement(AgYQuotaPill, { store, api, remote }),
+      ),
+    )
+    const root = mounted.container
+    const pill = root.querySelector('.antigravity-usage-pill')!
+    try {
+      await clickElement(ruButton(root, 'settings.tab.models'))
+      await clickElement(ruButton(root, 'models.refresh'))
+      expect(root.textContent).toContain('Old model')
+      expect(pill.textContent).toContain('86%')
+      await React.act(async () => change.resolve())
+      expect(listModels.mock.calls.map(([req]) => req.force)).toEqual([false, true, false])
+      expect(root.textContent).not.toContain('Old model')
+      expect(root.textContent).not.toContain('86%')
+      expect(api.getCachedCurrentQuota()).toBeNull()
+      expect(api.getCachedAccountQuota('acc-1')).toBeNull()
+      await React.act(async () => {
+        newModels.resolve({ status: 'ok', models: [] })
+        newQuota.resolve(
+          makeQuota({
+            status: 'error',
+            accountId: 'acc-1',
+            groups: [],
+            error: {
+              code: 'region-unavailable',
+              messageKey: 'rpc.quota.regionUnavailable',
+              message: 'raw-error',
+            },
+          }),
+        )
+      })
+      expect(root.textContent).toContain(tRu('models.empty'))
+      expect(pill.getAttribute('aria-label')).toContain(tRu('rpc.quota.regionUnavailable'))
+      await clickElement(ruButton(root, 'models.refresh'))
+      await React.act(async () => {
+        oldModels.resolve({ status: 'ok', models: [{ id: 'late', name: 'Late model' }] })
+        oldQuota.resolve(makeQuota({ accountId: 'acc-1' }))
+      })
+      expect(root.textContent).not.toMatch(/Late model|86%/)
+      expect(api.getCachedCurrentQuota()).toBeNull()
+      expect(api.getCachedAccountQuota('acc-1')).toBeNull()
+      for (const key of ['rpc.models.refreshFailed', 'rpc.models.regionUnavailable']) {
+        if (key === 'rpc.models.regionUnavailable') await clickElement(ruButton(root, 'models.refresh'))
+        expect(root.textContent).toContain('Cached model')
+        const warning = root.querySelector('[data-kind="warn"]')?.textContent
+        expect(warning).toContain(tRu(key))
+        expect(warning).toContain(tRu('models.cached'))
+      }
+      await React.act(async () => api.notifyAccountChanged({ invalidate: true }))
+      expect(root.textContent).not.toContain('Cached model')
+      expect(root.textContent).not.toContain(tRu('models.cached'))
+      expect(root.textContent).toContain(tRu('rpc.models.regionUnavailable'))
+    } finally {
+      stop()
+      await mounted.unmount()
+    }
+  })
+
+  it('после разрыва watchEvents очищает квоту в меню и плашке и перечитывает её один раз', async () => {
+    const disconnect = Promise.withResolvers<void>()
+    let first = true
+    const readQuota = vi
+      .fn()
+      .mockResolvedValueOnce(makeQuota({ accountId: 'acc-1' }))
+      .mockResolvedValue(
+        makeQuota({
+          status: 'error',
+          accountId: 'acc-1',
+          groups: [],
+          error: { code: 'request-failed', message: 'offline' },
+        }),
+      )
+    const api = clientForHost({
+      listAccounts: async () => makeAccounts(),
+      readQuota,
+      async *watchEvents(signal: AbortSignal) {
+        if (first) {
+          first = false
+          await disconnect.promise
+          return
+        }
+        await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }))
+      },
+    })
+    const stop = api.startEventStream()
+    const store = createModelStore({ provider: PROVIDER_ID, model: 'gemini-4-neon' })
+    const mounted = await mountInDom(
+      React.createElement(
+        UiProvider,
+        null,
+        React.createElement(AgYQuotaPill, { store, api }),
+        React.createElement(AgYModelMenuOption, { store, api, openPane: () => undefined }),
+      ),
+    )
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      expect(mounted.container.querySelector('[role="menuitem"]')?.textContent).toContain('86%')
+      expect(readQuota).toHaveBeenCalledOnce()
+      await React.act(async () => disconnect.resolve())
+      expect(api.isEventStreamConnected()).toBe(false)
+      await React.act(async () => {
+        await vi.advanceTimersToNextTimerAsync()
+      })
+      expect(api.isEventStreamConnected()).toBe(true)
+      expect(readQuota).toHaveBeenCalledTimes(2)
+      expect(api.getCachedCurrentQuota()).toBeNull()
+      expect(api.getCachedAccountQuota('acc-1')).toBeNull()
+      expect(mounted.container.textContent).not.toContain('86%')
+      expect(mounted.container.textContent).toContain(tRu('quota.readFailed'))
+    } finally {
+      stop()
+      vi.useRealTimers()
+      await mounted.unmount()
+    }
   })
 
   it('показывает ровно одну плашку и меняет слот, вид и активный аккаунт без перезапуска клиента', async () => {

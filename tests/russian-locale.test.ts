@@ -53,14 +53,18 @@ describe('Русский интерфейс Antigravity ACP', () => {
     expect(dispose).toHaveBeenCalledTimes(3)
   })
 
-  it('переводит все пользовательские строки, но не изменяет URL, JSON, знаки и название продукта', () => {
+  it('переводит строки интерфейса, сохраняя технические сокращения, URL, JSON, знаки и название продукта', () => {
     const technical = [
       'settings.pageTitle',
+      'advanced.modelQuotaMode.acp',
+      'advanced.modelQuotaMode.cli',
       'accounts.gatewayUrlPlaceholder',
       'accounts.gatewayJsonPlaceholder',
       'quota.separator',
       'error.withDetail',
     ]
+    expect(CLIENT_LOCALE_RU['advanced.modelQuotaMode.acp']).toBe('ACP')
+    expect(CLIENT_LOCALE_RU['advanced.modelQuotaMode.cli']).toBe('CLI')
     for (const [key, value] of Object.entries(CLIENT_LOCALE_RU)) {
       expect(value, key).not.toMatch(/\p{Script=Han}/u)
       if (technical.includes(key)) expect(value, key).toBe(CLIENT_LOCALE_EN[key])

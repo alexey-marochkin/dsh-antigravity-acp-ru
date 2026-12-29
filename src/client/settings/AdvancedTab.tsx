@@ -21,6 +21,7 @@ import {
 import React from 'react'
 import { errorMessage } from '../../shared/guards.js'
 import {
+  MODEL_QUOTA_MODES,
   QUOTA_PILL_PLACEMENTS,
   QUOTA_PILL_STYLES,
   type StorageMaintenanceAction,
@@ -192,10 +193,39 @@ export function AdvancedTab({
       ? { id: storage.accountId, name: displayAccountAlias(storage.alias, t) }
       : null
   const canMaintain = active && !disabled && storageBusy === 'idle' && Boolean(storageTarget)
+  const modePending = settings.isPending('modelQuotaMode')
 
   return (
     <Stack gap="16px">
+      <style>{`
+        .antigravity-pill-options { max-width: 100%; flex-wrap: wrap; }
+        .antigravity-pill-options [role="radio"] { min-width: 44px; min-height: 44px; overflow-wrap: anywhere; }
+      `}</style>
       <SettingsGroup title={t('advanced.group.connection')}>
+        <SettingsRow
+          title={t('advanced.modelQuotaMode.label')}
+          description={t('advanced.modelQuotaMode.desc')}
+          note={t('advanced.modelQuotaMode.note')}
+          controlWidth="wide"
+          disabled={disabled}
+          busy={modePending}
+          error={formatRowError(settings.errorOf('modelQuotaMode'))}
+          onRetry={() => void settings.retry('modelQuotaMode')}
+          control={
+            <SegmentedControl
+              className="antigravity-pill-options"
+              ariaLabel={t('advanced.modelQuotaMode.label')}
+              value={settings.value.modelQuotaMode}
+              disabled={disabled}
+              options={MODEL_QUOTA_MODES.map((value) => ({
+                value,
+                label: t(`advanced.modelQuotaMode.${value}`),
+                disabled: modePending && value !== settings.value.modelQuotaMode,
+              }))}
+              onChange={(value) => void settings.setField('modelQuotaMode', value)}
+            />
+          }
+        />
         <SettingsRow
           title={t('advanced.proxyUrl.label')}
           controlWidth="wide"
@@ -292,10 +322,6 @@ export function AdvancedTab({
             />
           }
         />
-        <style>{`
-          .antigravity-pill-options { max-width: 100%; flex-wrap: wrap; }
-          .antigravity-pill-options [role="radio"] { min-height: 44px; overflow-wrap: anywhere; }
-        `}</style>
         <SettingsRow
           title={t('advanced.quotaPillPlacement.label')}
           description={t(`advanced.quotaPillPlacement.desc.${settings.value.quotaPillPlacement}`)}

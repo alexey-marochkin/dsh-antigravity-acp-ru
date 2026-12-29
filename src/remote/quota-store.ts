@@ -1,20 +1,15 @@
-/**
- * Host 侧现代化额度快照状态机与持久化缓存（`QuotaStore`）：
- *
- * - 支持 `mode: 'swr'` 毫秒级非阻塞读数（直接返回内存/磁盘缓存或 `loading`，后台异步执行 `agy usage --json`
- *   并通过 `onQuotaUpdated` 经 `watchEvents` 流实时推送给所有浏览器标签页），彻底消除慢子进程长时间占用
- *   HTTP `/api/antigravity/readQuota` 触发反向代理 HTTP 502；
- * - 保留默认 `mode: 'sync'` 兼容语义（供直调/脚本/单测使用），同步刷新同样落盘并广播；
- * - 磁盘快照原子持久化到 `<cacheDir>/quota-snapshots.json`，Host 重启后零冷启白屏；
- * - 严格按 `(accountId, revision)` 隔离单飞任务，账号重登/删除/插件卸载时立刻中止在途子进程并丢弃陈旧结果。
- */
+/** Источник квоты фиксируется выбором пользователя. SWR сразу отдаёт кэш и обновляет его
+ * в фоне; синхронное чтение используется в том числе для проверки перед автосменой аккаунта. */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { AccountsManager } from '../accounts/manager.js'
+import { isValidAccountId } from '../accounts/store.js'
+import { withAbort } from '../core/abort.js'
 import { errorMessage, isRecord } from '../core/guards.js'
 import { type CliRun, fetchAgyUsage, QUOTA_CACHE_MS } from '../runtime/agy-cli.js'
 import { redactSensitiveText } from '../runtime/redact.js'
 import {
+  type ModelQuotaMode,
   parseQuotaSnapshot,
   parseReadQuotaRequest,
   type QuotaSnapshot,
@@ -23,7 +18,7 @@ import {
 import { writeAtomicJson } from '../storage/atomic-fs.js'
 
 const QUOTA_CACHE_FILE = 'quota-snapshots.json'
-const QUOTA_CACHE_SCHEMA_VERSION = 1
+const QUOTA_CACHE_SCHEMA_VERSION = 2
 /** 磁盘持久化快照最长保留 7 天，避免过老数据误导展示。 */
 const MAX_DISK_SNAPSHOT_AGE_MS = 7 * 24 * 60 * 60 * 1000
 /** 非强制刷新遇到错误后的最短重试冷却（防止高频抖动雪崩拉起子进程）。 */
@@ -36,15 +31,25 @@ interface ResolvedAccountRef {
   readonly authKind?: 'oauth' | 'gateway'
 }
 
+/** Не переносим запрос с предыдущего профиля на изменившийся каталог или тип авторизации. */
+function sameAccount(current: ResolvedAccountRef | undefined, previous: ResolvedAccountRef): boolean {
+  return (
+    current?.id === previous.id &&
+    current.revision === previous.revision &&
+    current.home === previous.home &&
+    current.authKind === previous.authKind
+  )
+}
+
 interface QuotaCacheEntry {
-  revision?: number
+  readonly account: ResolvedAccountRef
   quota?: QuotaSnapshot
   quotaAt?: number
+  lastError?: QuotaSnapshot
   lastErrorAt?: number
   hydratedFromDisk?: boolean
   inflight?: Promise<QuotaSnapshot>
   inflightForced?: boolean
-  inflightRevision?: number
   inflightAbort?: AbortController
 }
 
@@ -55,17 +60,43 @@ interface PersistedQuotaEntry {
 
 interface PersistedQuotaFile {
   readonly version: number
+  readonly modelQuotaMode: ModelQuotaMode
   readonly entries: Record<string, PersistedQuotaEntry>
 }
 
+type QuotaLoader = (home: string, signal: AbortSignal) => Promise<QuotaSnapshot>
+
 export interface QuotaStoreOptions {
   readonly accounts: Pick<AccountsManager, 'active' | 'resolve'>
+  readonly modelQuotaMode?: ModelQuotaMode
+  readonly loadHttpQuota?: QuotaLoader
   readonly resolveCli?: () => { run: CliRun; cliPath: string } | undefined
   readonly readPlanName?: (accountId: string) => string | undefined
   readonly cacheDir?: string
   readonly onQuotaUpdated?: (accountId: string, snapshot: QuotaSnapshot) => void
   readonly now?: () => number
   readonly log?: { info(message: string): void; warn(message: string, error?: unknown): void }
+}
+
+/** Не переносим текст или показатели из отменённого запроса в новый режим. */
+function failedSnapshot(now: number, message: string): QuotaSnapshot {
+  return {
+    status: 'error',
+    updatedAt: new Date(now).toISOString(),
+    groups: [],
+    error: { code: 'request-failed', message },
+  }
+}
+
+/** Только для отображения: не выдаём предыдущие показатели за успешный ответ источника. */
+function withPreviousQuota(failure: QuotaSnapshot, previous?: QuotaSnapshot): QuotaSnapshot {
+  if (
+    !previous?.groups.length ||
+    failure.error?.code === 'gateway-unsupported' ||
+    failure.error?.code === 'account-missing'
+  )
+    return failure
+  return { ...failure, groups: previous.groups, ...(previous.plan ? { plan: previous.plan } : {}), stale: true }
 }
 
 function cliMissingSnapshot(updatedAt: string): QuotaSnapshot {
@@ -120,43 +151,59 @@ export class QuotaStore {
   readonly #disposeController = new AbortController()
   readonly #cacheFilePath: string | undefined
   readonly #now: () => number
+  #modelQuotaMode: ModelQuotaMode
+  #modeGeneration = 0
   #persistChain: Promise<void> = Promise.resolve()
 
   constructor(options: QuotaStoreOptions) {
     this.#options = options
+    this.#modelQuotaMode = options.modelQuotaMode ?? 'cli'
     this.#now = options.now ?? (() => Date.now())
     this.#cacheFilePath = options.cacheDir ? join(options.cacheDir, QUOTA_CACHE_FILE) : undefined
     this.#loadFromDisk()
   }
 
-  /** 读取指定或当前活跃账号额度（`mode: 'swr'` 毫秒级非阻塞返回 + 后台刷新推送；默认 `'sync'`）。 */
-  async read(request?: ReadQuotaRequest): Promise<QuotaSnapshot> {
-    const parsed = parseReadQuotaRequest(request)
-    if (parsed?.mode === 'swr') {
-      return this.#readSwr(parsed)
-    }
-    return this.#readSync(parsed, 0)
+  get modelQuotaMode(): ModelQuotaMode {
+    return this.#modelQuotaMode
   }
 
-  /** 清理指定账号（或全部）缓存并中止其在途后台刷新，防止重登/删除后回写旧快照。 */
+  /** Смена источника отменяет чтения и сбрасывает кэш всех аккаунтов, в том числе на диске. */
+  setModelQuotaMode(mode: ModelQuotaMode): void {
+    if (mode === this.#modelQuotaMode || this.#disposeController.signal.aborted) return
+    this.#modelQuotaMode = mode
+    this.#modeGeneration++
+    this.invalidate()
+  }
+
+  /** Проверяем поколение и при возврате из кэша: за время ожидания режим мог смениться дважды. */
+  async read(request?: ReadQuotaRequest): Promise<QuotaSnapshot> {
+    const parsed = parseReadQuotaRequest(request)
+    const generation = this.#modeGeneration
+    if (!this.#disposeController.signal.aborted) {
+      const result = await (parsed?.mode === 'swr' ? this.#readSwr(parsed) : this.#readSync(parsed, 0))
+      if (generation === this.#modeGeneration && !this.#disposeController.signal.aborted) return result
+    }
+    return { ...failedSnapshot(this.#now(), 'Чтение квоты отменено.'), stale: true, refreshing: false }
+  }
+
+  /** Сначала отвязываем кэш: обработчики отмены могут синхронно инициировать новое чтение. */
   invalidate(accountId?: string): void {
     if (accountId === undefined) {
-      for (const entry of this.#entries.values()) {
-        entry.inflightAbort?.abort()
-      }
+      const entries = [...this.#entries.values()]
       this.#entries.clear()
+      for (const entry of entries) entry.inflightAbort?.abort()
       this.#schedulePersist()
       return
     }
     const existing = this.#entries.get(accountId)
     if (existing) {
-      existing.inflightAbort?.abort()
       this.#entries.delete(accountId)
+      existing.inflightAbort?.abort()
       this.#schedulePersist()
     }
   }
 
-  /** 卸载清理：立即中止所有在途 `agy usage --json` 子进程。 */
+  /** Останавливаем и HTTP-запросы, и чтения через дочерний процесс CLI. */
   dispose(): void {
     this.#disposeController.abort()
     for (const entry of this.#entries.values()) {
@@ -175,18 +222,14 @@ export class QuotaStore {
     if (account.authKind === 'gateway') {
       return gatewayUnsupportedSnapshot(new Date(now).toISOString(), account.id, parsed.model)
     }
-    const cli = this.#options.resolveCli?.()
-    if (!cli) {
-      return this.#decorate(cliMissingSnapshot(new Date(now).toISOString()), account.id, parsed.model, {
-        stale: false,
-        refreshing: false,
-      })
-    }
-
     const force = parsed.force === true
-    const entry = this.#entryFor(account.id)
-    const sameRevision = entry.revision === undefined || entry.revision === account.revision
-    const cached = sameRevision ? entry.quota : undefined
+    const entry = this.#entryFor(account)
+    const cached = entry.lastError ?? entry.quota
+    const source = this.#resolveSource()
+    if (typeof source !== 'function') {
+      const failure = withPreviousQuota(source, entry.quota)
+      return this.#decorate(failure, account.id, parsed.model, { stale: !!failure.stale, refreshing: false })
+    }
     const hasOkCache = cached?.status === 'ok'
     const isFreshOk =
       hasOkCache && !entry.hydratedFromDisk && entry.quotaAt !== undefined && now - entry.quotaAt < QUOTA_CACHE_MS
@@ -207,22 +250,15 @@ export class QuotaStore {
 
     if (inErrorCooldown) {
       return this.#decorate(cached!, account.id, parsed.model, {
-        stale: false,
+        stale: !!cached?.stale,
         refreshing: false,
       })
     }
 
     // 后台异步启动/复用单飞刷新，绝不阻塞当前 HTTP 请求。
-    void this.#startBackgroundRefresh(account, entry, force, 0)
+    void this.#startBackgroundRefresh(entry, force, 0, source)
 
-    if (hasOkCache) {
-      return this.#decorate(cached!, account.id, parsed.model, {
-        stale: true,
-        refreshing: true,
-      })
-    }
-
-    if (cached && cached.status === 'error' && cached.groups.length > 0) {
+    if (cached && (hasOkCache || cached.groups.length > 0)) {
       return this.#decorate(cached, account.id, parsed.model, {
         stale: true,
         refreshing: true,
@@ -253,25 +289,30 @@ export class QuotaStore {
       return gatewayUnsupportedSnapshot(new Date(this.#now()).toISOString(), account.id, parsed?.model)
     }
     const force = parsed?.force === true
-    const entry = this.#entryFor(account.id)
+    const entry = this.#entryFor(account)
+    const generation = this.#modeGeneration
+    let result: QuotaSnapshot | undefined
 
     while (entry.inflight) {
-      const existing = entry.inflight
-      if ((!force || entry.inflightForced) && entry.inflightRevision === account.revision) {
-        const result = await existing
-        return this.#finalizeSync(result, parsed, account, entry, depth)
-      }
-      const previous = await existing.catch(() => undefined)
-      if (previous && (this.#disposeController.signal.aborted || this.#entries.get(account.id) !== entry)) {
-        return this.#finalizeSync(previous, parsed, account, entry, depth)
+      const reuse = !force || entry.inflightForced
+      const previous = await entry.inflight
+      if (this.#disposeController.signal.aborted || generation !== this.#modeGeneration) return previous
+      if (
+        reuse ||
+        this.#entries.get(account.id) !== entry ||
+        !sameAccount(this.#resolveAccount(requestedId), account)
+      ) {
+        result = previous
+        break
       }
     }
 
-    const result = await this.#runSingleFlight(account, entry, force, { broadcast: true })
+    result ??= await this.#runSingleFlight(entry, force, this.#resolveSource())
+    if (generation !== this.#modeGeneration) return result
     return this.#finalizeSync(result, parsed, account, entry, depth)
   }
 
-  /** Даже если CLI завершился успешно после сброса кэша, выгрузки или смены ревизии,
+  /** Даже если запрос завершился успешно после сброса кэша, выгрузки или смены ревизии,
    * запоздавший ответ не должен разрешать автоматическое переключение. */
   async #finalizeSync(
     result: QuotaSnapshot,
@@ -282,8 +323,10 @@ export class QuotaStore {
   ): Promise<QuotaSnapshot> {
     const current = this.#resolveAccount(request?.accountId)
     if (!current) return accountMissingSnapshot(new Date(this.#now()).toISOString(), request?.model)
-    const changed =
-      current.id !== account.id || current.revision !== account.revision || current.authKind !== account.authKind
+    if (current.authKind === 'gateway') {
+      return gatewayUnsupportedSnapshot(new Date(this.#now()).toISOString(), current.id, request?.model)
+    }
+    const changed = !sameAccount(current, account)
     const disposed = this.#disposeController.signal.aborted
     if (!disposed && changed && depth < 2) {
       return this.#readSync(request, depth + 1)
@@ -295,169 +338,147 @@ export class QuotaStore {
   /* ── 后台单飞执行引擎 ────────────────────────────────────────────── */
 
   async #startBackgroundRefresh(
-    account: ResolvedAccountRef,
     entry: QuotaCacheEntry,
     force: boolean,
     depth: number,
+    source: QuotaLoader,
   ): Promise<void> {
     if (this.#disposeController.signal.aborted) return
-    if (entry.inflight) {
-      if ((!force || entry.inflightForced) && entry.inflightRevision === account.revision) {
-        return
-      }
-      if (entry.inflightRevision !== account.revision) {
-        entry.inflightAbort?.abort()
-      }
+    const { account } = entry
+    while (entry.inflight) {
+      if (!force || entry.inflightForced) return
       await entry.inflight.catch(() => undefined)
-      if (this.#disposeController.signal.aborted) return
+      if (this.#disposeController.signal.aborted || this.#entries.get(account.id) !== entry) return
     }
 
-    const latest = this.#options.accounts.resolve(account.id)
-    if (!latest || latest.authKind === 'gateway') return
-    const target: ResolvedAccountRef = {
-      id: latest.id,
-      home: latest.home,
-      revision: latest.revision,
-    }
-    const targetEntry = this.#entryFor(target.id)
-    await this.#runSingleFlight(target, targetEntry, force, { broadcast: true, backgroundDepth: depth })
+    const latest = this.#resolveAccount(account.id, false)
+    if (!latest || latest.authKind === 'gateway' || this.#entries.get(account.id) !== entry) return
+    await this.#runSingleFlight(this.#entryFor(latest), force, source, depth)
   }
 
+  /** Выбираем только один источник. Отсутствие клиента не разрешает обращение к другому. */
+  #resolveSource(): QuotaLoader | QuotaSnapshot {
+    if (this.#modelQuotaMode === 'acp') {
+      return this.#options.loadHttpQuota ?? failedSnapshot(this.#now(), 'HTTP-клиент квот не настроен.')
+    }
+    const cli = this.#options.resolveCli?.()
+    if (!cli) return cliMissingSnapshot(new Date(this.#now()).toISOString())
+    return (home, signal) => fetchAgyUsage(cli.run, cli.cliPath, home, signal)
+  }
+
+  /** Одно чтение на ревизию. Результат попадает в кэш и события только после проверки владельца. */
   async #runSingleFlight(
-    account: ResolvedAccountRef,
     entry: QuotaCacheEntry,
     force: boolean,
-    opts: { readonly broadcast: boolean; readonly backgroundDepth?: number },
+    source: QuotaLoader | QuotaSnapshot,
+    backgroundDepth?: number,
   ): Promise<QuotaSnapshot> {
+    const { account } = entry
+    const cached =
+      !force &&
+      !entry.lastError &&
+      !entry.hydratedFromDisk &&
+      entry.quotaAt !== undefined &&
+      this.#now() - entry.quotaAt < QUOTA_CACHE_MS
+        ? entry.quota
+        : undefined
     const abort = new AbortController()
-    const run = this.#fetchQuotaForAccount(account, entry, force, abort.signal).finally(() => {
+    entry.inflightAbort = abort
+    const pending =
+      typeof source !== 'function'
+        ? Promise.resolve(source)
+        : cached
+          ? Promise.resolve(cached)
+          : this.#fetchQuotaForAccount(account, source, abort.signal)
+    const run = pending.finally(() => {
       if (entry.inflight === run) {
         entry.inflight = undefined
         entry.inflightForced = false
-        entry.inflightRevision = undefined
         entry.inflightAbort = undefined
       }
     })
     entry.inflight = run
     entry.inflightForced = force
-    entry.inflightRevision = account.revision
-    entry.inflightAbort = abort
 
     const result = await run
-    if (this.#disposeController.signal.aborted || abort.signal.aborted) {
+    if (this.#disposeController.signal.aborted || abort.signal.aborted || this.#entries.get(account.id) !== entry) {
       return result
     }
 
-    const current = this.#options.accounts.resolve(account.id)
-    if (!current) return result
-    if (current.revision !== account.revision) {
-      const depth = opts.backgroundDepth ?? 0
-      if (opts.backgroundDepth !== undefined && depth < 2) {
-        void this.#startBackgroundRefresh(
-          { id: current.id, home: current.home, revision: current.revision },
-          this.#entryFor(current.id),
-          true,
-          depth + 1,
-        )
+    const current = this.#resolveAccount(account.id, false)
+    if (!current || current.authKind === 'gateway' || this.#entries.get(account.id) !== entry) return result
+    if (!sameAccount(current, account)) {
+      if (backgroundDepth !== undefined && backgroundDepth < 2 && typeof source === 'function') {
+        void this.#startBackgroundRefresh(this.#entryFor(current), true, backgroundDepth + 1, source)
       }
       return result
     }
 
-    if (opts.broadcast) {
-      const decorated = this.#decorate(result, account.id, undefined, { stale: false, refreshing: false })
-      this.#options.onQuotaUpdated?.(account.id, decorated)
+    if (result.status === 'ok' && !cached) {
+      entry.quota = result
+      entry.quotaAt = this.#now()
+      entry.hydratedFromDisk = false
+      delete entry.lastError
+      delete entry.lastErrorAt
+      this.#schedulePersist()
+    } else if (result.status === 'error') {
+      entry.lastErrorAt = this.#now()
+      entry.lastError = withPreviousQuota(result, entry.quota)
     }
+
+    const visible = entry.lastError ?? result
+    const decorated = this.#decorate(visible, account.id, undefined, { stale: !!visible.stale, refreshing: false })
+    this.#options.onQuotaUpdated?.(account.id, decorated)
+    // Синхронный опрос перед автосменой не должен получать устаревшие группы из представления SWR.
     return result
   }
 
+  /** Прерываем ожидание даже тогда, когда источник проигнорировал AbortSignal. */
   async #fetchQuotaForAccount(
     account: ResolvedAccountRef,
-    entry: QuotaCacheEntry,
-    force: boolean,
+    source: QuotaLoader,
     abortSignal: AbortSignal,
   ): Promise<QuotaSnapshot> {
-    const cli = this.#options.resolveCli?.()
-    this.#options.log?.info(
-      `antigravity-acp: 额度取数（账号=${account.id}，force=${force}，cli=${cli ? 'ready' : 'missing'}）`,
-    )
-    const now = this.#now()
+    const signal = AbortSignal.any([this.#disposeController.signal, abortSignal])
     try {
-      if (!cli) {
-        return cliMissingSnapshot(new Date(now).toISOString())
-      }
-      const sameRevision = entry.revision === account.revision
-      const quotaCached =
-        !force &&
-        sameRevision &&
-        !entry.hydratedFromDisk &&
-        entry.quota !== undefined &&
-        entry.quotaAt !== undefined &&
-        now - entry.quotaAt < QUOTA_CACHE_MS &&
-        entry.quota.status === 'ok'
-
-      if (quotaCached) return entry.quota!
-
-      const signal = AbortSignal.any([this.#disposeController.signal, abortSignal])
-      const freshQuota = await fetchAgyUsage(cli.run, cli.cliPath, account.home, signal)
-
-      if (signal.aborted) return freshQuota
-
-      // 仅在仍属有效条目且未发生更晚的账号重登/清理时提交结果。
-      if (
-        this.#entries.get(account.id) === entry &&
-        (entry.revision === undefined || account.revision >= entry.revision)
-      ) {
-        entry.revision = account.revision
-        if (freshQuota.status === 'ok') {
-          entry.quota = freshQuota
-          entry.quotaAt = this.#now()
-          entry.hydratedFromDisk = false
-          delete entry.lastErrorAt
-          this.#schedulePersist()
-        } else {
-          entry.lastErrorAt = this.#now()
-          if (!sameRevision || !entry.quota || entry.quota.status !== 'ok') {
-            entry.quota = freshQuota
-            entry.hydratedFromDisk = false
-            delete entry.quotaAt
-          }
-        }
-      }
-
-      return freshQuota
+      signal.throwIfAborted()
+      return await withAbort(source(account.home, signal), signal, 'Чтение квоты отменено.')
     } catch (error) {
+      if (signal.aborted) return failedSnapshot(this.#now(), 'Чтение квоты отменено.')
       const message = redactSensitiveText(errorMessage(error))
       this.#options.log?.warn(`antigravity-acp: 额度取数失败（账号=${account.id}）：${message}`)
-      if (this.#entries.get(account.id) === entry) {
-        entry.lastErrorAt = this.#now()
-      }
-      return {
-        status: 'error',
-        updatedAt: new Date(this.#now()).toISOString(),
-        groups: [],
-        error: { code: 'request-failed', message },
-      }
+      return failedSnapshot(this.#now(), message)
     }
   }
 
   /* ── 辅助与磁盘快照持久化 ────────────────────────────────────────── */
 
-  #resolveAccount(id?: string): ResolvedAccountRef | undefined {
-    if (id !== undefined) {
-      const found = this.#options.accounts.resolve(id)
-      if (!found) throw new Error('账号不存在或已删除')
-      return { id: found.id, home: found.home, revision: found.revision, authKind: found.authKind }
+  /** Менеджер проверяет изолированный вход и возвращает его рабочий HOME. Признаки шлюза
+   * приоритетнее старой метки OAuth. Удалённая карточка при фоновом чтении просто пропускается. */
+  #resolveAccount(id?: string, required = id !== undefined): ResolvedAccountRef | undefined {
+    const found = id === undefined ? this.#options.accounts.active() : this.#options.accounts.resolve(id)
+    if (
+      !found?.home?.trim() ||
+      !isValidAccountId(found.id) ||
+      (id !== undefined && found.id !== id) ||
+      ('system' in found && found.system)
+    ) {
+      if (required) throw new Error('账号不存在或已删除')
+      return undefined
     }
-    const found = this.#options.accounts.active()
-    if (!found) return undefined
-    return { id: found.id, home: found.home, revision: found.revision, authKind: found.authKind }
+    const authKind = found.gatewayDigest || found.gatewayHost ? 'gateway' : found.authKind
+    return { id: found.id, home: found.home, revision: found.revision, authKind }
   }
 
-  #entryFor(key: string): QuotaCacheEntry {
-    let entry = this.#entries.get(key)
-    if (!entry) {
-      entry = {}
-      this.#entries.set(key, entry)
+  /** Смена рабочего HOME изолированной карточки тоже меняет владельца данных и активного чтения. */
+  #entryFor(account: ResolvedAccountRef): QuotaCacheEntry {
+    const current = this.#entries.get(account.id)
+    if (current && sameAccount(current.account, account)) return current
+    const entry = { account }
+    this.#entries.set(account.id, entry)
+    if (current) {
+      current.inflightAbort?.abort()
+      this.#schedulePersist()
     }
     return entry
   }
@@ -485,18 +506,25 @@ export class QuotaStore {
     try {
       const raw = readFileSync(this.#cacheFilePath, 'utf8')
       const parsed: unknown = JSON.parse(raw)
-      if (!isRecord(parsed) || parsed.version !== QUOTA_CACHE_SCHEMA_VERSION || !isRecord(parsed.entries)) return
+      if (
+        !isRecord(parsed) ||
+        parsed.version !== QUOTA_CACHE_SCHEMA_VERSION ||
+        parsed.modelQuotaMode !== this.#modelQuotaMode ||
+        !isRecord(parsed.entries)
+      )
+        return
       const now = this.#now()
       for (const [accountId, item] of Object.entries(parsed.entries)) {
         if (!isRecord(item) || typeof item.savedAt !== 'number' || !Number.isFinite(item.savedAt)) continue
         if (now - item.savedAt > MAX_DISK_SNAPSHOT_AGE_MS) continue
         try {
           const snapshot = parseQuotaSnapshot(item.snapshot)
-          if (snapshot.status !== 'ok') continue
-          const resolved = this.#options.accounts.resolve(accountId)
-          if (!resolved) continue
+          if (snapshot.status !== 'ok' || snapshot.error || (snapshot.accountId && snapshot.accountId !== accountId))
+            continue
+          const resolved = this.#resolveAccount(accountId, false)
+          if (!resolved || resolved.authKind === 'gateway') continue
           this.#entries.set(accountId, {
-            revision: resolved.revision,
+            account: resolved,
             quota: snapshot,
             quotaAt: item.savedAt,
             hydratedFromDisk: true,
@@ -520,7 +548,11 @@ export class QuotaStore {
         entries[accountId] = { savedAt: entry.quotaAt, snapshot: clean }
       }
     }
-    const payload: PersistedQuotaFile = { version: QUOTA_CACHE_SCHEMA_VERSION, entries }
+    const payload: PersistedQuotaFile = {
+      version: QUOTA_CACHE_SCHEMA_VERSION,
+      modelQuotaMode: this.#modelQuotaMode,
+      entries,
+    }
     this.#persistChain = this.#persistChain
       .then(() => writeAtomicJson(filePath, payload, { fsync: false }))
       .catch((error) => {

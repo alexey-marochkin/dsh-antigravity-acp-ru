@@ -283,6 +283,14 @@ export function createAntigravityClientApi(
     inflightCurrent.clear()
   }
 
+  // При смене источника квот сбрасываем все снимки и не принимаем результаты прежних запросов.
+  const invalidateAllQuotas = (): void => {
+    globalQuotaEpoch += 1
+    invalidateCurrentQuota()
+    accountQuotaCache.clear()
+    inflightAccount.clear()
+  }
+
   const clearInflightForAccount = (accountId: string): void => {
     const prefix = `${accountId}:`
     for (const key of inflightAccount.keys()) {
@@ -316,14 +324,7 @@ export function createAntigravityClientApi(
 
   const notifyAccountChanged = (options?: { invalidate?: boolean }): void => {
     bumpAccountsEpoch()
-    if (options?.invalidate) {
-      globalQuotaEpoch += 1
-      currentQuotaEpoch += 1
-      currentQuotaCache = null
-      accountQuotaCache.clear()
-      inflightCurrent.clear()
-      inflightAccount.clear()
-    }
+    if (options?.invalidate) invalidateAllQuotas()
     for (const listener of accountListeners) listener()
   }
 
@@ -414,7 +415,8 @@ export function createAntigravityClientApi(
           invalidateCurrentQuota()
         }
       } else {
-        notifyAccountChanged({ invalidate: true })
+        // Смена режима не меняет аккаунт. Каталог обновит отдельное событие models-changed.
+        invalidateAllQuotas()
       }
     } else if (event.kind === 'quota-updated' && event.snapshot) {
       const snapshot = event.snapshot
@@ -578,6 +580,8 @@ export function createAntigravityClientApi(
             streamConnected = true
             if (hadDisconnect) {
               hadDisconnect = false
+              // Пока поток был недоступен, могли смениться источник квот или аккаунт.
+              invalidateAllQuotas()
               for (const listener of reconnectListeners) {
                 try {
                   listener()

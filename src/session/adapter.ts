@@ -25,7 +25,8 @@ import { throwIfAborted, withAbort } from '../core/abort.js'
 import { toLlmError } from '../core/errors.js'
 import type { AgentLink, AgentLinkHandlers } from '../protocol/agent-link.js'
 import { PROVIDER_ID } from '../shared/rpc-contract.js'
-import type { CatalogStore } from './catalog-store.js'
+import type { CatalogStore, SessionModelsContainer } from './catalog-store.js'
+import { findModelSelector } from './model-router.js'
 import { classifyTurnOutcome, RoundOrchestrator, type RoundOrchestratorDeps } from './round-orchestrator.js'
 import { SessionCoordinator } from './session-coordinator.js'
 import type { LifecycleAccountRef, LifecycleLog } from './session-lifecycle.js'
@@ -255,7 +256,10 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
     await this.#syncAccount(signal)
     const account = this.#options.resolveAccount?.()
     const accountKey = `${account?.id ?? ''}:${account?.revision ?? 0}`
-    let inflight = this.#discoverInflight?.accountKey === accountKey ? this.#discoverInflight : undefined
+    let inflight =
+      this.#discoverInflight?.accountKey === accountKey && !this.#discoverInflight.abort.signal.aborted
+        ? this.#discoverInflight
+        : undefined
     if (!inflight) {
       if (this.#discoverInflight) {
         this.#discoverInflight.abort.abort(new Error('账号已切换，中止旧账号模型目录探针'))
@@ -307,11 +311,18 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       const latestAccount = this.#options.resolveAccount?.()
       const latestAccountKey = `${latestAccount?.id ?? ''}:${latestAccount?.revision ?? 0}`
       const sameAccount = latestAccountKey === accountKey && this.#catalog.acceptsAccount(account)
-      if (sameAccount) this.#lifecycle.observeSessionTier(session._meta, account)
       try {
-        if (!sameAccount || signal.aborted || this.#disposed) {
-          return await this.#catalog.listVisibleModels(AGY_PROVIDER_ID)
+        if (!sameAccount || signal.aborted || this.#disposed) return []
+        const hasSelector = findModelSelector(session.configOptions)?.options.some((option) => option.value.trim())
+        // Расширение agy может объявить каталог в любом из двух полей вне базового NewSessionResponse.
+        const extra = session as SessionModelsContainer
+        const models = extra.availableModels ?? extra.models?.availableModels
+        const hasModels =
+          Array.isArray(models) && models.some((model) => typeof model?.modelId === 'string' && model.modelId.trim())
+        if (!hasSelector && !hasModels) {
+          throw new Error('В ответе session/new нет каталога моделей ACP.')
         }
+        this.#lifecycle.observeSessionTier(session._meta, account)
         // 探针会话只为读模型清单：它的 currentValue 是 agent 自己的默认档位，
         // 不是用户的思考强度选择，绝不能写进 defaultEffort。
         const beforeShrink = this.#catalog.shrinkDetected

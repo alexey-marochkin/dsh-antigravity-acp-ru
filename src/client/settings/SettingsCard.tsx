@@ -81,8 +81,14 @@ export function AntigravitySettingsCard({
                 <Stack gap="10px">
                   {settingsError ? <Notice kind="error">{settingsError}</Notice> : null}
                   {modelsError ? (
-                    <Notice kind="error" dismissible onDismiss={clearModelsError}>
+                    <Notice
+                      kind={models.length ? 'warn' : 'error'}
+                      role="alert"
+                      dismissible
+                      onDismiss={clearModelsError}
+                    >
                       {modelsError}
+                      {models.length ? ` ${t('models.cached')}` : null}
                     </Notice>
                   ) : null}
                   {readOnly ? <Notice kind="busy">{t('settings.readonly')}</Notice> : null}

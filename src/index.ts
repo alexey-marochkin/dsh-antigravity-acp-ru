@@ -32,7 +32,9 @@ import {
   fetchAgyModels,
 } from './runtime/agy-cli.js'
 import { installAgyCli, resolveDefaultAgyCliInstallDir } from './runtime/agy-cli-install.js'
+import { isRegionUnavailable } from './runtime/agy-usage.js'
 import { resolveCacheDir } from './runtime/binary.js'
+import { fetchCodeAssistQuota } from './runtime/code-assist-quota.js'
 import type { ProxySettings } from './runtime/proxy.js'
 import { createLiveProxiedFetch, resolveHttpsProxy } from './runtime/proxy.js'
 import { redactSensitiveText } from './runtime/redact.js'
@@ -42,7 +44,8 @@ import { HumanTurns } from './session/human-turn.js'
 import { createFileSessionStore } from './session/session-store.js'
 import type { AntigravityPluginConfig } from './settings.js'
 import { liveHostConfig } from './settings.js'
-import type { InstallCliResult } from './shared/rpc-contract.js'
+import { accountKeyOf, asRecord, errorMessage } from './shared/guards.js'
+import { type InstallCliResult, type ModelQuotaMode, normalizeModelQuotaMode } from './shared/rpc-contract.js'
 
 export { AGY_PROVIDER_ID } from './session/adapter.js'
 export type { AntigravityHostConfig } from './settings.js'
@@ -59,6 +62,10 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     )
   }
   const cacheDir = resolveCacheDir()
+  const accountsDir = resolveAccountsDir()
+  let modelQuotaMode = normalizeModelQuotaMode(config.modelQuotaMode)
+  let modeLifetime = new AbortController()
+  let updateQuotaMode: ((mode: ModelQuotaMode) => void) | undefined
 
   const log = {
     info: (message: string) => ctx.logger?.info?.(redactSensitiveText(message)),
@@ -100,7 +107,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   })
 
   const accounts = new AccountsManager({
-    baseDir: resolveAccountsDir(),
+    baseDir: accountsDir,
     authDriver,
     beforeReplaceOrRemoveAccountDir: async (accountId) => {
       await runtimeRef?.retireForAccount(accountId).catch(() => undefined)
@@ -117,9 +124,11 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   const catalog = new CatalogStore({
     cacheDir,
+    modelQuotaMode,
     readHiddenModels: () => config.hiddenModels,
     canReadImages: () => attachmentStore !== undefined,
     loadCliModels: async (_force, signal) => {
+      if (modelQuotaMode !== 'cli') return []
       const cliPath = findCli()
       if (!cliPath) return []
       const account = accounts.active()
@@ -173,7 +182,12 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   const adapter = new AntigravityAcpAdapter({
     catalog,
     isNewUserTurn: (id, messageId, since) => turns.isNew(id, messageId, since),
-    failoverAccountOnQuota: (request) => failover.failover(request),
+    // Устаревший опрос резервных карточек не должен переключить аккаунт после смены источника.
+    failoverAccountOnQuota: (request) =>
+      failover.failover({
+        ...request,
+        signal: request.signal ? AbortSignal.any([request.signal, modeLifetime.signal]) : modeLifetime.signal,
+      }),
     getLink: (handlers, signal) => runtime.getLink(handlers, signal),
     recycleLink: (link) => runtime.recycle(link),
     retireLink: (link) => runtime.retireLink(link),
@@ -236,6 +250,18 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
 
   // 响应隐藏模型、CLI 路径、代理地址与空闲回收时长等即时设置变更。
   ctx.on('loader/volatile-update', (paths) => {
+    if (paths.some((path) => path[0] === 'modelQuotaMode')) {
+      const next = normalizeModelQuotaMode(config.modelQuotaMode)
+      if (modelQuotaMode !== next) {
+        // Отменяем только запросы источника данных. Активные чаты, инструменты и аккаунт не меняются.
+        modelQuotaMode = next
+        modeLifetime.abort()
+        modeLifetime = new AbortController()
+        catalog.setModelQuotaMode(next)
+        updateQuotaMode?.(next)
+        notifyCatalogChanged()
+      }
+    }
     if (paths.some((path) => path[0] === 'hiddenModels')) {
       notifyCatalogChanged()
     }
@@ -269,6 +295,15 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   ctx.plugin(AntigravityRemoteService, {
     accounts,
     cacheDir,
+    modelQuotaMode,
+    loadHttpQuota: (home, signal) => fetchCodeAssistQuota({ accountsDir, home, signal, fetchImpl: pluginFetch }),
+    bindModelQuotaMode: (change) => {
+      updateQuotaMode = change
+      change(modelQuotaMode)
+      return () => {
+        if (updateQuotaMode === change) updateQuotaMode = undefined
+      }
+    },
     bindQuota: (store) => {
       quotaStore = store
       return () => {
@@ -281,6 +316,8 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
       return cliPath ? { run: cliRun, cliPath } : undefined
     },
     listModels: async (force) => {
+      const { signal } = modeLifetime
+      let requested: string | undefined
       try {
         await beforeResolveAccount()
         const activeAccount = accounts.active()
@@ -289,13 +326,23 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
             status: 'ok',
             models: [],
             reason: 'no-account',
-            message: '尚未配置 Antigravity 账号，请前往「账号」页登录、导入 RT 或导入网关配置',
+            message: 'Выберите аккаунт в настройках Antigravity ACP.',
             messageKey: 'rpc.models.noAccount',
           }
         }
-        if (findCli()) await catalog.refreshCliModels(force)
-        else if (force) await adapter.discoverModels()
-        const models = await catalog.listAllModels(AGY_PROVIDER_ID)
+        requested = accountKeyOf(activeAccount)
+        signal.throwIfAborted()
+        // Только явное обновление в режиме ACP открывает служебную сессию без инструментов и prompt.
+        if (force) {
+          if (modelQuotaMode === 'acp') await adapter.discoverModels(signal)
+          else await catalog.refreshCliModels(true, signal)
+        }
+        const models = force
+          ? await catalog.listCachedModels(AGY_PROVIDER_ID)
+          : await catalog.listAllModels(AGY_PROVIDER_ID)
+        if (signal.aborted || requested !== accountKeyOf(accounts.active())) return { status: 'ok', models: [] }
+        // Селектор DSH сохраняет рабочий каталог, но в настройках должна быть видна и ошибка фонового чтения.
+        if (modelQuotaMode === 'cli' && catalog.cliRefreshError) throw catalog.cliRefreshError
         return {
           status: 'ok',
           models: models.map(({ id, name: modelName }) => ({
@@ -304,10 +351,21 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
           })),
         }
       } catch (error) {
+        // Не повторяем запрос и не подменяем источник при отказе. Кэш допустим только для той же карточки.
+        const regional = asRecord(error)?.code === 'region-unavailable' || isRegionUnavailable(errorMessage(error))
+        const cached =
+          requested && !signal.aborted && requested === accountKeyOf(accounts.active())
+            ? await catalog.listCachedModels(AGY_PROVIDER_ID)
+            : []
+        if (signal.aborted || (requested && requested !== accountKeyOf(accounts.active())))
+          return { status: 'ok', models: [] }
         return {
           status: 'error',
-          models: [],
-          message: redactSensitiveText(error instanceof Error ? error.message : String(error)),
+          models: cached.map(({ id, name }) => ({ id, name })),
+          messageKey: regional ? 'rpc.models.regionUnavailable' : 'rpc.models.refreshFailed',
+          message: regional
+            ? 'Google сообщил, что обновление каталога недоступно в текущем регионе.'
+            : 'Не удалось обновить каталог моделей.',
         }
       }
     },
@@ -350,6 +408,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   // 卸载清理闭环（逆序释放）。
   ctx.effect(function* () {
     yield () => {
+      modeLifetime.abort()
       ephemeralCleaner.dispose()
       unsubAccountTiers()
       accountTierNames.clear()

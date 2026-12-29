@@ -9,6 +9,9 @@
 import type { Volatile } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
 import {
+  MODEL_QUOTA_MODES,
+  type ModelQuotaMode,
+  normalizeModelQuotaMode,
   QUOTA_PILL_PLACEMENTS,
   QUOTA_PILL_STYLES,
   type QuotaPillPlacement,
@@ -17,6 +20,7 @@ import {
 
 export interface AntigravityHostConfig {
   acpBackend?: 'cli' | 'auto' | 'standalone'
+  modelQuotaMode?: ModelQuotaMode
   /** 隐藏的模型 ID 列表（不出现在 DSH 模型选择器中；进行中的会话不受影响）。 */
   hiddenModels?: string[]
   /** 官方 agy CLI 路径；留空依次查 AGY_CLI_BIN、PATH 和默认安装目录。 */
@@ -49,6 +53,7 @@ export interface AntigravityHostConfig {
 }
 
 export const LIVE_SETTING_KEYS = [
+  'modelQuotaMode',
   'hiddenModels',
   'agyCliPath',
   'proxyUrl',
@@ -84,6 +89,9 @@ function readSetting<T>(value: T | Volatile<T>): T {
 export function liveHostConfig(config: AntigravityPluginConfig): AntigravityHostConfig {
   return {
     ...config,
+    get modelQuotaMode() {
+      return normalizeModelQuotaMode(readSetting(config.modelQuotaMode))
+    },
     get hiddenModels() {
       return readSetting(config.hiddenModels)
     },
@@ -123,6 +131,10 @@ export function liveHostConfig(config: AntigravityPluginConfig): AntigravityHost
 export const Config = Schema.object({
   // В профилях 1.x уже есть acpBackend. Старый standalone нельзя молча заменить другим аккаунтом.
   acpBackend: Schema.union(['cli', 'auto', 'standalone']).default('cli').hidden(),
+  modelQuotaMode: Schema.union(MODEL_QUOTA_MODES)
+    .default('acp')
+    .volatile()
+    .description('Модели и квоты: ACP и Google Code Assist либо команды CLI. Чат в обоих режимах работает через ACP.'),
   autoSwitchAccountOnQuota: Schema.boolean()
     .default(true)
     .volatile()

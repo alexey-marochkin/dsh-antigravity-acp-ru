@@ -74,7 +74,9 @@ export function ModelsTab({
     }
   }
 
-  const allHidden = rows.length > 0 && enabledIds.size === 0
+  const allHidden = models.length > 0 && enabledIds.size === 0
+  // Сохранённые исключения видны и без каталога, поэтому пустое состояние списка может не появиться.
+  const onlyExceptions = models.length === 0 && rows.length > 0 && !noAccount && !loading && !refreshing
 
   return (
     <Stack gap="10px">
@@ -95,7 +97,8 @@ export function ModelsTab({
         </Notice>
       ) : null}
       {allHidden ? <Notice kind="warn">{t('models.allHiddenWarn')}</Notice> : null}
-      {noAccount && rows.length === 0 && !loading ? (
+      {onlyExceptions ? <Notice kind="info">{t('models.empty')}</Notice> : null}
+      {noAccount && models.length === 0 && !loading ? (
         <EmptyState
           surface="card"
           align="start"

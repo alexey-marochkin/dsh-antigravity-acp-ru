@@ -25,7 +25,7 @@ import React from 'react'
 import { errorMessage } from '../shared/guards.js'
 import { type AccountsResult, type AccountView, PROVIDER_ID, type QuotaSnapshot } from '../shared/rpc-contract.js'
 import { ActionButton } from './ActionButton.js'
-import { mergeQuotaUpdate, useQuotaSnapshot } from './hooks.js'
+import { mergeQuotaUpdate, subscribeQuotaReset, useQuotaSnapshot } from './hooks.js'
 import {
   buildProviderUiMessages,
   type ClientLocaleServiceLike,
@@ -52,12 +52,12 @@ function useCachedQuotaSnapshot(api: AntigravityClientApi, active: boolean): Quo
     const offQuota = api.subscribeCurrentQuota((next) => {
       setData((prev) => mergeQuotaUpdate(prev, next))
     })
-    const offAccount = api.subscribeAccountChanged(() => {
+    const offReset = subscribeQuotaReset(api, () => {
       setData(api.getCachedCurrentQuota())
     })
     return () => {
       offQuota()
-      offAccount()
+      offReset()
     }
   }, [api, active])
 

@@ -20,6 +20,15 @@ export const REMOTE_SERVICE_NAME = 'antigravity'
 export const PROVIDER_ID = 'antigravity-acp'
 export const SETTINGS_ENTRY_ID = 'llm-antigravity-acp'
 
+// Выбор относится только к каталогу и квотам. Диалоги всегда идут по протоколу ACP.
+export const MODEL_QUOTA_MODES = ['acp', 'cli'] as const
+export type ModelQuotaMode = (typeof MODEL_QUOTA_MODES)[number]
+
+// Профили без нового ключа используют прежнее поведение DevOS, независимо от acpBackend.
+export function normalizeModelQuotaMode(value: unknown): ModelQuotaMode {
+  return value === 'cli' ? 'cli' : 'acp'
+}
+
 export const QUOTA_PILL_PLACEMENTS = ['input-right', 'composer-dock'] as const
 export type QuotaPillPlacement = (typeof QUOTA_PILL_PLACEMENTS)[number]
 export const QUOTA_PILL_STYLES = ['bars', 'inline', 'compact'] as const
@@ -67,6 +76,7 @@ export const QUOTA_ERROR_CODES = [
   'account-missing',
   'token-missing',
   'gateway-unsupported',
+  'region-unavailable',
   'verification-required',
   'request-failed',
   'bad-response',

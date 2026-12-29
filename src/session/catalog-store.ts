@@ -9,8 +9,10 @@
  * - 统一管理实测上下文窗口容量与图像输入能力；
  * - 统一应用 `hiddenModels` 过滤，对设置页提供未过滤的完整行。
  */
-import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { createHash } from 'node:crypto'
+import { constants } from 'node:fs'
+import { lstat, open } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import type { SessionConfigOption } from '@agentclientprotocol/sdk'
 import type { LlmModelInfo, LlmModelReasoningInfo, LlmResolvedModelInfo } from '@deepseek-ai/dsh-llm'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
@@ -18,13 +20,15 @@ import { throwIfAborted, withAbort } from '../core/abort.js'
 import { isRecord } from '../core/guards.js'
 import { type CliModelEntry, effortRank, foldCliModelFamilies, TIER_LABELS } from '../shared/model-families.js'
 import { canonicalHiddenModels } from '../shared/model-groups.js'
-import { PROVIDER_ID } from '../shared/rpc-contract.js'
+import { type ModelQuotaMode, PROVIDER_ID } from '../shared/rpc-contract.js'
 import { writeAtomicJson } from '../storage/atomic-fs.js'
 import type { ThoughtLevelSelector } from './model-router.js'
 import { findModelSelector, findThoughtLevelSelector } from './model-router.js'
 
 const CATALOG_CACHE_FORMAT = 3
 const CATALOG_FILE = 'catalog.json'
+const LEGACY_ACP_VERSION = '1.5.2'
+const MAX_CATALOG_BYTES = 2 * 1024 * 1024
 
 export interface CatalogModelEntry {
   id: string
@@ -71,6 +75,7 @@ export interface SessionModelsContainer {
 
 export interface CatalogStoreOptions {
   cacheDir?: string
+  modelQuotaMode?: ModelQuotaMode
   readHiddenModels?: () => readonly string[] | undefined
   canReadImages?: () => boolean
   loadCliModels?: (force?: boolean, signal?: AbortSignal) => Promise<readonly CliModelEntry[]>
@@ -111,8 +116,8 @@ function sanitizeCachedThoughtOptions(raw: unknown): ThoughtLevelSelector['optio
   const cleaned: Array<{ value: string; name: string; description?: string }> = []
   for (const item of raw) {
     if (!isRecord(item)) continue
-    if (typeof item.value !== 'string' || item.value.length === 0) continue
-    if (typeof item.name !== 'string' || item.name.length === 0) continue
+    if (typeof item.value !== 'string' || item.value.trim().length === 0) continue
+    if (typeof item.name !== 'string' || item.name.trim().length === 0) continue
     if (item.description !== undefined && typeof item.description !== 'string') continue
     cleaned.push({
       value: item.value,
@@ -163,20 +168,107 @@ function isStateEmpty(state: ModelCatalogState): boolean {
   )
 }
 
+/** Не передаём в RPC вывод процесса, пути, содержимое переменных окружения и исходное исключение. */
+function cliModelsError(error?: unknown): Error {
+  if (isRecord(error) && error.code === 'region-unavailable') {
+    return Object.assign(new Error('Список моделей недоступен в этом регионе.'), { code: 'region-unavailable' })
+  }
+  return Object.assign(new Error('Не удалось получить список моделей CLI.'), { code: 'cli-models-unavailable' })
+}
+
+/** Для имён файлов используются только хеши, а не идентификаторы из настроек. */
+function cacheKey(scope: string): string {
+  return createHash('sha256').update(scope).digest('hex')
+}
+
+/** Новый снимок не затирает другую карточку или файл предыдущей версии. */
+function catalogFile(scope: string | undefined): string {
+  return scope === undefined ? CATALOG_FILE : `catalog-${cacheKey(scope)}.json`
+}
+
+/** Читаем только обычные файлы без ссылок, сверяя путь с открытым дескриптором и после чтения. */
+async function readCatalogFile(cacheDir: string, name: string): Promise<Record<string, unknown> | undefined> {
+  const file = join(cacheDir, name)
+  const dir = dirname(file)
+  const safeDir = async () =>
+    (await lstat(cacheDir)).isDirectory() && (dir === cacheDir || (await lstat(dir)).isDirectory())
+  try {
+    if (!(await safeDir())) return
+    const stat = await lstat(file)
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size === 0 || stat.size > MAX_CATALOG_BYTES) return
+    const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
+    try {
+      const matches = (current: typeof stat) =>
+        current.isFile() &&
+        current.nlink === 1 &&
+        current.dev === stat.dev &&
+        current.ino === stat.ino &&
+        current.size === stat.size &&
+        current.ctimeMs === stat.ctimeMs
+      if (!matches(await handle.stat())) return
+      const bytes = Buffer.alloc(stat.size)
+      if ((await handle.read(bytes)).bytesRead !== stat.size || !matches(await lstat(file))) return
+      if (!(await safeDir())) return
+      const data: unknown = JSON.parse(bytes.toString('utf8'))
+      return isRecord(data) ? data : undefined
+    } finally {
+      await handle.close()
+    }
+  } catch {
+    // Отсутствующий или повреждённый снимок не блокирует чтение каталога.
+    return undefined
+  }
+}
+
+/** Недействительные строки не мешают восстановлению из более раннего подходящего снимка. */
+function isCatalogRow(row: unknown): row is CatalogModelEntry & { contextWindow?: number; thoughtLevel?: unknown } {
+  return (
+    isRecord(row) &&
+    typeof row.id === 'string' &&
+    row.id.trim().length > 0 &&
+    typeof row.name === 'string' &&
+    row.name.trim().length > 0
+  )
+}
+
+/** В DevOS 1.2.13 уровни находились внутри моделей; файл standalone имеет другой ключ и не читается. */
+async function readLegacyCatalog(cacheDir: string, accountId: string): Promise<Record<string, unknown> | undefined> {
+  const id = `${accountId}::cli`
+  const key = cacheKey(JSON.stringify([id, LEGACY_ACP_VERSION]))
+  const data = await readCatalogFile(cacheDir, join('catalogs', `${key}.json`))
+  if (
+    data?.format !== 4 ||
+    data.accountId !== id ||
+    data.acpVersion !== LEGACY_ACP_VERSION ||
+    !Array.isArray(data.models) ||
+    !data.models.every(isCatalogRow)
+  )
+    return
+  return {
+    models: data.models,
+    modelThoughtLevels: Object.fromEntries(data.models.map((row) => [row.id, row.thoughtLevel])),
+  }
+}
+
 export class CatalogStore {
   /** 单一按模型 ID 索引的状态仓库，消除多 Map 漂移。 */
-  readonly #entries = new Map<string, ModelCatalogState>()
+  #entries = new Map<string, ModelCatalogState>()
   #scope: string | undefined
-  #scopeEpoch = 0
   #account: { id: string; revision?: number } | undefined
+  #legacyAccountId: string | undefined
+  // После повторного входа прежний снимок недоступен до записи наблюдений новой ревизии.
+  readonly #cacheRevisions = new Map<string, number | undefined>()
+  #modelQuotaMode: ModelQuotaMode | undefined
   #imageSupported: boolean | undefined
-  #cacheLoaded = false
   #hasDiskCache = false
-  #initialCliUnionDone = false
+  #cliRefreshError: Error | undefined
   #cliRefreshRequested = false
   #cacheLoading: Promise<void> | undefined
   #cliRefreshing: Promise<void> | undefined
+  #cliAbort: AbortController | undefined
   #cliRefreshForced = false
+  #cliAuthoritative = false
+  // Счётчик меняется и при смене карточки или режима, в том числе во время чтения диска.
   #cliEpoch = 0
   /** 检测到 ACP 模型目录收缩或磁盘缓存疑似残缺时置位，促使 `listAllModels` 触发 CLI 补齐。 */
   #catalogShrinkDetected = false
@@ -185,6 +277,26 @@ export class CatalogStore {
 
   constructor(options: CatalogStoreOptions = {}) {
     this.#options = options
+    this.#modelQuotaMode = options.modelQuotaMode
+  }
+
+  /** Для прежних прямых потребителей загрузчик по-прежнему включает объединение с CLI. */
+  get #mode(): ModelQuotaMode {
+    return this.#modelQuotaMode ?? (this.#options.loadCliModels ? 'cli' : 'acp')
+  }
+
+  /** Кэш без привязки допустим только для старого API без выбора режима и карточки. */
+  get #cacheDir(): string | undefined {
+    if (this.#scope === 'none' || (this.#scope === undefined && this.#modelQuotaMode !== undefined)) return undefined
+    return this.#options.cacheDir
+  }
+
+  /** Меняем только источник дополнения каталога. Уведомления и сетевые запросы остаются за Host. */
+  setModelQuotaMode(mode: ModelQuotaMode): void {
+    if (mode === this.#mode) return
+    this.#modelQuotaMode = mode
+    this.clearCliModels()
+    if (mode === 'acp' && this.#legacyAccountId && !this.#hasAcpModels()) this.#cacheLoading = undefined
   }
 
   /** 账号切换、重登或网关配置变化时，不能将旧 ACP 目录、档位和上下文带入新账号。 */
@@ -193,17 +305,18 @@ export class CatalogStore {
   ): void {
     const scope = account ? JSON.stringify([account.id, account.authKind, account.gatewayDigest]) : 'none'
     if (scope === this.#scope && account?.revision === this.#account?.revision) return
-    const relogin = scope === this.#scope
+    if (account && !this.#cacheRevisions.has(scope)) this.#cacheRevisions.set(scope, account.revision)
+    const relogin = this.#cacheRevisions.get(scope) !== account?.revision
     this.#scope = scope
-    this.#scopeEpoch++
     this.#account = account ? { id: account.id, revision: account.revision } : undefined
+    this.#legacyAccountId =
+      account?.authKind === 'oauth' && account.gatewayDigest === undefined ? account.id : undefined
     this.clearCliModels()
-    this.#entries.clear()
+    this.#entries = new Map()
     this.#imageSupported = undefined
     this.#catalogShrinkDetected = false
     this.#hasDiskCache = false
     this.#cacheLoading = undefined
-    this.#cacheLoaded = !account || relogin
     this.#cliRefreshRequested = relogin
   }
 
@@ -223,6 +336,11 @@ export class CatalogStore {
     return this.#catalogShrinkDetected
   }
 
+  /** Безопасная причина последнего отказа CLI для настроек, в том числе при автоматическом чтении. */
+  get cliRefreshError(): Error | undefined {
+    return this.#cliRefreshError
+  }
+
   setImageSupported(supported: boolean): void {
     if (this.#imageSupported === supported) return
     this.#imageSupported = supported
@@ -231,9 +349,12 @@ export class CatalogStore {
 
   clearCliModels(): void {
     this.#cliEpoch += 1
+    this.#cliAbort?.abort()
+    this.#cliAbort = undefined
     this.#cliRefreshing = undefined
     this.#cliRefreshForced = false
-    this.#initialCliUnionDone = false
+    this.#cliAuthoritative = false
+    this.#cliRefreshError = undefined
     this.#cliRefreshRequested = true
     for (const [id, state] of this.#entries) {
       if (state.cli !== undefined) delete state.cli
@@ -326,7 +447,9 @@ export class CatalogStore {
     if (thought && activeModelId) {
       const state = this.#getOrCreate(activeModelId)
       const prevModel = state.thoughtLevel
-      const modelCurrent = authoritative ? thought.currentValue : keepDeclared(prevModel?.currentValue, thought.options)
+      const modelCurrent = authoritative
+        ? thought.currentValue
+        : keepDeclared((prevModel ?? state.cachedThoughtLevel)?.currentValue, thought.options)
       const nextModel: ThoughtLevelSelector = {
         configId: thought.configId,
         options: thought.options,
@@ -420,19 +543,26 @@ export class CatalogStore {
    */
   async refreshCliModels(force = false, signal?: AbortSignal): Promise<void> {
     throwIfAborted(signal, '模型目录刷新已取消')
-    if (!this.#options.loadCliModels) return
-    if (!force && this.#hasCliModels()) return
+    if (this.#mode !== 'cli' || this.#scope === 'none') return
+    if (!this.#options.loadCliModels) {
+      this.#cliRefreshError ??= cliModelsError()
+      if (force) throw this.#cliRefreshError
+      return
+    }
+    if (!force && (this.#hasCliModels() || this.#cliRefreshError)) return
+    const epoch = this.#cliEpoch
     let inflight = this.#cliRefreshing
     // 若当前在途是非强制刷新，显式 force=true 必须等其结束后独立发起强制刷新，
     // 避免降级并入 force=false 而跳过退役模型收敛。
     if (inflight && force && !this.#cliRefreshForced) {
       await withAbort(inflight, signal, '模型目录刷新已取消')
+      if (epoch !== this.#cliEpoch) return
       inflight = this.#cliRefreshing
     }
     if (!inflight) {
-      const epoch = this.#cliEpoch
       this.#cliRefreshForced = force
       const cliAbort = new AbortController()
+      this.#cliAbort = cliAbort
       let run!: Promise<void>
       run = (async () => {
         let changed = false
@@ -441,6 +571,7 @@ export class CatalogStore {
         } finally {
           if (this.#cliRefreshing === run) {
             this.#cliRefreshing = undefined
+            this.#cliAbort = undefined
             this.#cliRefreshForced = false
           }
         }
@@ -461,15 +592,19 @@ export class CatalogStore {
         return
       }
     }
-    await withAbort(inflight, signal, '模型目录刷新已取消')
+    // Фоновый вызов, присоединившийся к явному обновлению, не должен сломать чтение последнего снимка.
+    await withAbort(force ? inflight : inflight.catch(() => undefined), signal, '模型目录刷新已取消')
   }
 
-  async #loadCliModels(force: boolean, epoch: number, signal?: AbortSignal): Promise<boolean> {
+  async #loadCliModels(force: boolean, epoch: number, signal: AbortSignal): Promise<boolean> {
     const loadCliModels = this.#options.loadCliModels
     if (!loadCliModels) return false
     try {
-      const rows = await loadCliModels(force, signal)
-      if (epoch !== this.#cliEpoch) return false
+      const rows = await withAbort(loadCliModels(force, signal), signal)
+      if (epoch !== this.#cliEpoch || signal.aborted) return false
+      if (rows.length === 0) throw cliModelsError()
+      if (force) await this.#ensureCacheLoaded()
+      if (epoch !== this.#cliEpoch || signal.aborted) return false
       const next = new Map(rows.map((row) => [row.id, row]))
 
       let changed = false
@@ -490,29 +625,36 @@ export class CatalogStore {
         }
       }
 
-      if (next.size > 0) {
-        this.#catalogShrinkDetected = false
-        this.#initialCliUnionDone = true
-        this.#cliRefreshRequested = false
-        if (force) {
-          const pruned = await this.#pruneRetiredAcpEntriesAgainstCli(next, epoch)
-          if (pruned) changed = true
+      this.#catalogShrinkDetected = false
+      this.#cliRefreshError = undefined
+      this.#cliRefreshRequested = false
+      if (force) {
+        if (this.#modelQuotaMode === undefined) {
+          if (this.#pruneRetiredAcpEntriesAgainstCli(next)) changed = true
+        } else if (!this.#cliAuthoritative) {
+          // После ручной сверки скрываем отсутствующие в CLI строки, но не удаляем их из снимка ACP.
+          this.#cliAuthoritative = true
+          for (const state of this.#entries.values()) {
+            if (state.acp && !state.cli) changed = true
+          }
         }
       }
       return changed
-    } catch {
-      // CLI 补齐失败不阻断目录读取。
+    } catch (error) {
+      if (epoch !== this.#cliEpoch || signal.aborted) return false
+      // Не запускаем CLI заново для каждой строки селектора. Ручной повтор и смена источника снимают блокировку.
+      const failure = cliModelsError(error)
+      if (this.#modelQuotaMode === 'cli') this.#cliRefreshError = failure
+      if (force) throw failure
+      return false
     }
-    return false
   }
 
   /**
    * 用户显式强制刷新（`agy models` 返回非空权威清单）时，收敛真正已下线的历史 ACP 缓存条目，
    * 避免防收缩保护把官方已退役的模型永久钉死在 `catalog.json` 中。
    */
-  async #pruneRetiredAcpEntriesAgainstCli(cliModels: ReadonlyMap<string, unknown>, epoch: number): Promise<boolean> {
-    await this.#ensureCacheLoaded()
-    if (epoch !== this.#cliEpoch) return false
+  #pruneRetiredAcpEntriesAgainstCli(cliModels: ReadonlyMap<string, unknown>): boolean {
     let pruned = false
     for (const [id, state] of this.#entries) {
       if (cliModels.has(id)) continue
@@ -540,23 +682,41 @@ export class CatalogStore {
 
   /** 给 DSH 模型选择器的列表（已过滤 `hiddenModels`）。 */
   async listVisibleModels(provider = PROVIDER_ID): Promise<LlmModelInfo[]> {
+    const epoch = this.#cliEpoch
     const all = await this.listAllModels(provider)
+    if (epoch !== this.#cliEpoch) return []
     const hidden = new Set(canonicalHiddenModels(this.#options.readHiddenModels?.()))
     return all.filter((model) => !hidden.has(model.id))
   }
 
   /** 给设置页展示的完整模型列表（不含隐藏过滤，以便重新启用）。 */
   async listAllModels(provider = PROVIDER_ID): Promise<LlmModelInfo[]> {
+    const epoch = this.#cliEpoch
     await this.#ensureCacheLoaded()
-    const needsCliUnion =
-      ((!this.#hasDiskCache && !this.#initialCliUnionDone) || this.#cliRefreshRequested) &&
-      this.#options.loadCliModels !== undefined
-    if ((!this.#hasAcpModels() || this.#catalogShrinkDetected || needsCliUnion) && !this.#hasCliModels()) {
+    if (epoch !== this.#cliEpoch) return []
+    const needsCliUnion = this.#modelQuotaMode === 'cli' || !this.#hasDiskCache || this.#cliRefreshRequested
+    if (
+      this.#mode === 'cli' &&
+      (!this.#hasAcpModels() || this.#catalogShrinkDetected || needsCliUnion) &&
+      !this.#hasCliModels()
+    ) {
       await this.refreshCliModels(false)
     }
+    return epoch === this.#cliEpoch ? this.#listModels(provider) : []
+  }
+
+  /** Для ответа Host после ошибки обновления возвращаем имеющийся снимок без повторного запуска CLI. */
+  async listCachedModels(provider = PROVIDER_ID): Promise<LlmModelInfo[]> {
+    const epoch = this.#cliEpoch
+    await this.#ensureCacheLoaded()
+    return epoch === this.#cliEpoch ? this.#listModels(provider) : []
+  }
+
+  /** Описания ACP имеют приоритет для моделей, присутствующих в обоих источниках. */
+  #listModels(provider: string): LlmModelInfo[] {
     const merged = new Map<string, CatalogModelEntry>()
     for (const [id, state] of this.#entries) {
-      if (state.acp) merged.set(id, state.acp)
+      if (state.acp && (!this.#cliAuthoritative || state.cli)) merged.set(id, state.acp)
     }
     for (const [id, state] of this.#entries) {
       if (state.cli && !merged.has(id)) merged.set(id, state.cli)
@@ -573,14 +733,22 @@ export class CatalogStore {
 
   async resolveModel(provider: string, modelId: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
     throwIfAborted(signal, '模型信息解析已取消')
+    const epoch = this.#cliEpoch
     await withAbort(this.#ensureCacheLoaded(), signal, '模型信息解析已取消')
     const observed = this.#entries.get(modelId)
     const knownFromAcp = observed?.acpTiers !== undefined || observed?.thoughtLevel !== undefined
-    if (!knownFromAcp && !this.#hasCliModels() && this.#options.loadCliModels) {
+    if (
+      epoch === this.#cliEpoch &&
+      this.#mode === 'cli' &&
+      !knownFromAcp &&
+      !this.#hasCliModels() &&
+      this.#options.loadCliModels
+    ) {
       await this.refreshCliModels(false, signal)
     }
     throwIfAborted(signal, '模型信息解析已取消')
-    const state = this.#entries.get(modelId)
+    const entry = epoch === this.#cliEpoch ? this.#entries.get(modelId) : undefined
+    const state = this.#cliAuthoritative && !entry?.cli ? undefined : entry
     const known: CatalogModelEntry | undefined = state?.acp ?? state?.cli
     const modalities = this.#inputModalities()
     const limit = effectiveMaxContextWindowFor(modelId)
@@ -588,7 +756,7 @@ export class CatalogStore {
       limit === undefined
         ? (state?.contextWindow ?? DEFAULT_FALLBACK_CONTEXT_WINDOW)
         : Math.min(state?.contextWindow ?? limit, limit)
-    const reasoning = this.#buildReasoningInfo(modelId)
+    const reasoning = this.#buildReasoningInfo(state)
     return {
       provider,
       id: modelId,
@@ -600,11 +768,11 @@ export class CatalogStore {
     }
   }
 
-  #getOrCreate(modelId: string): ModelCatalogState {
-    let state = this.#entries.get(modelId)
+  #getOrCreate(modelId: string, entries = this.#entries): ModelCatalogState {
+    let state = entries.get(modelId)
     if (!state) {
       state = {}
-      this.#entries.set(modelId, state)
+      entries.set(modelId, state)
     }
     return state
   }
@@ -624,8 +792,8 @@ export class CatalogStore {
     for (const [id, state] of rest) this.#entries.set(id, state)
   }
 
-  #hasAcpModels(): boolean {
-    for (const state of this.#entries.values()) {
+  #hasAcpModels(entries = this.#entries): boolean {
+    for (const state of entries.values()) {
       if (state.acp !== undefined) return true
     }
     return false
@@ -644,8 +812,7 @@ export class CatalogStore {
     return this.#imageSupported ? ['text', 'image'] : ['text']
   }
 
-  #buildReasoningInfo(modelId: string): LlmModelReasoningInfo | undefined {
-    const state = this.#entries.get(modelId)
+  #buildReasoningInfo(state: ModelCatalogState | undefined): LlmModelReasoningInfo | undefined {
     if (!state) return undefined
     // 单一来源，空列表也有意义。磁盘观测不能扩大当前 ACP 或 CLI 的声明。
     const tiers = state.acpTiers ?? state.cli?.tiers
@@ -668,27 +835,41 @@ export class CatalogStore {
   }
 
   async #ensureCacheLoaded(): Promise<void> {
-    if (this.#cacheLoaded || !this.#options.cacheDir) return
-    const epoch = this.#scopeEpoch
+    const cacheDir = this.#cacheDir
+    if (!cacheDir) return
+    const scope = this.#scope
+    const entries = this.#entries
+    const revision = this.#account?.revision
+    const legacyAccountId = this.#mode === 'acp' ? this.#legacyAccountId : undefined
     this.#cacheLoading ??= (async () => {
       try {
-        const raw = await readFile(join(this.#options.cacheDir!, CATALOG_FILE), 'utf8')
-        if (epoch !== this.#scopeEpoch) return
-        const parsed = JSON.parse(raw) as Partial<CatalogCacheFile>
-        if (parsed.format !== CATALOG_CACHE_FORMAT || parsed.scope !== this.#scope) return
+        // A → B → A: сначала завершаем уже поставленные в очередь записи обеих карточек.
+        await this.#writes
+        if (scope !== undefined && this.#cacheRevisions.get(scope) !== revision) return
+        let parsed: Record<string, unknown> | undefined
+        const files = scope === undefined ? [CATALOG_FILE] : [catalogFile(scope), CATALOG_FILE]
+        for (const file of files) {
+          const data = await readCatalogFile(cacheDir, file)
+          if (
+            data?.format === CATALOG_CACHE_FORMAT &&
+            data.scope === scope &&
+            Array.isArray(data.models) &&
+            data.models.some(isCatalogRow)
+          ) {
+            parsed = data
+            break
+          }
+        }
+        if (!parsed && this.#mode === 'acp' && legacyAccountId && !this.#hasAcpModels(entries)) {
+          parsed = await readLegacyCatalog(cacheDir, legacyAccountId)
+          if (this.#mode !== 'acp' || this.#hasAcpModels(entries)) return
+        }
+        if (!parsed) return
         if (Array.isArray(parsed.models)) {
-          if (parsed.models.length > 0) this.#hasDiskCache = true
+          if (entries === this.#entries && parsed.models.length > 0) this.#hasDiskCache = true
           for (const row of parsed.models) {
-            if (
-              !isRecord(row) ||
-              typeof row.id !== 'string' ||
-              !row.id ||
-              typeof row.name !== 'string' ||
-              row.name.trim().length === 0
-            ) {
-              continue
-            }
-            const state = this.#getOrCreate(row.id)
+            if (!isCatalogRow(row)) continue
+            const state = this.#getOrCreate(row.id, entries)
             if (
               typeof row.contextWindow === 'number' &&
               Number.isSafeInteger(row.contextWindow) &&
@@ -708,7 +889,7 @@ export class CatalogStore {
         if (isRecord(parsed.modelThoughtLevels)) {
           for (const [modelId, entry] of Object.entries(parsed.modelThoughtLevels)) {
             if (!modelId || !isRecord(entry)) continue
-            const existing = this.#entries.get(modelId)
+            const existing = entries.get(modelId)
             if (existing?.thoughtLevel !== undefined) continue
             if (typeof entry.configId !== 'string' || entry.configId.length === 0) continue
             const validOptions = sanitizeCachedThoughtOptions(entry.options)
@@ -717,7 +898,7 @@ export class CatalogStore {
               typeof entry.currentValue === 'string' ? entry.currentValue : undefined,
               validOptions,
             )
-            this.#getOrCreate(modelId).cachedThoughtLevel = {
+            this.#getOrCreate(modelId, entries).cachedThoughtLevel = {
               configId: entry.configId,
               options: validOptions,
               ...(currentValue === undefined ? {} : { currentValue }),
@@ -727,16 +908,16 @@ export class CatalogStore {
         if (isRecord(parsed.acpFamilyTiers)) {
           for (const [modelId, tiers] of Object.entries(parsed.acpFamilyTiers)) {
             if (!modelId || !Array.isArray(tiers)) continue
-            const existing = this.#entries.get(modelId)
+            const existing = entries.get(modelId)
             if (existing?.acpTiers !== undefined) continue
             const cleaned = tiers.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
-            this.#getOrCreate(modelId).cachedAcpTiers = cleaned
+            this.#getOrCreate(modelId, entries).cachedAcpTiers = cleaned
           }
         }
         // 若旧版磁盘缓存曾被残缺目录污染（`models` 收缩但 `modelThoughtLevels` / `acpFamilyTiers` 仍残留缺失模型），
         // 标记收缩态，促使 `listAllModels` 自动拉一次 `agy models` 补齐，无需人工删 `catalog.json`。
-        if (this.#hasAcpModels()) {
-          for (const state of this.#entries.values()) {
+        if (entries === this.#entries && this.#hasAcpModels()) {
+          for (const state of entries.values()) {
             if (!state.acp && (state.cachedThoughtLevel !== undefined || state.cachedAcpTiers !== undefined)) {
               this.#catalogShrinkDetected = true
               break
@@ -745,33 +926,34 @@ export class CatalogStore {
         }
       } catch {
         // 缓存缺失或损坏静默忽略。
-      } finally {
-        if (epoch === this.#scopeEpoch) this.#cacheLoaded = true
       }
     })()
     await this.#cacheLoading
   }
 
   #enqueueSave(): void {
-    if (!this.#options.cacheDir) return
-    const epoch = this.#scopeEpoch
+    if (!this.#cacheDir) return
+    const scope = this.#scope
+    // У задания свой снимок области. Смена карточки меняет Map, но не удаляет ожидающую запись.
+    const entries = this.#entries
+    const revision = this.#account?.revision
+    const loaded = this.#ensureCacheLoaded()
     this.#writes = this.#writes
       .then(async () => {
-        if (epoch !== this.#scopeEpoch) return
-        await this.#ensureCacheLoaded()
-        if (epoch === this.#scopeEpoch) await this.#saveCache()
+        await loaded
+        await this.#saveCache(entries, scope, revision)
       })
       .catch(() => {
         // 缓存写失败不影响正常对话。
       })
   }
 
-  async #saveCache(): Promise<void> {
-    if (!this.#options.cacheDir || !this.#hasAcpModels()) return
+  async #saveCache(entries: Map<string, ModelCatalogState>, scope?: string, revision?: number): Promise<void> {
+    if (!this.#options.cacheDir || !this.#hasAcpModels(entries)) return
     const models: CatalogCacheFile['models'] = []
     const modelThoughtLevels: Record<string, CachedThoughtLevel> = {}
     const acpFamilyTiers: Record<string, string[]> = {}
-    for (const [modelId, state] of this.#entries) {
+    for (const [modelId, state] of entries) {
       if (state.acp) {
         const win = state.contextWindow
         models.push(win === undefined ? state.acp : { ...state.acp, contextWindow: win })
@@ -783,15 +965,12 @@ export class CatalogStore {
     }
     const payload: CatalogCacheFile = {
       format: CATALOG_CACHE_FORMAT,
-      ...(this.#scope === undefined ? {} : { scope: this.#scope }),
+      ...(scope === undefined ? {} : { scope }),
       models,
       ...(Object.keys(modelThoughtLevels).length > 0 ? { modelThoughtLevels } : {}),
       ...(Object.keys(acpFamilyTiers).length > 0 ? { acpFamilyTiers } : {}),
     }
-    try {
-      await writeAtomicJson(join(this.#options.cacheDir, CATALOG_FILE), payload, 0o600)
-    } catch {
-      // 缓存写失败不影响正常对话。
-    }
+    await writeAtomicJson(join(this.#options.cacheDir, catalogFile(scope)), payload, 0o600)
+    if (scope !== undefined) this.#cacheRevisions.set(scope, revision)
   }
 }

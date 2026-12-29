@@ -24,6 +24,7 @@ import {
   type InstallCliResult,
   type ListModelsRequest,
   type MaintainStorageRequest,
+  type ModelQuotaMode,
   type ModelsResult,
   PACKAGE_NAME,
   parseAccountIdRequest,
@@ -93,6 +94,9 @@ export function registerAntigravityRemote(ctx: Context): void {
 
 export interface AntigravityRemoteOptions {
   bindQuota?: (store: QuotaStore) => () => void
+  bindModelQuotaMode?: (change: (mode: ModelQuotaMode) => void) => () => void
+  modelQuotaMode?: ModelQuotaMode
+  loadHttpQuota?: (home: string, signal: AbortSignal) => Promise<QuotaSnapshot>
   accounts: AccountsManager
   listModels: (force: boolean) => Promise<ModelsResult>
   installCli: (onProgress?: (progress: CliInstallProgress, stage: string) => void) => Promise<InstallCliResult>
@@ -131,6 +135,8 @@ export class AntigravityRemoteService extends TypertRemoteService {
     this._storageLock = options.storageLock ?? defaultStorageDirLock
     this._quotaStore = new QuotaStore({
       accounts: options.accounts,
+      modelQuotaMode: options.modelQuotaMode,
+      loadHttpQuota: options.loadHttpQuota,
       resolveCli: options.resolveCli,
       readPlanName: options.readPlanName,
       cacheDir: options.cacheDir,
@@ -145,6 +151,12 @@ export class AntigravityRemoteService extends TypertRemoteService {
       },
     })
     const releaseQuota = options.bindQuota?.(this._quotaStore)
+    const releaseMode = options.bindModelQuotaMode?.((mode) => {
+      if (this._disposeController.signal.aborted || this._quotaStore.modelQuotaMode === mode) return
+      this._quotaStore.setModelQuotaMode(mode)
+      this.emitEvent({ kind: 'quota-invalidated', timestamp: Date.now() })
+      this.emitEvent({ kind: 'models-changed', timestamp: Date.now() })
+    })
     const unsub = options.accounts.subscribe((event) => {
       if (event.kind === 'remove' || event.kind === 'login') {
         this.invalidateQuotaCache(event.accountId)
@@ -154,6 +166,7 @@ export class AntigravityRemoteService extends TypertRemoteService {
     })
     ctx.effect(() => () => {
       unsub()
+      releaseMode?.()
       releaseQuota?.()
       this._quotaStore.dispose()
       this._disposeController.abort()

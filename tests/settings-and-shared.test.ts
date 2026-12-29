@@ -13,6 +13,7 @@ import {
 import {
   ANTIGRAVITY_REMOTE_INVOCATIONS,
   matchSettingsNamespace,
+  normalizeModelQuotaMode,
   PACKAGE_NAME,
   parseAccountIdRequest,
   parseAccountsResult,
@@ -35,6 +36,10 @@ describe('v1.0 settings schema & shared contracts', () => {
   it('Config exposes slimmed volatile fields and reflects live updates', () => {
     const parsed = Config({ hiddenModels: ['model-a'], resumeSessions: true })
     const live = liveHostConfig(parsed)
+    expect(live.modelQuotaMode).toBe('acp')
+    expect(liveHostConfig({ acpBackend: 'cli' }).modelQuotaMode).toBe('acp')
+    expect(normalizeModelQuotaMode('unknown')).toBe('acp')
+    expect(() => Config(JSON.parse('{"modelQuotaMode":"standalone"}'))).toThrow()
     expect(live.hiddenModels).toEqual(['model-a'])
     expect(live.resumeSessions).toBe(true)
     expect(live.showComposerQuota).toBe(true)
@@ -44,6 +49,7 @@ describe('v1.0 settings schema & shared contracts', () => {
     expect(live.enableNativeImageGeneration).toBe(false)
 
     const next = Config({
+      modelQuotaMode: 'cli',
       hiddenModels: ['model-b'],
       resumeSessions: false,
       showComposerQuota: false,
@@ -53,6 +59,7 @@ describe('v1.0 settings schema & shared contracts', () => {
       enableNativeImageGeneration: true,
     })
     for (const key of [
+      'modelQuotaMode',
       'hiddenModels',
       'resumeSessions',
       'showComposerQuota',
@@ -66,6 +73,8 @@ describe('v1.0 settings schema & shared contracts', () => {
       }
     }
     expect(live.hiddenModels).toEqual(['model-b'])
+    expect(live.modelQuotaMode).toBe('cli')
+    expect(LIVE_SETTING_KEYS).toContain('modelQuotaMode')
     expect(live.resumeSessions).toBe(false)
     expect(live.showComposerQuota).toBe(false)
     expect(live.autoSwitchAccountOnQuota).toBe(false)

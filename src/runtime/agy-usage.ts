@@ -1,17 +1,47 @@
 /**
  * 官方 `agy` CLI 只读额度与模型清单查询（`usage --json`、`models`）。
  */
-import { asRecord } from '../core/guards.js'
+import { asRecord, errorMessage } from '../core/guards.js'
 import type { CliModelEntry } from '../shared/model-families.js'
 import { foldCliModelFamilies, parseAgyModels } from '../shared/model-families.js'
 import type { QuotaBucket, QuotaGroup, QuotaSnapshot } from '../shared/rpc-contract.js'
 import { classifyAgyAccountRefusal, refusalToQuotaError } from './account-refusal.js'
-import type { CliRun } from './cli-runner.js'
+import type { CliRun, CliRunRequest, CliRunResult } from './cli-runner.js'
 import { AGY_CLI_TIMEOUT_MS, AgyCliError, CLI_AUTH_FAILURE_RE } from './cli-runner.js'
 import { redactSensitiveText } from './redact.js'
 
 /** 官方 `agy usage --json` 在 Enterprise LLM Gateway 模式下明确返回的退出信息（exit 2）。 */
 const CLI_GATEWAY_USAGE_UNSUPPORTED_RE = /usage is not available with an Enterprise LLM Gateway/i
+
+/** Одного «Eligibility check failed» недостаточно: возможны и другие причины отказа. */
+export function isRegionUnavailable(text: string): boolean {
+  return /Your current account is not eligible for Antigravity,?\s+because it is not currently available in your location\b/i.test(
+    text,
+  )
+}
+
+class RegionUnavailableError extends Error {
+  readonly code = 'region-unavailable'
+  constructor() {
+    super('rpc.quota.regionUnavailable')
+  }
+}
+
+/** Обе команды могут вернуть отказ в stdout, stderr или исключении исполнителя.
+ * В каталог передаём только устойчивый код, без текста ответа и данных профиля. */
+async function runQuery(run: CliRun, request: CliRunRequest): Promise<CliRunResult> {
+  let result: CliRunResult
+  try {
+    result = await run(request)
+  } catch (error) {
+    if (isRegionUnavailable(errorMessage(error))) throw new RegionUnavailableError()
+    throw error
+  }
+  if (isRegionUnavailable(result.stderr) || isRegionUnavailable(result.stdout)) {
+    throw new RegionUnavailableError()
+  }
+  return result
+}
 
 /** Host 侧额度快照缓存有效期（CLI 单次冷启约 6–7s，2 分钟缓存 + SWR 兼顾实时性与流畅度）。 */
 export const QUOTA_CACHE_MS = 120_000
@@ -55,7 +85,7 @@ export async function fetchAgyModels(
   homeDir?: string,
   signal?: AbortSignal,
 ): Promise<CliModelEntry[]> {
-  const result = await run({
+  const result = await runQuery(run, {
     argv: [cliPath, 'models'],
     timeoutMs: AGY_CLI_TIMEOUT_MS,
     ...(homeDir ? { homeDir } : {}),
@@ -151,7 +181,7 @@ export async function fetchAgyUsage(
   const updatedAt = new Date().toISOString()
   try {
     // 统一走官方 `agy usage --json`（agy 1.5.22+）：不创建对话记录、不写 conversations/*.db。
-    const result = await run({
+    const result = await runQuery(run, {
       argv: [cliPath, 'usage', '--json'],
       timeoutMs: AGY_CLI_TIMEOUT_MS,
       ...(homeDir ? { homeDir } : {}),
@@ -165,6 +195,7 @@ export async function fetchAgyUsage(
     }
     const parsedRecord = asRecord(parsedJson)
     const jsonErrorText = typeof parsedRecord?.error === 'string' ? parsedRecord.error : ''
+    if (isRegionUnavailable(jsonErrorText)) throw new RegionUnavailableError()
     const refusal =
       classifyAgyAccountRefusal(jsonErrorText) ??
       classifyAgyAccountRefusal(result.stderr) ??
@@ -205,6 +236,18 @@ export async function fetchAgyUsage(
     }
     return parseAgyUsage(parsedJson, updatedAt)
   } catch (error) {
+    if (error instanceof RegionUnavailableError) {
+      return {
+        status: 'error',
+        updatedAt,
+        groups: [],
+        error: {
+          code: error.code,
+          message: 'Google сообщил, что запрос квоты недоступен в текущем регионе.',
+          messageKey: error.message,
+        },
+      }
+    }
     const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
     const refusal = classifyAgyAccountRefusal(message)
     if (refusal) {
