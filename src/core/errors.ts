@@ -62,6 +62,7 @@ export type AgyAdapterErrorCode = (typeof AGY_ADAPTER_ERROR)[keyof typeof AGY_AD
 
 /** 单回合执行与上游伪正文通告错误码。 */
 export const AGY_TURN_ERROR = {
+  HISTORY_UNCONFIRMED: 'AGY_HISTORY_UNCONFIRMED',
   NATIVE_ACTIVITY_REFUSED: 'AGY_NATIVE_ACTIVITY_REFUSED',
   /** 与 DSH `@deepseek-ai/dsh-llm` 内置 `ABORTED` 故障码对齐。 */
   ABORTED: 'ABORTED',

@@ -42,7 +42,13 @@ import type {
   SetSessionModeResponse,
   Stream,
 } from './acp-types.js'
-import { AGY_LINK_ERROR, AgentLinkError, PROTOCOL_VERSION, safeMessagePreview } from './acp-types.js'
+import {
+  AGY_LINK_ERROR,
+  AgentLinkError,
+  HISTORY_AGENT_VERSION,
+  PROTOCOL_VERSION,
+  safeMessagePreview,
+} from './acp-types.js'
 
 export * from './acp-types.js'
 export {
@@ -86,6 +92,7 @@ async function settleSilently(action: () => unknown): Promise<void> {
  * initialize() → 会话方法 … → close() / `await using`。
  */
 export class AgentLink implements AsyncDisposable {
+  readonly history: AgentLinkOptions['history']
   #stream: Stream
   #clientInfo?: Implementation
   #requestTimeoutMs: number
@@ -107,6 +114,7 @@ export class AgentLink implements AsyncDisposable {
   #reader?: ReadableStreamDefaultReader<AnyMessage>
 
   constructor(options: AgentLinkOptions) {
+    this.history = options.history
     this.#stream = options.stream
     this.#clientInfo = options.clientInfo
     this.#requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
@@ -537,6 +545,7 @@ export class AgentLink implements AsyncDisposable {
   async resumeSession(
     request: ResumeSessionRequest,
     options?: AgentLinkRequestOptions,
+    verifyMissing = false,
   ): Promise<ResumeSessionResponse> {
     this.#requireInitialized('session/resume')
     if (!this.supportsResumeSession()) {
@@ -546,7 +555,24 @@ export class AgentLink implements AsyncDisposable {
       )
     }
     this.#assertMcpCapabilities(request.mcpServers)
-    const response = await this.request<ResumeSessionResponse>('session/resume', request, options)
+    let response: ResumeSessionResponse
+    try {
+      response = await this.request<ResumeSessionResponse>('session/resume', request, options)
+    } catch (error) {
+      // -32603 сам по себе не означает потери сессии. Только по точной подсказке сервера
+      // сверяем ту же сессию до начала хода. При успехе load не нужен ни новый чат, ни повтор.
+      if (
+        !verifyMissing ||
+        this.#initializeResponse?.agentInfo?.version !== HISTORY_AGENT_VERSION ||
+        this.#initializeResponse.agentCapabilities?.loadSession !== true ||
+        !(error instanceof AgentLinkError) ||
+        error.code !== AGY_LINK_ERROR.AGENT_REFUSED ||
+        error.jsonRpc?.code !== -32603 ||
+        error.jsonRpc.message !== `Failed to read session ${request.sessionId}; retry, or load it with session/load`
+      )
+        throw error
+      response = await this.request<ResumeSessionResponse>('session/load', request, options)
+    }
     this.#boundSessionId = request.sessionId
     return response
   }

@@ -445,6 +445,13 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
   #dispatchUpdate(notification: SessionNotification): void {
     const active = this.#registry.getBySession(notification.sessionId)
     if (active) {
+      // Нельзя накапливать вывод до установки барьера восстановления и отправки prompt.
+      if (
+        !active.turn.promptStarted &&
+        notification.update.sessionUpdate !== 'usage_update' &&
+        notification.update.sessionUpdate !== 'config_option_update'
+      )
+        return
       active.turn.handleSessionUpdate(notification)
       return
     }
@@ -459,7 +466,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
 
   #dispatchPermission(request: RequestPermissionRequest) {
     const active = this.#registry.getBySession(request.sessionId)
-    if (active) return active.turn.handleRequestPermission(request)
+    if (active?.turn.promptStarted) return active.turn.handleRequestPermission(request)
     return { outcome: { outcome: 'cancelled' as const } }
   }
 

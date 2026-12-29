@@ -573,10 +573,16 @@ export class AcpRuntimeManager implements AsyncDisposable {
 
       launchSignal.throwIfAborted()
       let managedAgent: { readonly rootDir: string; readonly agentName: string } | undefined
+      // Пользовательские аргументы могут выбрать чужой агент или каталог. Им не выдаём канал восстановления.
+      const historyEnabled =
+        !this.#options.disableManagedAgent &&
+        !this.#options.disableIsolatedCliSettings &&
+        (!config.extraArgs?.length || (config.extraArgs.length === 1 && config.extraArgs[0] === 'acp'))
       if (!this.#options.disableManagedAgent) {
         try {
           managedAgent = await ensureManagedCustomAgent(this.#options.cacheDir, undefined, undefined, {
             enableNativeImageGeneration: nativeImageGen,
+            enableHistoryInjection: historyEnabled,
           })
         } catch (error) {
           const detail = redactSensitiveText(error instanceof Error ? error.message : String(error))
@@ -643,6 +649,7 @@ export class AcpRuntimeManager implements AsyncDisposable {
       // 不将一次性启动 launchSignal 直接传给常驻 launchAcpAgent，避免启动结算后的晚到 abort 反向击杀共享进程。
       tx.handle = launchAcpAgent(this.#options.subprocess, {
         executable: binary.executablePath,
+        historyDirectory: historyEnabled ? tx.directory.root : undefined,
         extraArgs,
         tmpDir: tx.directory.tmpDir,
         proxy,
@@ -650,6 +657,10 @@ export class AcpRuntimeManager implements AsyncDisposable {
       })
 
       tx.link = new AgentLink({
+        history:
+          historyEnabled && managedAgent
+            ? { directory: tx.directory.root, home: homeDir, agentRoot: managedAgent.rootDir }
+            : undefined,
         stream: agentStreamFromSubprocess(tx.handle),
         clientInfo: AGY_CLIENT_INFO,
         requestTimeoutMs: config.requestTimeoutMs ?? 30_000,

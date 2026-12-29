@@ -156,7 +156,10 @@ export function latestUserRequest(messages: readonly RequestMessage[]): RequestM
   return undefined
 }
 
-export function currentRequestBlock(messages: readonly RequestMessage[]): ContentBlock | undefined {
+export function currentRequestBlock(
+  messages: readonly RequestMessage[],
+  keepWhitespace = false,
+): ContentBlock | undefined {
   const latest = latestUserRequest(messages)
   if (!latest) return undefined
   const parts: string[] = []
@@ -165,7 +168,8 @@ export function currentRequestBlock(messages: readonly RequestMessage[]): Conten
     else if (block.type === 'image') parts.push('[Изображение приложено к сообщению выше]')
     else parts.push(`[Блок ${block.type} приложен к сообщению выше]`)
   }
-  const body = parts.join('\n').trim()
+  const value = parts.join('\n')
+  const body = keepWhitespace ? value : value.trim()
   return textBlock(
     [
       CURRENT_REQUEST_OPEN,
@@ -211,7 +215,7 @@ export interface PromptOversizeDiagnostic {
   readonly onOversize?: (summary: string) => void
 }
 
-function promptTextBytes(content: readonly ContentBlock[]): number {
+export function promptTextBytes(content: readonly ContentBlock[]): number {
   return content.reduce((sum, block) => sum + (block.type === 'text' ? utf8Bytes(block.text) : 0), 0)
 }
 
@@ -903,6 +907,24 @@ export async function buildSummaryPrompt(
   if (instruction !== undefined) content.push(textBlock(instruction))
   assertPromptBudget(content)
   return content
+}
+
+// В режиме восстановления запрос выпускается последним и ровно один раз, отдельно от исторических данных.
+export function buildRestoredRequest(
+  system: string | undefined,
+  tail: readonly RequestMessage[],
+  tools: readonly ToolSchema[],
+  options: FullPromptOptions,
+): string | undefined {
+  if (!tail.length || tail.some((message) => message.content.some((block) => block.type !== 'text'))) return undefined
+  const current = currentRequestBlock(tail.slice(0, 1), true)
+  if (current?.type !== 'text') return undefined
+  const headers = buildHeaderBlocks(system, tools, options)
+  return [
+    ...headers.map((block) => (block.type === 'text' ? block.text : '')),
+    ...tail.slice(1).map(encodeMessage),
+    current.text,
+  ].join('\n')
 }
 
 export async function buildFullPrompt(

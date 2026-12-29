@@ -76,6 +76,9 @@ export { AGY_LINK_ERROR, type AgyLinkErrorCode }
 /** ACP / JSON-RPC 标准资源不存在错误码（`agy 1.5.20+` 对失效或跨应用会话返回 `-32002`）。 */
 export const ACP_JSONRPC_RESOURCE_NOT_FOUND = -32002
 
+// Для других версий сначала проверяем форму ошибок resume и доставку injectSteps на стенде.
+export const HISTORY_AGENT_VERSION = '1.5.32'
+
 /** JSON-RPC 2.0 错误对象线缆结构。 */
 export interface JsonRpcErrorDetail {
   code: number
@@ -164,6 +167,8 @@ export interface AgentLinkRequestOptions {
 }
 
 export interface AgentLinkOptions {
+  /** Только для запущенного нами процесса с хуками восстановления. */
+  history?: { readonly directory: string; readonly home: string; readonly agentRoot: string }
   /** 已连接的 JSON-RPC 双向流（可来自子进程 stdio 或测试 fake）。 */
   stream: Stream
   /** initialize 时上报的客户端信息。 */
@@ -192,6 +197,7 @@ export interface OfficialAgentEnvOptions {
 /** 经 `ctx.subprocess` 启动官方 ACP server 的选项。 */
 export interface LaunchAcpAgentOptions {
   executable: string
+  historyDirectory?: string
   extraArgs?: readonly string[]
   cwd?: string
   tmpDir: string

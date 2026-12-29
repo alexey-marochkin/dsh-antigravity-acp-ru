@@ -260,14 +260,18 @@ export function launchAcpAgent(subprocess: SubprocessRuntime, options: LaunchAcp
   return subprocess.spawn({
     argv: [executable, ...(options.extraArgs ?? [])],
     cwd,
-    env: officialAgentEnv({
-      binaryDir,
-      tmpDir: options.tmpDir,
-      proxy: options.proxy,
-      disableAutoUpdate: true,
-      autoCompactOverride: options.autoCompactOverride ?? DEFAULT_ACP_AUTO_COMPACT_OVERRIDE,
-      ...isolationEnv,
-    }),
+    env: {
+      ...officialAgentEnv({
+        binaryDir,
+        tmpDir: options.tmpDir,
+        proxy: options.proxy,
+        disableAutoUpdate: true,
+        autoCompactOverride: options.autoCompactOverride ?? DEFAULT_ACP_AUTO_COMPACT_OVERRIDE,
+        ...isolationEnv,
+      }),
+      // Не наследуем каталог другого экземпляра. Данные и полномочия в переменные окружения не помещаем.
+      DSH_ACP_HISTORY_DIR: options.historyDirectory,
+    },
     stdio: { stdin: 'pipe', stdout: 'pipe', stderr: { maxBytes: 64 * 1024 } },
     graceMs: 5_000,
     signal: options.signal,

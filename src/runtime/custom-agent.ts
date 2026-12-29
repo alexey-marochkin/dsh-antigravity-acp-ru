@@ -20,11 +20,13 @@
  *   `{"decision":"deny"}` hook（上游 `CompileToolMatcher` 自动加 `\A(?:...)\z` 全串锚定，
  *   不会误伤 `mcp_dsh-tools_*` 桥工具）。
  */
+import { lstatSync, readFileSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { OFFLOADED_MEDIA_REL_PATTERN, SAFE_GENERATED_IMAGE_FILENAME_PATTERN } from '../shared/media-patterns.js'
 import { writeAtomicIfChanged } from '../storage/atomic-fs.js'
 import { resolveCacheDir } from './binary.js'
+import { HISTORY_BATCH_COUNT, HISTORY_HOOK_SCRIPT, HISTORY_TICKET_PREFIX } from './history-hook.js'
 
 export const MANAGED_CUSTOM_AGENT_NAME = 'dsh-bridge'
 export const MANAGED_CUSTOM_AGENT_DIRNAME = 'managed-agent'
@@ -38,6 +40,8 @@ export const MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC = 15
 export interface ManagedCustomAgentOptions {
   /** 是否在 `dsh-bridge` 中按需暴露原生 `generate_image`（Nano Banana）工具；默认 `false`。 */
   readonly enableNativeImageGeneration?: boolean
+  /** Подключать восстановление истории через приватные билеты процесса ACP. */
+  readonly enableHistoryInjection?: boolean
 }
 
 export function buildManagedCustomAgentMarkdown(options: ManagedCustomAgentOptions = {}): string {
@@ -370,9 +374,32 @@ export function quoteShellExecutable(execPath: string, platform: NodeJS.Platform
   return `'${sanitized.replace(/'/g, "'\\''")}'`
 }
 
+// В отсутствие билетов достаточно ответа shell. Аргументы команд не зависят от содержимого события.
+function buildHistoryHooks(quotedNode: string, platform: NodeJS.Platform) {
+  const mask = `${HISTORY_TICKET_PREFIX}*.json`
+  const hook = (stage: number | 'final') => ({
+    type: 'command',
+    command:
+      platform === 'win32'
+        ? `if not defined DSH_ACP_HISTORY_DIR (echo {}) else if exist "%DSH_ACP_HISTORY_DIR%\\${mask}" ` +
+          `(set "ELECTRON_RUN_AS_NODE=1" && ${quotedNode} ".\\hooks\\history.mjs" ${stage}) else (echo {})`
+        : `if [ -n "$DSH_ACP_HISTORY_DIR" ]; then for ticket in "$DSH_ACP_HISTORY_DIR"/${mask}; do ` +
+          `[ -e "$ticket" ] || [ -L "$ticket" ] || continue; ` +
+          `ELECTRON_RUN_AS_NODE=1 exec ${quotedNode} './hooks/history.mjs' ${stage}; ` +
+          `done; fi; echo '{}'`,
+    timeout: MANAGED_PRE_TOOL_HOOK_TIMEOUT_SEC,
+  })
+  // В отличие от PreToolUse эти события получают команды напрямую, без групп с matcher.
+  return {
+    SessionStart: Array.from({ length: HISTORY_BATCH_COUNT }, (_, index) => hook(index)),
+    PreInvocation: [hook('final')],
+  }
+}
+
 export function buildManagedHooksJson(
   nodeExecutable: string = process.execPath,
   platform: NodeJS.Platform = process.platform,
+  options: ManagedCustomAgentOptions = {},
 ): string {
   const quotedNode = quoteShellExecutable(nodeExecutable, platform)
   const payload = {
@@ -400,8 +427,34 @@ export function buildManagedHooksJson(
         },
       ],
     },
+    ...(options.enableHistoryInjection === true ? { 'dsh-history': buildHistoryHooks(quotedNode, platform) } : {}),
   }
   return `${JSON.stringify(payload, null, 2)}\n`
+}
+
+// Внешние хуки agy могут пропускаться при ошибке. Проверяем локальные файлы до выдачи билета,
+// даже если управляемый процесс был запущен задолго до восстановления.
+export function historyHooksIntact(root: string): boolean {
+  const dir = join(root, '.agents')
+  const hooks = join(dir, 'hooks')
+  const matches = (file: string, expected: string) => {
+    const stat = lstatSync(file)
+    return (
+      stat.isFile() &&
+      stat.nlink === 1 &&
+      stat.size === Buffer.byteLength(expected) &&
+      readFileSync(file, 'utf8') === expected
+    )
+  }
+  try {
+    return (
+      [root, dir, hooks].every((path) => lstatSync(path).isDirectory()) &&
+      matches(join(dir, 'hooks.json'), buildManagedHooksJson(undefined, undefined, { enableHistoryInjection: true })) &&
+      matches(join(hooks, 'history.mjs'), HISTORY_HOOK_SCRIPT)
+    )
+  } catch {
+    return false
+  }
 }
 
 export interface ManagedCustomAgentProfile {
@@ -443,7 +496,10 @@ export async function ensureManagedCustomAgent(
   await mkdir(hooksDir, { recursive: true, mode: 0o700 })
   await writeAtomicIfChanged(hookScriptFile, MANAGED_READ_GATE_HOOK_SCRIPT, 0o600)
   await writeAtomicIfChanged(denyHookScriptFile, MANAGED_DENY_NATIVE_HOOK_SCRIPT, 0o600)
-  await writeAtomicIfChanged(hooksFile, buildManagedHooksJson(nodeExecutable, platform), 0o600)
+  if (options.enableHistoryInjection === true) {
+    await writeAtomicIfChanged(join(hooksDir, 'history.mjs'), HISTORY_HOOK_SCRIPT, 0o600)
+  }
+  await writeAtomicIfChanged(hooksFile, buildManagedHooksJson(nodeExecutable, platform, options), 0o600)
   await writeAtomicIfChanged(agentFile, buildManagedCustomAgentMarkdown(options), 0o600)
 
   return {

@@ -14,6 +14,7 @@ import type { ContentBlock, GenerateOptions as LlmGenerateOptions, RequestMessag
 
 type GenerateOptions = LlmGenerateOptions<string>
 
+import { isValidAccountId } from '../accounts/store.js'
 import type { AgentLink } from '../protocol/agent-link.js'
 import { canForkLegacyForCompaction, DEVOS_LEGACY_VERSION, legacyPrefixMatches } from './legacy-continuity.js'
 import { findModelSelector } from './model-router.js'
@@ -37,6 +38,7 @@ import {
   prefixMatches,
   ROUTE_FINGERPRINT_VERSION,
   resolveAlignedPrefixOffset,
+  reusableSessionKey,
   routeBaseFingerprint,
   routeFingerprint,
   routeSystemFingerprint,
@@ -45,7 +47,7 @@ import {
   turnAnchorKey,
 } from './session-reuse.js'
 import type { SessionMapEntry, SessionStore } from './session-store.js'
-import { lastAssistantFromOtherProvider } from './transcript.js'
+import { hasPriorConversation, lastAssistantFromOtherProvider } from './transcript.js'
 
 export interface LiveSession {
   key: string
@@ -474,6 +476,45 @@ export class SessionCoordinator {
 
   getLive(key: string): LiveSession | undefined {
     return this.#live.get(key)
+  }
+
+  /** Только после await decide(): карта уже прочитана, а новая сессия ещё не заменила прежнюю привязку. */
+  canRestoreHistory(key: string, options: GenerateOptions, accountId: string): boolean {
+    const { sessionId, messages, provider } = options
+    const verify = this.#isNewUserTurn
+    if (!this.#store || !verify || !sessionId?.trim() || key !== reusableSessionKey(options)) return false
+    if (!isValidAccountId(accountId)) return false
+    const live = this.#live.get(key)
+    if (live && (live.routeVersion !== ROUTE_FINGERPRINT_VERSION || live.accountId !== accountId)) return false
+
+    const entry = this.#store.peek(key)
+    const legacy = entry?.routeVersion === DEVOS_LEGACY_VERSION
+    if (entry) {
+      if (!legacy && entry.routeVersion !== ROUTE_FINGERPRINT_VERSION) return false
+      if (entry.accountId !== (legacy ? `${accountId}::cli` : accountId)) return false
+      if (!hasPriorConversation(messages) && !hasCompactionCheckpoint(messages)) {
+        // После обрыва до первого ответа в префиксе могут остаться одни сообщения человека.
+        const matches = legacy
+          ? legacyPrefixMatches(messages, entry)
+          : prefixMatches(messages, entry.sentCount, entry.sentHash)
+        if (!matches || !messages.slice(0, entry.sentCount).some((m) => m.role === 'user' && m.source?.kind === 'user'))
+          return false
+      }
+    } else if (
+      !provider?.trim() ||
+      !messages.some((message) => message.role === 'assistant' && message.source?.provider === provider)
+    ) {
+      return false
+    }
+
+    // В v5 decide мог записать resetPending уже после начала хода. Для inFlight и v4 границу не ослабляем.
+    const reset = !legacy && entry?.resetPending && !entry.inFlight
+    return hasNewHumanInput(options, entry, (messageId, since) => verify(sessionId, messageId, reset ? 0 : since))
+  }
+
+  // После записи inFlight временная метка карты уже относится к новому ходу. Сверяем ID с живым журналом DSH.
+  isCurrentInput(sessionId: string | undefined, messageId: string | undefined): boolean {
+    return !!sessionId && !!messageId && this.#isNewUserTurn?.(sessionId, messageId, 0) === true
   }
 
   findBySessionId(sessionId: string): LiveSession | undefined {

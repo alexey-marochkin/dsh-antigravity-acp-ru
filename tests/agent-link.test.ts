@@ -868,6 +868,74 @@ describe('AgentLink 活跃续期超时（onTimerControl）', () => {
     await expect(reader.read()).rejects.toMatchObject({ code: AGY_LINK_ERROR.PROTOCOL_VIOLATION })
   })
 
+  it.each(['missing', 'loaded', 'other-error', 'other-id', 'other-version', 'no-load', 'no-permission', 'load-error'])(
+    'проверяет потерю сессии до prompt, без генераций и повторов: %s',
+    async (scenario) => {
+      const { stream, agentIn, agentOut } = fakePair()
+      const link = new AgentLink({ stream, requestTimeoutMs: 1000 })
+      const request = { sessionId: 'original', cwd: '/work', mcpServers: [] }
+      const methods: string[] = []
+      const hintId = scenario === 'other-id' ? 'wrong' : request.sessionId
+      const hint = `Failed to read session ${hintId}; retry, or load it with session/load`
+      const resumeError = { code: -32603, message: scenario === 'other-error' ? `${hint}.` : hint }
+      const responder = (async () => {
+        for (;;) {
+          const { done, value } = await agentIn.read()
+          if (done) return
+          if (!('method' in value) || !('id' in value) || value.id === undefined) continue
+          methods.push(value.method)
+          const frame = { jsonrpc: '2.0' as const, id: value.id }
+          if (value.method === 'initialize') {
+            await agentOut.write({
+              ...frame,
+              result: {
+                protocolVersion: 1,
+                agentInfo: {
+                  name: 'Antigravity ACP Server',
+                  version: scenario === 'other-version' ? '1.5.33' : '1.5.32',
+                },
+                agentCapabilities: { loadSession: scenario !== 'no-load', sessionCapabilities: { resume: {} } },
+              },
+            })
+          } else if (value.method === 'session/resume') {
+            await agentOut.write({ ...frame, error: resumeError })
+          } else if (value.method === 'session/load') {
+            expect(value.params).toEqual(request)
+            if (scenario === 'loaded') await agentOut.write({ ...frame, result: { configOptions: [] } })
+            else
+              await agentOut.write({
+                ...frame,
+                error: { code: scenario === 'missing' ? -32002 : -32603, message: 'load' },
+              })
+          }
+        }
+      })()
+      link.start()
+      try {
+        await link.initialize()
+        const result = link.resumeSession(request, undefined, scenario !== 'no-permission')
+        if (scenario === 'loaded') {
+          await expect(result).resolves.toEqual({ configOptions: [] })
+          expect(link.sessionId).toBe(request.sessionId)
+        } else {
+          const error =
+            scenario === 'missing'
+              ? { code: -32002 }
+              : scenario === 'load-error'
+                ? { code: -32603, message: 'load' }
+                : resumeError
+          await expect(result).rejects.toMatchObject({ jsonRpc: error })
+          expect(link.sessionId).toBeUndefined()
+        }
+        const load = ['loaded', 'missing', 'load-error'].includes(scenario)
+        expect(methods).toEqual(['initialize', 'session/resume', ...(load ? ['session/load'] : [])])
+      } finally {
+        await link.close()
+        await responder
+      }
+    },
+  )
+
   it('supportsForkSession / forkSession 校验能力、转发请求并识别 -32002 资源不存在错误', async () => {
     const { stream, agentIn, agentOut } = fakePair()
     const link = new AgentLink({ stream, requestTimeoutMs: 500 })

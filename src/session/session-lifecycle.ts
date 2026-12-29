@@ -626,13 +626,14 @@ export class SessionLifecycleService {
     attempt = 0,
     avoidLink?: AgentLink,
     onLinkAcquired?: (link: AgentLink) => void,
-  ): Promise<LiveSession> {
+    recoverMissing = false,
+  ): Promise<LiveSession | undefined> {
     const closing = this.#pendingCloses.get(entry.sessionId)
     if (closing) await closing
     const tools = options.tools ?? []
     let mcpPreloadFailures = 0
 
-    return await this.#withModelRecovery<LiveSession>({
+    return await this.#withModelRecovery<LiveSession | undefined>({
       opLabel: 'session/resume',
       model: options.model,
       account,
@@ -656,6 +657,7 @@ export class SessionLifecycleService {
             _meta: buildSessionMeta({ hasBridgeTools: mcpServers.length > 0 }),
           },
           { signal: options.signal, timeoutMs },
+          recoverMissing,
         )
         throwIfAborted(options.signal)
 
@@ -764,6 +766,8 @@ export class SessionLifecycleService {
         if (notFound) {
           this.#options.coordinator.markResetPending(chatKey, { entry, allowFreshRetry: true })
           await this.#options.coordinator.flushStore()
+          // -32002 при resume — запрос ещё не отправлялся. После session/prompt такого повтора нет.
+          if (recoverMissing) return undefined
         } else {
           this.#options.coordinator.drop(chatKey, false)
         }

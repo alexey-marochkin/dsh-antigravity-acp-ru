@@ -62,6 +62,14 @@ interface OpenBlock {
 
 export type PromptContent = ContentBlock[]
 
+/** Подтверждение полной передачи истории по входящим фрагментам эха ACP. */
+export interface HistoryGate {
+  readonly acknowledged: boolean
+  readonly failed: boolean
+  observe(text: string): void
+  dispose(): void
+}
+
 /** 一次被拒的非预期原生活动。`toolName` 只在能安全识别出程序化工具名时给出。 */
 export interface NativeRefusalInfo {
   kind: 'permission' | 'request'
@@ -88,7 +96,10 @@ export interface PromptTurnOptions {
   resolveWorkspaceCwd?: () => string | undefined
   onConfigOptions?(options: readonly SessionConfigOption[]): void
   onUsageUpdate?(size: number): void
-  onTerminate(reason: string, info?: { clean?: boolean; aborted?: boolean; resourceNotFound?: boolean }): void
+  onTerminate(
+    reason: string,
+    info?: { clean?: boolean; aborted?: boolean; resourceNotFound?: boolean; historyUnconfirmed?: boolean },
+  ): void
   onPromptSettled?(turn: PromptTurn, response?: PromptResponse): void
   onNativeRefusal?(info: NativeRefusalInfo): void
   onNativeAutoApproved?(info: { toolCallId?: string; toolName?: string; autoReview: AutoReviewDiagnostic }): void
@@ -119,6 +130,7 @@ export class PromptTurn {
   #phase: TurnPhase = 'idle'
   #promptStarted = false
   #promptSettled = false
+  #historyGate: HistoryGate | undefined
   #producerDone = false
   #nextIndex = 0
   #open: OpenBlock | undefined
@@ -226,6 +238,7 @@ export class PromptTurn {
   handleSessionUpdate(notification: SessionNotification): void {
     if (notification.sessionId !== this.sessionId || this.terminated || this.#promptSettled) return
     this.#promptTimer?.touch()
+    if (!this.#allowHistoryEvent(notification.update)) return
     if (notification.update.sessionUpdate === 'usage_update') {
       this.#usage.observe(notification.update)
       this.#callbacks.onUsageUpdate?.(notification.update.size)
@@ -243,6 +256,7 @@ export class PromptTurn {
       this.#reportPermissionDiagnostic(request)
       return { outcome: { outcome: 'cancelled' } }
     }
+    if (!this.#allowHistoryEvent()) return { outcome: { outcome: 'cancelled' } }
     this.#promptTimer?.touch()
     const rejection =
       request.options.find((option) => option.kind === 'reject_once') ??
@@ -300,12 +314,12 @@ export class PromptTurn {
   }
 
   handleUnexpectedNativeRequest(method: string): void {
-    if (this.terminated || this.#promptSettled) return
+    if (this.terminated || this.#promptSettled || !this.#allowHistoryEvent()) return
     this.#recordNativeRefusal('request', method, nativeMethodLabel(method))
   }
 
   handleParkedCall(call: BridgeParkedCall): void {
-    if (this.terminated || this.#promptSettled) return
+    if (this.terminated || this.#promptSettled || !this.#allowHistoryEvent()) return
     this.#promptTimer?.touch()
     if (this.#oneShot) {
       this.#fail({
@@ -321,25 +335,26 @@ export class PromptTurn {
     this.#acceptParkedCall(call)
   }
 
-  startPrompt(prompt: PromptContent, signal?: AbortSignal): void {
+  startPrompt(prompt: PromptContent, signal?: AbortSignal, historyGate?: HistoryGate): void {
+    if (this.terminated) {
+      historyGate?.dispose()
+      return
+    }
+    this.#historyGate = historyGate
+    if (historyGate?.failed || (historyGate && signal?.aborted)) {
+      this.#failUnconfirmedHistory()
+      return
+    }
+    if (historyGate?.acknowledged) this.#releaseHistoryGate()
     this.#promptStarted = true
     if (this.#phase === 'idle') this.#phase = 'streaming'
     if (signal) this.#attachAbort(signal)
     if (this.terminated) return
-    const response = this.#link.prompt(
-      { sessionId: this.sessionId, prompt },
-      {
-        timeoutMs: this.#promptTimeoutMs,
-        onTimerControl: (control) => {
-          this.#promptTimer = control
-        },
-      },
-    )
-    void this.#drive(response)
+    void this.#drive(prompt)
   }
 
   resume(signal?: AbortSignal): void {
-    if (this.terminated) return
+    if (this.terminated || !this.#allowHistoryEvent()) return
     this.#phase = 'streaming'
     this.#producerDone = false
     this.#nextIndex = 0
@@ -376,6 +391,7 @@ export class PromptTurn {
   }
 
   async deliverToolResults(results: readonly BridgeToolResult[]): Promise<void> {
+    if (!this.#allowHistoryEvent()) return
     for (const result of results) {
       if (!this.#bridge.hasPending(result.callId)) {
         throw new Error(`${AGY_TURN_ERROR.NO_PENDING_TOOL_CALL}: 本回合没有等待回喂的工具调用 ${result.callId}`)
@@ -389,7 +405,8 @@ export class PromptTurn {
   }
 
   abort(reason: string): void {
-    if (this.terminated) return
+    // Неизвестную доставку нельзя фиксировать как штатную отмену и снимать inFlight.
+    if (this.terminated || !this.#allowHistoryEvent()) return
     this.#aborted = true
     this.#fail({ code: AGY_TURN_ERROR.ABORTED, message: reason })
   }
@@ -409,6 +426,8 @@ export class PromptTurn {
   }
 
   dispose(): void {
+    if (!this.#failure && !this.#allowHistoryEvent()) return
+    this.#releaseHistoryGate()
     if (this.#parkTimer) {
       clearTimeout(this.#parkTimer)
       this.#parkTimer = undefined
@@ -419,7 +438,7 @@ export class PromptTurn {
   }
 
   finishRound(usage?: TokenUsage, terminating = false): void {
-    if (this.roundEnded) return
+    if (this.roundEnded || (!this.#failure && !this.#allowHistoryEvent())) return
     this.#phase = terminating ? 'terminated' : this.#promptSettled ? 'settled' : 'awaiting-tools'
     this.closeOpenBlock()
     if (usage) this.#push({ type: 'usage', usage })
@@ -495,13 +514,68 @@ export class PromptTurn {
     })
   }
 
-  async #drive(prompt: Promise<PromptResponse>): Promise<void> {
+  // До подтверждения пропускаем дальше только конфигурацию и учёт токенов. Без update
+  // проверяем отдельные запросы и действия, в том числе прямой вызов моста без permission.
+  #allowHistoryEvent(update?: SessionUpdate): boolean {
+    const gate = this.#historyGate
+    if (!gate) return true
+    if (gate.failed) return this.#failUnconfirmedHistory()
+    switch (update?.sessionUpdate) {
+      case 'config_option_update':
+      case 'usage_update':
+        return true
+      case 'session_info_update':
+      case 'available_commands_update':
+        return false
+      case 'user_message_chunk': {
+        const text = renderContentText(update.content)
+        if (text === undefined) return this.#failUnconfirmedHistory()
+        try {
+          gate.observe(text)
+        } catch {
+          return this.#failUnconfirmedHistory()
+        }
+        if (gate.failed) return this.#failUnconfirmedHistory()
+        if (gate.acknowledged) this.#releaseHistoryGate()
+        return false
+      }
+      default:
+        return this.#failUnconfirmedHistory()
+    }
+  }
+
+  // Отцепляем шлюз сразу после подтверждения, не удерживая историю до конца ответа.
+  #releaseHistoryGate(): void {
+    const gate = this.#historyGate
+    this.#historyGate = undefined
+    gate?.dispose()
+  }
+
+  // Не включаем в ошибку ни эхо, ни исходную причину RPC: загрузку нельзя повторять автоматически.
+  #failUnconfirmedHistory(): false {
+    this.#fail({
+      code: AGY_TURN_ERROR.HISTORY_UNCONFIRMED,
+      message: 'ACP не подтвердил получение всей истории. Ход остановлен без автоматического повтора.',
+    })
+    return false
+  }
+
+  async #drive(prompt: PromptContent): Promise<void> {
     try {
-      const response = await prompt
+      const response = await this.#link.prompt(
+        { sessionId: this.sessionId, prompt },
+        {
+          timeoutMs: this.#promptTimeoutMs,
+          onTimerControl: (control) => {
+            this.#promptTimer = control
+          },
+        },
+      )
       this.#markPromptSettled(response)
-      this.#finishWith(response)
+      if (!this.terminated) this.#finishWith(response)
     } catch (error) {
       this.#markPromptSettled()
+      if (this.terminated) return
       const resourceNotFound = isResourceNotFoundError(error)
       this.#fail(
         {
@@ -518,11 +592,16 @@ export class PromptTurn {
 
   #markPromptSettled(response?: PromptResponse): void {
     this.#promptSettled = true
+    // RPC завершился, но без полного эха даже end_turn не подтверждает доставку истории.
+    if (this.#historyGate) this.#failUnconfirmedHistory()
     this.dispose()
     const waiters = this.#settledWaiters
     this.#settledWaiters = []
     for (const resolve of waiters) resolve()
-    this.#callbacks.onPromptSettled?.(this, response)
+    this.#callbacks.onPromptSettled?.(
+      this,
+      this.#failure?.code === AGY_TURN_ERROR.HISTORY_UNCONFIRMED ? undefined : response,
+    )
   }
 
   #finishWith(response: PromptResponse): void {
@@ -600,6 +679,7 @@ export class PromptTurn {
     if (this.#promptStarted && !this.#promptSettled) void this.#link.cancel(this.sessionId).catch(() => undefined)
     this.#callbacks.onTerminate(failure.message, {
       ...(clean ? { clean: true } : {}),
+      ...(failure.code === AGY_TURN_ERROR.HISTORY_UNCONFIRMED ? { clean: false, historyUnconfirmed: true } : {}),
       ...(this.#aborted ? { aborted: true } : {}),
       ...(resourceNotFound ? { resourceNotFound: true } : {}),
     })

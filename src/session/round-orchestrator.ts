@@ -17,8 +17,11 @@ import { appDataDirOf, geminiDirOf } from '../accounts/isolation.js'
 import type { BridgeToolResult, McpToolBridge } from '../bridge/mcp-bridge.js'
 import { withAbort } from '../core/abort.js'
 import type { AgentLink } from '../protocol/agent-link.js'
-import { isResourceNotFoundError } from '../protocol/agent-link.js'
+import { HISTORY_AGENT_VERSION, isResourceNotFoundError } from '../protocol/agent-link.js'
+import { historyHooksIntact } from '../runtime/custom-agent.js'
 import type { CatalogStore } from './catalog-store.js'
+import { buildHistoryPayload } from './history-payload.js'
+import { HistoryTransfer } from './history-transfer.js'
 import { applySessionSelection, selectionNeedsUpdate } from './model-router.js'
 import type {
   CompactionForkSource,
@@ -35,14 +38,17 @@ import {
   buildDeltaPrompt,
   buildFullPrompt,
   buildMidTurnHostContent,
+  buildRestoredRequest,
   buildSummaryPrompt,
   buildToolResultContent,
+  FULL_PROMPT_BYTE_BUDGET,
   type FullPromptBudgetReport,
   hasPriorConversation,
   hasPriorProviderConversation,
   type ImageContentOptions,
   lastAssistantFromOtherProvider,
   type PromptBudgetPath,
+  promptTextBytes,
 } from './transcript.js'
 import type { ActiveConversation, TurnRegistry } from './turn-registry.js'
 import type { PromptContent } from './turn-runner.js'
@@ -224,8 +230,16 @@ export class RoundOrchestrator {
     let deltaStartIndex: number | undefined
     let compactionFork: { key: string; source: CompactionForkSource } | undefined
     let resetFreshForPriorHistory = false
+    let mayRestore = false
 
     if (chatKey !== undefined) {
+      const previous = this.#deps.coordinator.getLive(chatKey)
+      const canRestore = () =>
+        !retry &&
+        !isSeededSession &&
+        !!account?.id &&
+        (!previous || previous.accountId === account.id) &&
+        this.#deps.coordinator.canRestoreHistory(chatKey, options, account.id)
       const decision = await this.#deps.coordinator.decide({
         key: chatKey,
         options,
@@ -253,6 +267,7 @@ export class RoundOrchestrator {
           code: AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
         })
       }
+      if (decision.kind === 'reset-fresh' || decision.kind === 'resume') mayRestore = canRestore()
       if (decision.kind === 'reuse') {
         live = decision.live
         reused = true
@@ -300,6 +315,7 @@ export class RoundOrchestrator {
               await this.#deps.coordinator.flushStore()
               this.#deps.bridge.invalidateScope(bridgeOwner, '远端 ACP 会话已不存在（-32002）')
               resetFreshForPriorHistory = priorProviderHistory
+              mayRestore = canRestore()
               live = undefined
               reused = false
               deltaStartIndex = undefined
@@ -315,6 +331,7 @@ export class RoundOrchestrator {
                 this.#deps.log?.warn(
                   `antigravity-acp: 复用会话切换模型 ${options.model} 命中 Unknown model ID，已优雅退位旧进程并在新进程通过 session/resume 接续`,
                 )
+                mayRestore = canRestore()
                 this.#deps.coordinator.persist(liveRef)
                 this.#deps.coordinator.drop(chatKey, false)
                 this.#deps.bridge.invalidateScope(bridgeOwner, '上游模型缺失，退位旧链路并恢复会话')
@@ -330,7 +347,13 @@ export class RoundOrchestrator {
                   1,
                   liveRef.link,
                   retainTurnLink,
+                  mayRestore,
                 )
+                if (!live) {
+                  reused = false
+                  resetFreshForPriorHistory = priorProviderHistory
+                  this.#deps.bridge.invalidateScope(bridgeOwner, 'Прежняя сессия ACP отсутствует')
+                }
               } else {
                 throw error
               }
@@ -365,9 +388,14 @@ export class RoundOrchestrator {
           0,
           undefined,
           retainTurnLink,
+          mayRestore,
         )
-        reused = true
-        deltaStartIndex = decision.deltaStartIndex
+        reused = !!live
+        if (live) deltaStartIndex = decision.deltaStartIndex
+        else {
+          resetFreshForPriorHistory = priorProviderHistory
+          this.#deps.bridge.invalidateScope(bridgeOwner, 'Прежняя сессия ACP отсутствует')
+        }
       } else if (decision.kind === 'fork') {
         live = await this.#deps.lifecycle.fork(
           chatKey,
@@ -567,12 +595,22 @@ export class RoundOrchestrator {
             }
             void this.#deps.lifecycle.closeSessionQuietly(link, settledTurn.sessionId)
           }
-        } else if (settledTurn.terminated && (link.closed || !this.#deps.isLinkBusy(link))) {
+        } else if (
+          settledTurn.terminated &&
+          (link.closed || (!this.#deps.isLinkBusy(link) && !this.#hasSiblingSessionOnLink(link, sessionId)))
+        ) {
           void this.#deps.recycleLinkQuietly(link)
         }
         this.#deps.registry.notifyIdleIfUnused(link)
       },
       onTerminate: (reason, info) => {
+        if (info?.historyUnconfirmed) {
+          // Неизвестный результат нельзя превращать в отмену с повторным исполнением или сменой профиля.
+          if (chatKey && this.#deps.coordinator.getLive(chatKey) === live) this.#deps.coordinator.drop(chatKey, false)
+          this.#deps.bridge.invalidateScope(bridgeOwner, 'Не подтверждена передача истории ACP')
+          if (active) this.#deps.registry.cleanupActive(lockKey, active)
+          return
+        }
         if (isModelNotFoundErrorText(reason)) {
           const marked = this.#deps.coordinator.markLinkConfigDirty(link)
           if (marked > 0) {
@@ -675,7 +713,13 @@ export class RoundOrchestrator {
       },
     })
 
-    const unsubBridge = this.#deps.bridge.onParked(bridgeOwner, (call) => turn.handleParkedCall(call))
+    const unsubBridge = this.#deps.bridge.onParked(bridgeOwner, (call) => {
+      if (!turn.promptStarted) {
+        this.#deps.bridge.resetPending('Запрос ACP ещё не начат', bridgeOwner)
+        return
+      }
+      turn.handleParkedCall(call)
+    })
     active = { turn, link, continuation, routeModel: options.model, checkpointDirty: true, unsubBridge }
     this.#deps.registry.registerActive(lockKey, active)
 
@@ -683,6 +727,7 @@ export class RoundOrchestrator {
     let promptPath: PromptBudgetPath = 'full'
     let promptMessages: readonly RequestMessage[] = options.messages
     let budgetReport: FullPromptBudgetReport | undefined
+    let transfer: HistoryTransfer | undefined
     try {
       const imageOpts = this.#deps.imageOptions(options.signal)
       const logBudget = (label: string, report: FullPromptBudgetReport): void => {
@@ -741,12 +786,77 @@ export class RoundOrchestrator {
         promptPath = 'full'
         promptMessages = options.messages
         const systemBlock = systemViaMeta ? undefined : options.system
-        promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
+        const promptOptions = {
           ...imageOpts,
           toolPlan: this.#deps.bridge.exposedToolsPlan(bridgeOwner),
           enableNativeImageGeneration: nativeImageGenEnabled,
-          onBudget: (report) => logBudget('冷重放', report),
+        }
+        let report: FullPromptBudgetReport | undefined
+        promptContent = await buildFullPrompt(systemBlock, options.messages, tools, {
+          ...promptOptions,
+          onBudget: (value) => {
+            report = value
+          },
         })
+        const losesHistory =
+          report &&
+          (report.elidedToolResults ||
+            report.elidedAssistantMessages ||
+            report.droppedMessages ||
+            report.droppedNotices ||
+            report.foldedSystemSections ||
+            report.omittedCheckpointQuotes ||
+            report.compactedSystemMode !== undefined)
+        if (
+          mayRestore &&
+          live &&
+          chatKey &&
+          account &&
+          (losesHistory || promptTextBytes(promptContent) > FULL_PROMPT_BYTE_BUDGET)
+        ) {
+          const channel = link.history
+          const history =
+            channel &&
+            link.initializeResponse?.agentInfo?.version === HISTORY_AGENT_VERSION &&
+            historyHooksIntact(channel.agentRoot) &&
+            buildHistoryPayload(options.messages)
+          const current =
+            history &&
+            buildRestoredRequest(systemBlock, options.messages.slice(history.currentIndex), tools, promptOptions)
+          if (!channel || !history || !current) {
+            throw LlmError.fromFailure({
+              code: AGY_ADAPTER_ERROR.PROMPT_TOO_LARGE,
+              message:
+                'История не помещается в один запрос ACP. Проверьте версию agy, настройки и вложения или сожмите контекст в DSH. Частичный запрос не отправлен.',
+            })
+          }
+          const messageId = options.messages[history.currentIndex]?.id
+          const model = await this.#deps.catalog.resolveModel(options.provider, options.model, options.signal)
+          transfer = await HistoryTransfer.open({
+            sessionId,
+            directory: channel.directory,
+            home: channel.home,
+            parts: history.parts,
+            current,
+            contextWindow: model.context?.contextWindow ?? 0,
+            extraBytes:
+              promptOptions.toolPlan.estimatedAgyBytes + (systemViaMeta ? Buffer.byteLength(options.system ?? '') : 0),
+            signal: options.signal,
+            onTimeout: () => {
+              if (turn.promptStarted && !turn.terminated) turn.abort('Не подтверждена передача истории ACP')
+            },
+            isCurrent: () => {
+              if (this.#deps.isDisposed() || link.closed || this.#deps.coordinator.getLive(chatKey) !== live)
+                return false
+              assertSameAccount(account, this.#deps.resolveAccount?.())
+              return this.#deps.coordinator.isCurrentInput(options.sessionId, messageId)
+            },
+          })
+          promptContent = [{ type: 'text', text: transfer.seed }]
+          this.#deps.log?.info(
+            `antigravity-acp: подготовлено частей истории: ${history.parts.length}, текст: ${history.bytes} байт`,
+          )
+        } else if (report) logBudget('Восстановление', report)
       }
       assertPromptBudget(promptContent, {
         path: promptPath,
@@ -757,8 +867,9 @@ export class RoundOrchestrator {
         },
       })
     } catch (error) {
+      transfer?.dispose()
       this.#deps.registry.cleanupActive(lockKey, active)
-      this.#deps.registry.releaseLinkStream(link)
+      releaseTurnLink()
       if (chatKey === undefined) {
         this.#deps.cleanupEphemeralSession(link, sessionId, bridgeOwner, account)
       } else if (!reused) {
@@ -791,7 +902,10 @@ export class RoundOrchestrator {
       )
 
       if (account) assertSameAccount(account, this.#deps.resolveAccount?.())
-      turn.startPrompt(promptContent, options.signal)
+      const restoring = !!transfer
+      turn.startPrompt(promptContent, options.signal, transfer)
+      // Управление ресурсом перешло к PromptTurn, который освободит его сразу после последнего эха.
+      transfer = undefined
       let compactionDelivered = false
       let outputSeen = false
       for await (const chunk of this.#streamTurnOutcome({
@@ -808,6 +922,7 @@ export class RoundOrchestrator {
           sawFinish = true
           if (
             chunk.reason.kind === 'error' &&
+            !restoring &&
             !outputSeen &&
             turn.promptSettled &&
             !turn.hasToolActivity &&
@@ -861,6 +976,7 @@ export class RoundOrchestrator {
       }
       return undefined
     } finally {
+      transfer?.dispose()
       if (!sawFinish) {
         if (!turn.terminated && !turn.promptSettled) {
           turn.abort('消费者提前关闭流，取消未完成回合')
