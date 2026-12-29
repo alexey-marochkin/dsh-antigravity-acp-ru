@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { link, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { type IncomingMessage, request } from 'node:http'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, sep } from 'node:path'
 import { text } from 'node:stream/consumers'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { appDataDirOf } from '../src/runtime/agy-paths.js'
@@ -41,12 +41,18 @@ function options() {
 }
 
 // Повторяем только контракт HTTP хука. Содержимое заголовков в результат проверки не попадает.
-async function fixture() {
+async function fixture(imageCount?: number) {
   const opts = options()
   const { home, sessionId, current, parts } = opts
   const abort = new AbortController()
   const onTimeout = vi.fn()
-  const tx = await HistoryTransfer.open({ ...opts, signal: abort.signal, isCurrent: () => opts.isCurrent(), onTimeout })
+  const tx = await HistoryTransfer.open({
+    ...opts,
+    imageCount,
+    signal: abort.signal,
+    isCurrent: () => opts.isCurrent(),
+    onTimeout,
+  })
   active.push(tx)
   const ticket = join(directory, `${HISTORY_TICKET_PREFIX}${sessionId}.json`)
   const credentials = JSON.parse(await readFile(ticket, 'utf8'))
@@ -133,6 +139,59 @@ async function fixture() {
   }
   return { tx, opts, ticket, log, rows, journal, abort, onTimeout, post, start, finish }
 }
+
+// Имитируем только запись agy: каталог медиа и сами файлы не существуют.
+function uploads({ home, sessionId }: ReturnType<typeof options>, count: number) {
+  const dir = join(appDataDirOf(home), 'brain', sessionId, '.user_uploaded').replaceAll(sep, '/')
+  return Array.from({ length: count }, (_, i) => ({
+    mime_type: 'image/jpeg',
+    uri: `${dir}/uploaded_media_${count === 1 ? '' : `${i}_`}1798583319312.jpg`,
+  }))
+}
+
+it.each([0, 1, 2])('сверяет вложения только на первом шаге, количество: %i', async (count) => {
+  const f = await fixture(count)
+  expect(f.tx.seed.includes('dshImage')).toBe(count > 0)
+  expect(f.tx.seed).not.toContain(f.opts.sessionId)
+  expect(f.tx.seed).not.toContain('.user_uploaded')
+  Object.assign(f.rows[0]!, { media: uploads(f.opts, count) })
+  Object.assign(f.rows[1]!, { media: [] })
+  await f.start()
+  await writeFile(f.log, f.journal())
+  await f.finish(true)
+})
+
+it.each([
+  'нет',
+  'не массив',
+  'недостача',
+  'порядок',
+  'дубль',
+  'чужая сессия',
+  'обход',
+  'MIME',
+  'тип файла',
+  'подмена',
+  'на шаге SDK',
+  'лишнее',
+])('блокирует выдачу запроса при нарушении media: %s', async (fault) => {
+  const f = await fixture(fault === 'лишнее' ? 0 : 2)
+  const media = uploads(f.opts, 2)
+  const first = media[0]!
+  if (fault === 'недостача') media.pop()
+  if (fault === 'порядок') media.reverse()
+  if (fault === 'дубль') media[1] = first
+  if (fault === 'чужая сессия') first.uri = first.uri.replace(f.opts.sessionId, randomUUID())
+  if (fault === 'обход') first.uri = first.uri.replace('uploaded_media_', '../.user_uploaded/uploaded_media_')
+  if (fault === 'MIME') first.mime_type = 'application/octet-stream'
+  if (fault === 'тип файла') first.uri = first.uri.replace('.jpg', '.png')
+  if (fault === 'подмена') first.uri += '?url=другое'
+  if (fault === 'на шаге SDK') Object.assign(f.rows[1]!, { media })
+  if (fault !== 'нет') Object.assign(f.rows[0]!, { media: fault === 'не массив' ? null : media })
+  await f.start()
+  await writeFile(f.log, f.journal())
+  await f.finish(false)
+})
 
 it('не раскрывает историю по чужому билету или браузеру; не смешивает две одновременные передачи', async () => {
   const [a, b] = await Promise.all([fixture(), fixture()])

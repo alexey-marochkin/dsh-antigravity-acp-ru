@@ -20,7 +20,7 @@ import type { AgentLink } from '../protocol/agent-link.js'
 import { HISTORY_AGENT_VERSION, isResourceNotFoundError } from '../protocol/agent-link.js'
 import { historyHooksIntact } from '../runtime/custom-agent.js'
 import type { CatalogStore } from './catalog-store.js'
-import { buildHistoryPayload } from './history-payload.js'
+import { buildHistoryPayload, resolveHistoryImages } from './history-payload.js'
 import { HistoryTransfer } from './history-transfer.js'
 import { applySessionSelection, selectionNeedsUpdate } from './model-router.js'
 import type {
@@ -788,6 +788,7 @@ export class RoundOrchestrator {
         const systemBlock = systemViaMeta ? undefined : options.system
         const promptOptions = {
           ...imageOpts,
+          ...(mayRestore ? { resolvedImages: new WeakMap() } : {}),
           toolPlan: this.#deps.bridge.exposedToolsPlan(bridgeOwner),
           enableNativeImageGeneration: nativeImageGenEnabled,
         }
@@ -820,16 +821,20 @@ export class RoundOrchestrator {
             link.initializeResponse?.agentInfo?.version === HISTORY_AGENT_VERSION &&
             historyHooksIntact(channel.agentRoot) &&
             buildHistoryPayload(options.messages)
-          const current =
-            history &&
-            buildRestoredRequest(systemBlock, options.messages.slice(history.currentIndex), tools, promptOptions)
-          if (!channel || !history || !current) {
+          if (!channel || !history) {
             throw LlmError.fromFailure({
               code: AGY_ADAPTER_ERROR.PROMPT_TOO_LARGE,
               message:
                 'История не помещается в один запрос ACP. Проверьте версию agy, настройки и вложения или сожмите контекст в DSH. Частичный запрос не отправлен.',
             })
           }
+          const images = await resolveHistoryImages(history.images, promptOptions)
+          const current = buildRestoredRequest(systemBlock, history.tail, tools, promptOptions, images.notices)
+          if (!current)
+            throw LlmError.fromFailure({
+              code: AGY_ADAPTER_ERROR.PROMPT_TOO_LARGE,
+              message: 'Нельзя восстановить этот тип вложения в текущем запросе ACP. Запрос не отправлен.',
+            })
           const messageId = options.messages[history.currentIndex]?.id
           const model = await this.#deps.catalog.resolveModel(options.provider, options.model, options.signal)
           transfer = await HistoryTransfer.open({
@@ -837,6 +842,7 @@ export class RoundOrchestrator {
             directory: channel.directory,
             home: channel.home,
             parts: history.parts,
+            imageCount: images.blocks.length,
             current,
             contextWindow: model.context?.contextWindow ?? 0,
             extraBytes:
@@ -852,7 +858,7 @@ export class RoundOrchestrator {
               return this.#deps.coordinator.isCurrentInput(options.sessionId, messageId)
             },
           })
-          promptContent = [{ type: 'text', text: transfer.seed }]
+          promptContent = [{ type: 'text', text: transfer.seed }, ...images.blocks]
           this.#deps.log?.info(
             `antigravity-acp: подготовлено частей истории: ${history.parts.length}, текст: ${history.bytes} байт`,
           )

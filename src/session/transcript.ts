@@ -915,13 +915,25 @@ export function buildRestoredRequest(
   tail: readonly RequestMessage[],
   tools: readonly ToolSchema[],
   options: FullPromptOptions,
+  imageNotices: readonly string[] = [],
 ): string | undefined {
-  if (!tail.length || tail.some((message) => message.content.some((block) => block.type !== 'text'))) return undefined
+  if (
+    !tail.length ||
+    tail.some((message, i) =>
+      message.content.some(
+        (block) =>
+          block.type !== 'text' &&
+          !(i > 0 && message.role === 'developer' && (block.type === 'tool-addition' || block.type === 'tool-removal')),
+      ),
+    )
+  )
+    return undefined
   const current = currentRequestBlock(tail.slice(0, 1), true)
   if (current?.type !== 'text') return undefined
   const headers = buildHeaderBlocks(system, tools, options)
   return [
     ...headers.map((block) => (block.type === 'text' ? block.text : '')),
+    ...imageNotices,
     ...tail.slice(1).map(encodeMessage),
     current.text,
   ].join('\n')

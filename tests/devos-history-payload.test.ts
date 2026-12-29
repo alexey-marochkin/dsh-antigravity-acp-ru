@@ -9,10 +9,16 @@ import {
   type RequestMessage,
   ToolCallId,
 } from '@deepseek-ai/dsh-llm'
-import { expect, it } from 'vitest'
-import { buildHistoryPayload } from '../src/session/history-payload.js'
+import { expect, it, vi } from 'vitest'
+import { buildHistoryPayload, resolveHistoryImages } from '../src/session/history-payload.js'
 import { messageValue } from '../src/session/session-reuse.js'
-import { buildRestoredRequest, HISTORY_CLOSE, HISTORY_OPEN } from '../src/session/transcript.js'
+import {
+  buildFullPrompt,
+  buildRestoredRequest,
+  HISTORY_CLOSE,
+  HISTORY_OPEN,
+  type ImageContentOptions,
+} from '../src/session/transcript.js'
 
 const source = { provider: 'previous', model: 'test', replayState: { private: 'provider-only' } }
 const callId = ToolCallId('read-1')
@@ -108,12 +114,12 @@ it('не выбирает первый, уже обработанный, слу�
   ).toBeUndefined()
 })
 
-it('не пропускает файлы, невыгруженные изображения и неизвестные модальности даже рядом с текстом', () => {
+it('не пропускает файлы и неизвестные модальности даже рядом с текстом', () => {
   const file = {
     type: 'file',
     attachment: { attachmentId: AttachmentId('test-file'), name: 'test', bytes: 1 },
   } as const
-  for (const block of [file, image, { type: 'audio' } as never]) {
+  for (const block of [file, { type: 'audio' } as never]) {
     const mixed = createToolResultMessage({
       callId,
       isError: false,
@@ -123,10 +129,108 @@ it('не пропускает файлы, невыгруженные изобр�
   }
 })
 
-it('сохраняет отметку offloaded, а вложение текущего запроса оставляет обычному обработчику', () => {
+it('сохраняет отметку offloaded, не отнимая номер у текущего изображения', () => {
   const old = createUserMessage({ source: { kind: 'user' }, content: [{ ...image, offloaded: true }] })
-  const { body } = unpack([old, answer, { ...current, content: [image] }])
+  const messages = [old, answer, { ...current, content: [image] }]
+  const { body } = unpack(messages)
   expect(body.split('\n').map((line) => JSON.parse(line))).toEqual([messageValue(old), messageValue(answer)])
+  const payload = buildHistoryPayload(messages)!
+  expect(payload.images).toEqual([image])
+  expect(payload.tail[0]?.content).toEqual([{ type: 'text', text: '[dshImage: 1]' }])
+})
+
+it('восстанавливает все цитаты сводки и одно изображение без повторного чтения', async () => {
+  const quote = 'q'.repeat(135_448)
+  const checkpoint = createUserMessage({
+    source: { kind: 'compact-checkpoint' } as never,
+    content: [
+      { type: 'text', text: `Снимок\n\n<recent-messages>\n${quote}\n</recent-messages>\n\n<compacted-summary>` },
+      { type: 'text', text: 'сводка'.repeat(1400) },
+      { type: 'text', text: '</compacted-summary>' },
+    ],
+  })
+  const ref = { ...image.attachment, bytes: 494_044, width: 300, height: 200 }
+  const old = createUserMessage({
+    source: { kind: 'user' },
+    content: [
+      { type: 'text', text: 'Рисунок' },
+      { type: 'image', attachment: ref },
+    ],
+  })
+  const messages = [checkpoint, old, current, createSystemMessage('Уведомление')]
+  const before = structuredClone(messages)
+  const data = Buffer.alloc(ref.bytes, 73)
+  const readImage = vi.fn(async () => ({ ref, data }))
+  const opts: ImageContentOptions = { supported: true, readImage, resolvedImages: new WeakMap() }
+  const onBudget = vi.fn()
+  const normal = await buildFullPrompt(undefined, messages, [], { ...opts, onBudget })
+  expect(onBudget).toHaveBeenCalledWith(expect.objectContaining({ omittedCheckpointQuotes: 1, droppedMessages: 0 }))
+  expect(normal.filter((b) => b.type === 'image')).toHaveLength(1)
+  const history = buildHistoryPayload(messages)!
+  const { body } = unpack(messages)
+  expect(JSON.parse(body.split('\n')[0]!).content).toEqual(checkpoint.content)
+  expect(JSON.parse(body.split('\n')[1]!).content).toEqual([old.content[0], { type: 'image', dshImage: 1 }])
+  expect(body).not.toContain('test-image')
+  const { blocks, notices } = await resolveHistoryImages(history.images, opts)
+  expect(blocks).toEqual([{ type: 'image', mimeType: 'image/png', data: data.toString('base64') }])
+  expect(readImage).toHaveBeenCalledTimes(1)
+  const question = buildRestoredRequest(undefined, history.tail, [], opts, notices)!
+  expect(question.split('Текущий вопрос')).toHaveLength(2)
+  expect(question).not.toContain('test-image')
+  expect(messages).toEqual(before)
+})
+
+it('нумерует по местам в сообщениях, а не по ID, сохраняет инструмент и координаты', async () => {
+  const resized = { ...image, attachment: { ...image.attachment, coordinateSpace: { width: 100, height: 75 } } }
+  const tool = createToolResultMessage({
+    callId,
+    isError: true,
+    content: [{ type: 'text', text: 'результат' }, resized],
+  })
+  const currentImage = createUserMessage({
+    source: { kind: 'user' },
+    content: [image, { type: 'text', text: 'Сравни' }],
+  })
+  const notice = createUserMessage({ source: { kind: 'runtime-context' } as never, content: [image] })
+  const messages = [tool, currentImage, notice]
+  const payload = buildHistoryPayload(messages)!
+  expect(payload.images).toEqual([resized, image, image])
+  expect(JSON.parse(unpack(messages).body)).toEqual({
+    role: 'tool',
+    toolCallId: callId,
+    isError: true,
+    content: [tool.content[0], { type: 'image', dshImage: 1 }],
+  })
+  const opts: ImageContentOptions = {
+    supported: true,
+    readImage: async (ref) => ({ ref, data: Buffer.alloc(ref.bytes) }),
+  }
+  const { blocks, notices } = await resolveHistoryImages(payload.images, opts)
+  expect(blocks).toHaveLength(3)
+  expect(notices[0]).toContain('dshImage 1: <image_resize_notice>')
+  const question = buildRestoredRequest(undefined, payload.tail, [], opts, notices)!
+  expect(question).toContain('[dshImage: 2]\nСравни')
+  expect(question).toContain('[dshImage: 3]')
+  expect(question).toContain('Coordinate space 100x75.')
+  expect(question).not.toContain('test-image')
+})
+
+it('не подменяет недоступное изображение, не продолжает после отмены и не выходит за бюджет', async () => {
+  const readImage = vi.fn(async () => ({ ref: image.attachment, data: Buffer.alloc(1) }))
+  const options = { supported: true, readImage }
+  const large = (size: number) => ({ ...image, attachment: { ...image.attachment, bytes: size } })
+  for (const list of [[large(20 * 1024 * 1024 + 1)], [large(16 * 1024 * 1024), large(15 * 1024 * 1024)]]) {
+    await expect(resolveHistoryImages(list, options)).rejects.toMatchObject({ code: 'AGY_PROMPT_TOO_LARGE' })
+  }
+  await expect(resolveHistoryImages([large(0)], options)).rejects.toMatchObject({ code: 'AGY_INVALID_IMAGE' })
+  await expect(resolveHistoryImages([image], { ...options, supported: false })).rejects.toMatchObject({
+    code: 'AGY_IMAGE_UNAVAILABLE',
+  })
+  await expect(resolveHistoryImages([image], { ...options, signal: AbortSignal.abort() })).rejects.toMatchObject({
+    code: 'ABORTED',
+  })
+  expect(readImage).not.toHaveBeenCalled()
+  await expect(resolveHistoryImages([image], options)).rejects.toMatchObject({ code: 'AGY_INVALID_IMAGE' })
 })
 
 it('отказывается от невалидного бюджета или рамки без места для данных', () => {

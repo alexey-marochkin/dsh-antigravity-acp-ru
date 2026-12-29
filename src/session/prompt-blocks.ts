@@ -27,10 +27,17 @@ const ALLOWED_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/web
 
 export type ImageReader = (ref: ImageAttachmentRef, signal?: AbortSignal) => Promise<StoredImageAttachment>
 
+interface ResolvedImage {
+  content: ContentBlock
+  notice?: string
+}
+
 export interface ImageContentOptions {
   readImage?: ImageReader
   supported: boolean
   signal?: AbortSignal
+  // Только в пределах построения одного холодного запроса. Не читаем вложение повторно при переходе к хукам.
+  resolvedImages?: WeakMap<ImageBlock, ResolvedImage>
 }
 
 export function textBlock(text: string): ContentBlock {
@@ -91,10 +98,7 @@ export function encodeMessage(message: RequestMessage): string {
   return `${MESSAGE_OPEN_PREFIX}${message.role}${MESSAGE_OPEN_SUFFIX}${json}${MESSAGE_CLOSE}`
 }
 
-async function resolveImageBlock(
-  block: ImageBlock,
-  options: ImageContentOptions,
-): Promise<{ content: ContentBlock; notice?: string }> {
+export async function resolveImageBlock(block: ImageBlock, options: ImageContentOptions): Promise<ResolvedImage> {
   if (options.signal?.aborted) throw new LlmError('Чтение изображения отменено', 'ABORTED')
   if (block.offloaded) return { content: textBlock('[DSH выгрузил изображение, его содержимое не отправлено.]') }
   if (!options.supported || !options.readImage) {
@@ -103,6 +107,8 @@ async function resolveImageBlock(
       code: 'AGY_IMAGE_UNAVAILABLE',
     })
   }
+  const cached = options.resolvedImages?.get(block)
+  if (cached) return cached
   const stored = await withAbort(
     options.readImage(block.attachment, options.signal),
     options.signal,
@@ -129,10 +135,12 @@ async function resolveImageBlock(
     },
     { width: stored.ref.width, height: stored.ref.height },
   )
-  return {
+  const result: ResolvedImage = {
     content: { type: 'image', mimeType: stored.ref.mediaType, data: Buffer.from(stored.data).toString('base64') },
     notice,
   }
+  options.resolvedImages?.set(block, result)
+  return result
 }
 
 export async function imageContent(block: ImageBlock, options: ImageContentOptions): Promise<ContentBlock> {

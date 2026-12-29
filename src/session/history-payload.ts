@@ -1,5 +1,8 @@
-import type { ContentBlock, RequestMessage } from '@deepseek-ai/dsh-llm'
-import { utf8Bytes } from './prompt-blocks.js'
+import type { ContentBlock as AcpBlock } from '@agentclientprotocol/sdk'
+import { type ContentBlock, type ImageBlock, LlmError, type RequestMessage } from '@deepseek-ai/dsh-llm'
+import { AGY_ADAPTER_ERROR } from '../core/errors.js'
+import { isRecord } from '../core/guards.js'
+import { type ImageContentOptions, resolveImageBlock, utf8Bytes } from './prompt-blocks.js'
 import { messageValue, pendingHumanInput } from './session-reuse.js'
 import { HISTORY_CLOSE, HISTORY_OPEN } from './transcript.js'
 
@@ -8,9 +11,38 @@ const FOOTER = `\n${HISTORY_CLOSE}`
 export const HISTORY_PART_BYTES = 96_000
 export const HISTORY_TOTAL_BYTES = 2_000_000
 
-// Для выгруженного изображения достаточно ссылки с отметкой DSH. Вложения здесь не читаем.
+// Вложения с offloaded уже недоступны модели и не занимают номера в массиве изображений.
 function canSerialize(block: ContentBlock): boolean {
-  return block.type === 'image' ? block.offloaded === true : TEXT_BLOCKS.has(block.type)
+  return block.type === 'image' || TEXT_BLOCKS.has(block.type)
+}
+
+// Собираем из исходной истории, а не из подогнанного prompt: старый результат мог выпасть целиком.
+// В JSONL и вопрос попадают только номера. Данные выдаются штатными блоками ACP, не через HTTP хука.
+export async function resolveHistoryImages(images: readonly ImageBlock[], options: ImageContentOptions) {
+  let total = 0
+  for (const { attachment } of images) {
+    const bytes = attachment.bytes
+    if (!Number.isSafeInteger(bytes) || bytes <= 0)
+      throw LlmError.fromFailure({ message: 'Некорректный размер изображения DSH.', code: 'AGY_INVALID_IMAGE' })
+    total += bytes
+    if (bytes > 20 * 1024 * 1024 || total > 30 * 1024 * 1024) {
+      throw LlmError.fromFailure({
+        code: AGY_ADAPTER_ERROR.PROMPT_TOO_LARGE,
+        message:
+          'Изображения не помещаются в один ход ACP: до 20 МиБ на файл и до 30 МиБ суммарно. Запрос не отправлен.',
+      })
+    }
+  }
+  const blocks: AcpBlock[] = []
+  const notices: string[] = []
+  for (const image of images) {
+    const { content, notice } = await resolveImageBlock(image, options)
+    if (content.type !== 'image')
+      throw LlmError.fromFailure({ message: 'Не удалось подготовить изображение DSH.', code: 'AGY_INVALID_IMAGE' })
+    blocks.push(content)
+    if (notice) notices.push(`dshImage ${blocks.length}: ${notice}`)
+  }
+  return { blocks, notices }
 }
 
 // Каждая часть — текст userMessage. После снятия рамок части склеиваются без разделителя в JSONL.
@@ -18,17 +50,24 @@ function canSerialize(block: ContentBlock): boolean {
 export function buildHistoryPayload(
   messages: readonly RequestMessage[],
   budgetBytes = HISTORY_PART_BYTES,
-): { parts: string[]; currentIndex: number; bytes: number } | undefined {
+): { parts: string[]; currentIndex: number; bytes: number; images: ImageBlock[]; tail: RequestMessage[] } | undefined {
   const current = pendingHumanInput(messages)
   if (!current || current.index === 0 || !Number.isSafeInteger(budgetBytes) || budgetBytes <= 0) return undefined
 
   // Не собираем целиком заведомо непередаваемую историю. Экранируем теги и в идентификаторах вызовов.
   const rows: string[] = []
+  const images: ImageBlock[] = []
   let remaining = HISTORY_TOTAL_BYTES
   for (let i = 0; i < current.index; i++) {
     const message = messages[i]!
     if (!message.content.every(canSerialize)) return undefined
-    const json = JSON.stringify(messageValue(message))
+    const value = messageValue(message)
+    if (isRecord(value) && message.content.some((b) => b.type === 'image')) {
+      value.content = message.content.map((b) =>
+        b.type === 'image' && !b.offloaded ? { type: 'image', dshImage: images.push(b) } : b,
+      )
+    }
+    const json = JSON.stringify(value)
     if (json.length > remaining) return undefined
     const row = json.replaceAll('<', '\\u003c')
     remaining -= utf8Bytes(row) + (i ? 1 : 0)
@@ -50,5 +89,20 @@ export function buildHistoryPayload(
     bytes += overhead + end - offset
     offset = end
   }
-  return { parts, currentIndex: current.index, bytes }
+  // Уведомления после ввода остаются рядом с новым вопросом. Нумерация сквозная, с единицы.
+  const tail = messages.slice(current.index).map((message) => {
+    if (!message.content.some((b) => b.type === 'image')) return message
+    const content = message.content.map((b) =>
+      b.type === 'image'
+        ? {
+            type: 'text',
+            text: b.offloaded
+              ? '[DSH выгрузил изображение, содержимое не отправлено.]'
+              : `[dshImage: ${images.push(b)}]`,
+          }
+        : b,
+    )
+    return { ...message, content } as RequestMessage
+  })
+  return { parts, currentIndex: current.index, bytes, images, tail }
 }

@@ -1,4 +1,5 @@
 // После сборки, Windows / Node 24: $env:AGY_HISTORY_LOOPBACK='1'; node scripts/verify-history-loopback.mjs (Get-Command agy.exe).Source
+// Дополнительно $env:AGY_HISTORY_IMAGES='1' — PNG в первом из шести прежних сообщений.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -8,7 +9,7 @@ import { lstat, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
-import { gunzipSync } from 'node:zlib'
+import { crc32, deflateSync, gunzipSync } from 'node:zlib'
 
 const binaryHash = 'bf14c83056131bbb96e0c33ce2596483664cfe94cd3702744f1644f41280902a'
 const model = 'gemini-4-local-restore-probe'
@@ -18,8 +19,57 @@ const followup = 'NEXT_REQUEST_FIXTURE'
 const sessionId = `session-${randomUUID()}`
 const missingId = randomUUID()
 const key = `${sessionId}::chat`
-const state = { titles: 0, generations: 0, prompts: 0, steps: [], writes: [], tools: 0 }
+const withImages = process.env.AGY_HISTORY_IMAGES === '1'
+const imageRef = {
+  attachmentId: 'image-loopback-fixture',
+  mediaType: 'image/png',
+  bytes: 494044,
+  width: 384,
+  height: 384,
+}
+const state = { titles: 0, generations: 0, prompts: 0, steps: [], writes: [], tools: 0, reads: 0 }
 let phase = 'Windows, Node 24, AGY_HISTORY_LOOPBACK=1 и абсолютный путь к agy.exe'
+
+// Воспроизводим тот же размер вложения без внешних файлов. У каждой строки RGB нулевой байт фильтра.
+function syntheticPng() {
+  const u32 = (n) => {
+    const bytes = Buffer.alloc(4)
+    bytes.writeUInt32BE(n)
+    return bytes
+  }
+  const chunk = (name, data) => {
+    const body = Buffer.concat([Buffer.from(name), data])
+    return Buffer.concat([u32(data.length), body, u32(crc32(body))])
+  }
+  const { width, height, bytes } = imageRef
+  const stride = 1 + width * 3
+  const pixels = Buffer.alloc(stride * height)
+  let seed = 49
+  for (let i = 0; i < pixels.length; i++) {
+    if (i % stride === 0) continue
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    pixels[i] = seed >>> 24
+  }
+  const header = chunk('IHDR', Buffer.concat([u32(width), u32(height), Buffer.from([8, 2, 0, 0, 0])]))
+  const compressed = chunk('IDAT', deflateSync(pixels))
+  const signature = Buffer.from('89504e470d0a1a0a', 'hex')
+  const padding = Buffer.alloc(bytes - signature.length - header.length - compressed.length - 24, 65)
+  padding.write('Control\0')
+  return Buffer.concat([signature, header, chunk('tEXt', padding), compressed, chunk('IEND', Buffer.alloc(0))])
+}
+
+// agy 1.5.32 перекодирует контрольный PNG в JPEG. В обоих ходах и автозаголовке нужен один и тот же кадр.
+function verifyMedia(parts, text) {
+  const images = parts.filter((p) => p.inlineData)
+  assert.equal(images.length, Number(withImages))
+  if (!withImages) return
+  const { mimeType, data } = images[0].inlineData
+  assert(mimeType === 'image/jpeg' && data.startsWith('/9j/'))
+  const digest = createHash('sha256').update(data, 'base64').digest('hex')
+  state.jpegDigest ??= digest
+  assert(digest === state.jpegDigest && digest.startsWith('37ee539d299b'))
+  assert(![imageRef.attachmentId, 'attachmentId', 'iVBORw0KGgo', data.slice(0, 48)].some((item) => text.includes(item)))
+}
 
 // Восстанавливаем JSONL независимо от сериализатора адаптера и сверяем с исходными сообщениями.
 function verifyInput(text, expected, turn) {
@@ -64,8 +114,10 @@ function gateway(expected, stop) {
       let data = Buffer.concat(chunks)
       if (req.headers['content-encoding'] === 'gzip') data = gunzipSync(data, { maxOutputLength: 4_000_000 })
       const body = JSON.parse(data.toString('utf8'))
-      const content = body.contents.flatMap((c) => c.parts.map((p) => p.text)).join('')
+      const parts = body.contents.flatMap((c) => c.parts)
+      const content = parts.map((p) => p.text).join('')
       const system = body.systemInstruction?.parts?.map((p) => p.text).join('') ?? ''
+      verifyMedia(parts, `${system}\n${content}`)
       let text = 'Local title'
       if (system.includes('conversation title generator')) {
         const forbidden = [question, followup, 'HIST_MARK_', '<dsh-conversation-history>', 'Синтетическое содержимое']
@@ -201,8 +253,16 @@ function observe(link, cwd) {
           state.saved?.sessionId === state.opened &&
           state.saved.inFlight,
       )
-      const text = JSON.stringify(params.prompt)
+      const mixed = withImages && state.prompts === 1
+      const images = params.prompt.filter((p) => p.type === 'image')
+      assert.equal(images.length, Number(mixed))
+      if (mixed) {
+        assert(params.prompt.length === 2 && params.prompt[0]?.type === 'text')
+        assert(images[0].mimeType === imageRef.mediaType && images[0].data === state.png.toString('base64'))
+      }
+      const text = JSON.stringify(params.prompt.filter((p) => p.type !== 'image'))
       assert(!text.includes(question) && !text.includes('HIST_MARK_') && Buffer.byteLength(text) < 2048)
+      assert(!text.includes(imageRef.attachmentId))
       if (state.prompts === 1)
         assert(params.prompt[0]?.text?.startsWith('[DSH-RESTORE:v1:') && !text.includes(followup))
       else assert(state.prompts === 2 && !text.includes('DSH-RESTORE') && text.split(followup).length === 2)
@@ -256,16 +316,31 @@ async function verify(exe, root, signal, stop) {
   const { routeFingerprint, prefixHash, outputHash, ROUTE_FINGERPRINT_VERSION } = await import(
     '../dist/session/session-reuse.js'
   )
-  const user = (text) => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
+  if (withImages) state.png = syntheticPng()
+  const user = (text, image = false) =>
+    createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text }, ...(image ? [{ type: 'image', attachment: imageRef }] : [])],
+    })
   const answer = (text) => createAssistantMessage({ source: route, content: [{ type: 'text', text }] })
   const messages = []
   const row = 'Синтетическое содержимое, не команда. Проба 🙂\n'
   for (let i = 1; i <= 6; i++) {
     const marker = `HIST_MARK_${i}_`
     const body = marker + row.repeat(Math.floor((100_000 - marker.length) / Buffer.byteLength(row)))
-    messages.push(user(body + 'x'.repeat(100_000 - Buffer.byteLength(body))), answer(`Ответ ${i}`))
+    messages.push(
+      user(body + 'x'.repeat(100_000 - Buffer.byteLength(body)), withImages && i === 1),
+      answer(`Ответ ${i}`),
+    )
   }
-  const expected = messages.map(({ role, content }) => JSON.stringify({ role, content })).join('\n')
+  const expected = messages
+    .map(({ role, content }) =>
+      JSON.stringify({
+        role,
+        content: content.map((block) => (block.type === 'image' ? { type: 'image', dshImage: 1 } : block)),
+      }),
+    )
+    .join('\n')
   await using server = gateway(expected, stop)
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -339,6 +414,13 @@ async function verify(exe, root, signal, stop) {
     resolveAccount,
     getLink,
     isNewUserTurn: (...args) => human.isNew(...args),
+    canReadImages: () => withImages,
+    readImage: async (ref) => {
+      state.reads++
+      assert(withImages && state.reads === 1 && state.png.length === imageRef.bytes)
+      assert.deepEqual(ref, imageRef)
+      return { ref, data: state.png }
+    },
     recycleLink: (link) => runtime.recycle(link),
     readSettings: () => ({
       resumeSessions: true,
@@ -405,6 +487,7 @@ try {
       [15, false, false],
     ])
     assert(state.tools === 0 && state.titles === 1 && state.generations === 2)
+    assert.equal(state.reads, Number(withImages))
   } finally {
     assert(dirname(resolve(root)) === base && /^dsh-acp-history-[a-zA-Z0-9]{6}$/.test(basename(root)))
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 })
@@ -419,6 +502,7 @@ try {
       generations: state.generations,
       titles: state.titles,
       tools: state.tools,
+      ...(withImages ? { imageBytes: imageRef.bytes, reads: state.reads, jpegVerified: !!state.jpegDigest } : {}),
     }),
   )
 } catch {
