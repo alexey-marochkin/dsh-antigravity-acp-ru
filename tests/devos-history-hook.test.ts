@@ -53,7 +53,9 @@ async function run(command: string, input: unknown, dir = root, proxyPort?: numb
     },
   })
   const closed = once(child, 'close')
-  child.stdin.end(typeof input === 'string' ? input : JSON.stringify(input))
+  // Без билета shell сразу выходит: передаём EOF без записи в закрытый канал.
+  if (input === '') child.stdin.end()
+  else child.stdin.end(typeof input === 'string' ? input : JSON.stringify(input))
   const [[code], stdout, stderr] = await Promise.all([closed, text(child.stdout), text(child.stderr)])
   expect(stderr).toBe('')
   expect(code).toBe(0)
