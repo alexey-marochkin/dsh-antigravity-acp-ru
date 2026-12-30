@@ -5,6 +5,7 @@ export type {
   AccountAuthKind,
   AccountAuthPhase,
   AccountAuthView,
+  AccountLoginMethod,
   AccountView,
   HostGatewayView,
 } from '../shared/rpc-contract.js'

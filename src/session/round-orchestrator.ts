@@ -88,6 +88,7 @@ export interface RoundOrchestratorDeps {
     account: LifecycleAccountRef | undefined,
   ) => void
   readonly recycleLinkQuietly: (link: AgentLink) => Promise<void>
+  readonly onPromptActivitySettled?: (account: LifecycleAccountRef | undefined) => void
   readonly log?: LifecycleLog
 }
 
@@ -234,11 +235,11 @@ export class RoundOrchestrator {
 
     if (chatKey !== undefined) {
       const previous = this.#deps.coordinator.getLive(chatKey)
-      const canRestore = () =>
-        !retry &&
+      const canRestore = (isResetFresh = false) =>
+        (!retry || isResetFresh) &&
         !isSeededSession &&
         !!account?.id &&
-        (!previous || previous.accountId === account.id) &&
+        (!previous || isResetFresh || previous.accountId === account.id) &&
         this.#deps.coordinator.canRestoreHistory(chatKey, options, account.id)
       const decision = await this.#deps.coordinator.decide({
         key: chatKey,
@@ -261,13 +262,16 @@ export class RoundOrchestrator {
         log: this.#deps.log,
       })
       if (decision.kind === 'unrecoverable') {
+        this.#deps.log?.warn(`antigravity-acp: отказ продолжения сессии key=${chatKey}: ${decision.reason}`)
         throw LlmError.fromFailure({
           message:
             'Не удалось безопасно продолжить прежний ход ACP. История сохранена. Проверьте результат последнего действия и отправьте новое сообщение.',
           code: AGY_ADAPTER_ERROR.SESSION_UNRECOVERABLE,
         })
       }
-      if (decision.kind === 'reset-fresh' || decision.kind === 'resume') mayRestore = canRestore()
+      if (decision.kind === 'reset-fresh' || decision.kind === 'resume') {
+        mayRestore = canRestore(decision.kind === 'reset-fresh')
+      }
       if (decision.kind === 'reuse') {
         live = decision.live
         reused = true
@@ -601,6 +605,7 @@ export class RoundOrchestrator {
         ) {
           void this.#deps.recycleLinkQuietly(link)
         }
+        this.#deps.onPromptActivitySettled?.(account)
         this.#deps.registry.notifyIdleIfUnused(link)
       },
       onTerminate: (reason, info) => {
@@ -816,52 +821,62 @@ export class RoundOrchestrator {
           (losesHistory || promptTextBytes(promptContent) > FULL_PROMPT_BYTE_BUDGET)
         ) {
           const channel = link.history
+          const agentVersion = link.initializeResponse?.agentInfo?.version
+          const supportsHistoryVersion =
+            agentVersion === HISTORY_AGENT_VERSION ||
+            (typeof agentVersion === 'string' && /^1\.6\.\d+$/.test(agentVersion))
           const history =
             channel &&
-            link.initializeResponse?.agentInfo?.version === HISTORY_AGENT_VERSION &&
+            supportsHistoryVersion &&
             historyHooksIntact(channel.agentRoot) &&
             buildHistoryPayload(options.messages)
           if (!channel || !history) {
-            throw LlmError.fromFailure({
-              code: AGY_ADAPTER_ERROR.PROMPT_TOO_LARGE,
-              message:
-                'История не помещается в один запрос ACP. Проверьте версию agy, настройки и вложения или сожмите контекст в DSH. Частичный запрос не отправлен.',
+            if (promptTextBytes(promptContent) <= FULL_PROMPT_BYTE_BUDGET) {
+              if (report) logBudget('Восстановление', report)
+            } else {
+              throw LlmError.fromFailure({
+                code: AGY_ADAPTER_ERROR.PROMPT_TOO_LARGE,
+                message:
+                  'История не помещается в один запрос ACP. Проверьте версию agy, настройки и вложения или сожмите контекст в DSH. Частичный запрос не отправлен.',
+              })
+            }
+          } else {
+            const images = await resolveHistoryImages(history.images, promptOptions)
+            const current = buildRestoredRequest(systemBlock, history.tail, tools, promptOptions, images.notices)
+            if (!current)
+              throw LlmError.fromFailure({
+                code: AGY_ADAPTER_ERROR.PROMPT_TOO_LARGE,
+                message: 'Нельзя восстановить этот тип вложения в текущем запросе ACP. Запрос не отправлен.',
+              })
+            const messageId = options.messages[history.currentIndex]?.id
+            const model = await this.#deps.catalog.resolveModel(options.provider, options.model, options.signal)
+            transfer = await HistoryTransfer.open({
+              sessionId,
+              directory: channel.directory,
+              home: channel.home,
+              parts: history.parts,
+              imageCount: images.blocks.length,
+              current,
+              contextWindow: model.context?.contextWindow ?? 0,
+              extraBytes:
+                promptOptions.toolPlan.estimatedAgyBytes +
+                (systemViaMeta ? Buffer.byteLength(options.system ?? '') : 0),
+              signal: options.signal,
+              onTimeout: () => {
+                if (turn.promptStarted && !turn.terminated) turn.abort('Не подтверждена передача истории ACP')
+              },
+              isCurrent: () => {
+                if (this.#deps.isDisposed() || link.closed || this.#deps.coordinator.getLive(chatKey) !== live)
+                  return false
+                assertSameAccount(account, this.#deps.resolveAccount?.())
+                return this.#deps.coordinator.isCurrentInput(options.sessionId, messageId)
+              },
             })
+            promptContent = [{ type: 'text', text: transfer.seed }, ...images.blocks]
+            this.#deps.log?.info(
+              `antigravity-acp: подготовлено частей истории: ${history.parts.length}, текст: ${history.bytes} байт`,
+            )
           }
-          const images = await resolveHistoryImages(history.images, promptOptions)
-          const current = buildRestoredRequest(systemBlock, history.tail, tools, promptOptions, images.notices)
-          if (!current)
-            throw LlmError.fromFailure({
-              code: AGY_ADAPTER_ERROR.PROMPT_TOO_LARGE,
-              message: 'Нельзя восстановить этот тип вложения в текущем запросе ACP. Запрос не отправлен.',
-            })
-          const messageId = options.messages[history.currentIndex]?.id
-          const model = await this.#deps.catalog.resolveModel(options.provider, options.model, options.signal)
-          transfer = await HistoryTransfer.open({
-            sessionId,
-            directory: channel.directory,
-            home: channel.home,
-            parts: history.parts,
-            imageCount: images.blocks.length,
-            current,
-            contextWindow: model.context?.contextWindow ?? 0,
-            extraBytes:
-              promptOptions.toolPlan.estimatedAgyBytes + (systemViaMeta ? Buffer.byteLength(options.system ?? '') : 0),
-            signal: options.signal,
-            onTimeout: () => {
-              if (turn.promptStarted && !turn.terminated) turn.abort('Не подтверждена передача истории ACP')
-            },
-            isCurrent: () => {
-              if (this.#deps.isDisposed() || link.closed || this.#deps.coordinator.getLive(chatKey) !== live)
-                return false
-              assertSameAccount(account, this.#deps.resolveAccount?.())
-              return this.#deps.coordinator.isCurrentInput(options.sessionId, messageId)
-            },
-          })
-          promptContent = [{ type: 'text', text: transfer.seed }, ...images.blocks]
-          this.#deps.log?.info(
-            `antigravity-acp: подготовлено частей истории: ${history.parts.length}, текст: ${history.bytes} байт`,
-          )
         } else if (report) logBudget('Восстановление', report)
       }
       assertPromptBudget(promptContent, {

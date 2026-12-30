@@ -7,6 +7,21 @@
 import { randomBytes } from 'node:crypto'
 import { statSync } from 'node:fs'
 import { join } from 'node:path'
+import {
+  buildAuthorizeUrl,
+  type CallbackListener,
+  exchangeCode,
+  fetchVerifiedUserEmail,
+  generatePkce,
+  OAUTH_CALLBACK_PATH,
+  OAUTH_REDIRECT_URI,
+  type OAuthClientMeta,
+  parseManualCallback,
+  resolveOAuthClient,
+  startCallbackListener,
+  writeBrowserQuotaCredentials,
+} from '../auth/oauth-client.js'
+import { hasUsableBrowserQuotaAuth } from '../auth/quota-access.js'
 import { redactSensitiveText } from '../runtime/redact.js'
 import type { ImportGatewayConfigRequest } from '../shared/rpc-contract.js'
 import { writeAtomicJsonSync } from '../storage/atomic-fs.js'
@@ -51,6 +66,7 @@ import { type AccountsFile, isContainedDir, loadAccountsFile, saveAccountsFile }
 import type {
   AccountAuthKind,
   AccountAuthView,
+  AccountLoginMethod,
   AccountRecord,
   AccountView,
   HostGatewayView,
@@ -81,6 +97,9 @@ export interface AccountsManagerOptions {
   randomId?: () => string
   /** 官方 `agy` 登录与登录态探测驱动；未注入时仅能管理已有目录与切换账号。 */
   authDriver?: AgyAuthDriver
+  fetchImpl?: typeof fetch
+  resolveOAuthClient?: () => OAuthClientMeta
+  loginPort?: number
   openBrowser?: (url: string) => Promise<boolean>
   loginTimeoutMs?: number
   /**
@@ -142,11 +161,15 @@ export class AccountsManager {
     }
   >()
   private readonly changeListeners = new Set<(event: AccountChangeEvent) => void>()
+  private readonly authListeners = new Set<(accountId?: string) => void>()
   private readonly baseDir: string
   private readonly hostHomeDir: string | undefined
   private readonly now: () => number
   private readonly randomId: () => string
   private readonly authDriver: AgyAuthDriver | undefined
+  private readonly fetchImpl: typeof fetch
+  private readonly resolveOAuthClientFn: () => OAuthClientMeta
+  private readonly loginPort: number | undefined
   private readonly openBrowser: AccountsManagerOptions['openBrowser']
   private readonly loginTimeoutMs: number
   private readonly beforeReplaceOrRemoveAccountDir: AccountsManagerOptions['beforeReplaceOrRemoveAccountDir']
@@ -159,6 +182,9 @@ export class AccountsManager {
     this.now = options.now ?? Date.now
     this.randomId = options.randomId ?? (() => `acc_${this.now()}_${randomBytes(4).toString('hex')}`)
     this.authDriver = options.authDriver
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch
+    this.resolveOAuthClientFn = options.resolveOAuthClient ?? (() => resolveOAuthClient())
+    this.loginPort = options.loginPort
     this.openBrowser = options.openBrowser
     this.loginTimeoutMs = options.loginTimeoutMs ?? 300_000
     this.beforeReplaceOrRemoveAccountDir = options.beforeReplaceOrRemoveAccountDir
@@ -175,6 +201,14 @@ export class AccountsManager {
     this.changeListeners.add(listener)
     return () => {
       this.changeListeners.delete(listener)
+    }
+  }
+
+  /** Подписка на смену фазы активного входа (для мгновенного обновления UI после loopback callback). */
+  subscribeAuth(listener: (accountId?: string) => void): () => void {
+    this.authListeners.add(listener)
+    return () => {
+      this.authListeners.delete(listener)
     }
   }
 
@@ -207,6 +241,8 @@ export class AccountsManager {
         hostGatewaySnap !== undefined &&
         gwSummary !== undefined &&
         hostGatewaySnap.summary.digest !== gwSummary.digest
+      const acpQuotaReady =
+        authKind !== 'gateway' ? contained && hasUsableBrowserQuotaAuth(this.baseDir, row.dir) : undefined
       return {
         id: row.id,
         alias: row.alias,
@@ -216,6 +252,7 @@ export class AccountsManager {
         ...(gatewayUrl ? { gatewayUrl } : {}),
         ...(row.autoSyncHostConfig !== undefined ? { autoSyncHostConfig: row.autoSyncHostConfig } : {}),
         ...(hostSyncOutOfDate ? { hostSyncOutOfDate: true } : {}),
+        ...(acpQuotaReady === undefined ? {} : { acpQuotaReady }),
         active: activeId === row.id,
         ready: contained && hasVerifiedIsolatedSignIn(row.dir),
         createdAt: row.createdAt,
@@ -257,7 +294,15 @@ export class AccountsManager {
     }
   }
 
-  async startLogin(input: { mode: 'add' | 'relogin'; id?: string; alias?: string }): Promise<AccountActionResult> {
+  async startLogin(input: {
+    mode: 'add' | 'relogin'
+    method?: AccountLoginMethod
+    id?: string
+    alias?: string
+  }): Promise<AccountActionResult> {
+    if (input.method === 'browser') {
+      return this.startBrowserLogin(input)
+    }
     this.assertReadyForAuth()
     const driver = this.requireAuthDriver()
     const target = prepareLoginTarget({
@@ -281,6 +326,7 @@ export class AccountsManager {
     this.activeOp = startingOp
     this.setAuth({
       phase: 'preparing',
+      ...(input.method ? { method: input.method } : {}),
       message: '正在启动官方 agy 登录流程…',
       messageKey: 'rpc.auth.preparing',
       accountId: target.id,
@@ -336,6 +382,7 @@ export class AccountsManager {
     const waitingKey = opened ? 'rpc.auth.waitingBrowser' : 'rpc.auth.waitingManual'
     this.setAuth({
       phase: 'waiting',
+      ...(input.method ? { method: input.method } : {}),
       message: opened
         ? '已打开浏览器，请在页面完成 Google 授权并粘贴回调地址或授权码…'
         : '请点击授权链接在浏览器完成登录，再将回调页面 URL 或授权码粘贴到下方提交',
@@ -354,12 +401,150 @@ export class AccountsManager {
     }
   }
 
+  private async startBrowserLogin(input: {
+    mode: 'add' | 'relogin'
+    id?: string
+    alias?: string
+  }): Promise<AccountActionResult> {
+    this.assertReadyForAuth()
+    if (input.mode === 'add') this.requireAuthDriver()
+    const target = prepareLoginTarget({
+      mode: input.mode,
+      id: input.id,
+      alias: input.alias,
+      stagingKind: 'login',
+      baseDir: this.baseDir,
+      accounts: this.file.accounts,
+      now: this.now,
+      randomId: this.randomId,
+    })
+    if (target.kind === 'relogin') this.requireReloginOwner(target.id)
+
+    const startingOp: Extract<ActiveAuthOp, { kind: 'starting' }> = {
+      kind: 'starting',
+      target,
+      abort: new AbortController(),
+      cancelled: false,
+    }
+    this.activeOp = startingOp
+    const startedAt = this.now()
+    this.setAuth({
+      phase: 'preparing',
+      method: 'browser',
+      message: 'Запуск локального приёмника OAuth и открытие браузера…',
+      messageKey: 'rpc.auth.preparingBrowser',
+      accountId: target.id,
+      startedAt,
+    })
+
+    const client = this.resolveOAuthClientFn()
+    const pkce = generatePkce()
+    const expectedState = randomBytes(16).toString('hex')
+    let listener: CallbackListener
+    try {
+      listener = await startCallbackListener({
+        expectedState,
+        port: this.loginPort,
+        timeoutMs: this.loginTimeoutMs,
+      })
+    } catch (error) {
+      if (this.activeOp === startingOp) this.activeOp = undefined
+      const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
+      if (!startingOp.cancelled && !this.disposed) {
+        this.setAuth({ phase: 'failed', method: 'browser', message, accountId: target.id })
+      }
+      throw new Error(message)
+    }
+
+    if (startingOp.cancelled || this.disposed || this.activeOp !== startingOp) {
+      if (this.activeOp === startingOp) this.activeOp = undefined
+      listener.cancel()
+      throw new Error(this.disposed ? '账号服务已卸载' : '登录已取消')
+    }
+
+    const redirectUri =
+      this.loginPort !== undefined ? `http://localhost:${listener.port}${OAUTH_CALLBACK_PATH}` : OAUTH_REDIRECT_URI
+    const authUrl = buildAuthorizeUrl({
+      clientId: client.clientId,
+      challenge: pkce.challenge,
+      state: expectedState,
+      redirectUri,
+    })
+
+    let resolveManual!: (value: { code: string; state: string }) => void
+    const manualPromise = new Promise<{ code: string; state: string }>((resolve) => {
+      resolveManual = resolve
+    })
+
+    const active: Extract<ActiveAuthOp, { kind: 'browser' }> = {
+      kind: 'browser',
+      target,
+      abort: new AbortController(),
+      listener,
+      submitManual: (raw: string) => {
+        const parsed = parseManualCallback(raw, expectedState)
+        if (!parsed.ok) throw new Error(parsed.reason)
+        resolveManual({ code: parsed.code, state: expectedState })
+      },
+      cancelled: false,
+    }
+    this.activeOp = active
+
+    const opened = await this.openBrowser?.(authUrl).catch(() => false)
+    if (active.cancelled || this.disposed || this.activeOp !== active) {
+      return {
+        snapshot: this.snapshot(),
+        message: this.auth.message ?? 'Вход отменён.',
+        messageKey: this.auth.messageKey ?? 'rpc.auth.cancelled',
+        ...(this.auth.messageParams ? { messageParams: this.auth.messageParams } : {}),
+      }
+    }
+
+    const waitingKey = opened ? 'rpc.auth.waitingBrowserLoopback' : 'rpc.auth.waitingBrowserManual'
+    this.setAuth({
+      phase: 'waiting',
+      method: 'browser',
+      message: opened
+        ? 'Браузер открыт. Подтвердите вход в Google — страница вернёт управление автоматически.'
+        : 'Откройте ссылку в браузере и войдите через Google.',
+      messageKey: waitingKey,
+      authUrl,
+      accountId: target.id,
+      startedAt,
+    })
+
+    active.done = this.finishBrowserLogin(active, { client, verifier: pkce.verifier, redirectUri, manualPromise })
+    void active.done
+    return {
+      snapshot: this.snapshot(),
+      message: this.auth.message ?? 'Ожидание авторизации Google…',
+      messageKey: this.auth.messageKey ?? waitingKey,
+    }
+  }
+
   submitCallback(callbackUrl: string): AccountActionResult {
+    if (this.activeOp?.kind === 'browser' && this.auth.phase === 'waiting') {
+      this.activeOp.submitManual(callbackUrl)
+      this.setAuth({
+        phase: 'exchanging',
+        method: 'browser',
+        message: 'Авторизация получена. Обмен токенов и проверка адреса Google…',
+        messageKey: 'rpc.auth.exchangingBrowser',
+        accountId: this.activeOp.target.id,
+        startedAt: this.auth.startedAt,
+      })
+      return {
+        snapshot: this.snapshot(),
+        message: 'Авторизация получена. Обмен токенов и проверка адреса Google…',
+        messageKey: 'rpc.auth.exchangingBrowser',
+      }
+    }
     if (this.activeOp?.kind !== 'interactive' || this.auth.phase !== 'waiting')
       throw new Error('当前没有等待中的登录流程')
     this.activeOp.session.submitCode(callbackUrl)
     this.setAuth({
       phase: 'exchanging',
+      ...(this.auth.method ? { method: this.auth.method } : {}),
       message: '已提交授权码，官方 agy 正在完成登录…',
       messageKey: 'rpc.auth.exchanging',
       accountId: this.activeOp.target.id,
@@ -959,6 +1144,153 @@ export class AccountsManager {
     }
   }
 
+  private async finishBrowserLogin(
+    active: Extract<ActiveAuthOp, { kind: 'browser' }>,
+    params: {
+      client: OAuthClientMeta
+      verifier: string
+      redirectUri: string
+      manualPromise: Promise<{ code: string; state: string }>
+    },
+  ): Promise<void> {
+    const { target } = active
+    let movedToTarget = false
+    const isStale = () => active.cancelled || this.disposed || this.activeOp !== active
+    try {
+      const { code } = await Promise.race([active.listener.result, params.manualPromise])
+      await active.listener.close()
+      if (isStale()) return
+
+      this.setAuth({
+        phase: 'exchanging',
+        method: 'browser',
+        message: 'Авторизация получена. Обмен токенов и проверка адреса Google…',
+        messageKey: 'rpc.auth.exchangingBrowser',
+        accountId: target.id,
+        startedAt: this.auth.startedAt,
+      })
+
+      const tokens = await exchangeCode({
+        code,
+        verifier: params.verifier,
+        client: params.client,
+        redirectUri: params.redirectUri,
+        fetchImpl: this.fetchImpl,
+        now: this.now,
+        signal: active.abort.signal,
+      })
+      if (!tokens.refreshToken) {
+        throw new Error('Google не вернул refresh_token. Повторите вход через браузер и подтвердите доступ.')
+      }
+      if (isStale()) return
+
+      const email = await fetchVerifiedUserEmail(tokens.accessToken, this.fetchImpl, active.abort.signal)
+      if (!email) {
+        throw new Error('Google не подтвердил адрес аккаунта (verified_email). Войдите с подтверждённым адресом.')
+      }
+      if (isStale()) return
+
+      if (target.kind === 'relogin') {
+        this.syncFromDisk(true)
+        if (!this.file.accounts.some((row) => row.id === target.id)) {
+          await removePathQuietly(target.staging, this.log)
+          return
+        }
+        assertReloginOwner(target, this.requireAccountKind(target.id, 'oauth'), email)
+      }
+
+      ensureAccountSubdirs(target.staging)
+      markIsolationUnverified(target.staging)
+      let updateCliStore = false
+      const existingReady = target.kind === 'relogin' && hasVerifiedIsolatedSignIn(target.home)
+
+      if (this.authDriver) {
+        await writeRefreshTokenSeed(target.staging, tokens.refreshToken)
+        if (isStale()) {
+          await removePathQuietly(target.staging, this.log)
+          return
+        }
+        const probe = await this.authDriver.probeAccountStatus({
+          accountDir: target.staging,
+          timeoutMs: 25_000,
+          signal: active.abort.signal,
+        })
+        if (isStale()) {
+          await removePathQuietly(target.staging, this.log)
+          return
+        }
+        if (probe.signedIn && probe.authKind !== 'gateway' && snapshotIsolatedStoreFiles(target.staging).size > 0) {
+          if (probe.email && probe.email.toLowerCase() !== email.toLowerCase()) {
+            throw new Error('CLI не подтвердил адрес владельца карточки. Начните вход заново.')
+          }
+          updateCliStore = true
+        } else if (!existingReady) {
+          throw new Error(
+            probe.error
+              ? `Официальный agy не подтвердил вход для чата: ${probe.error}`
+              : 'Официальный agy не записал изолированный вход для чата.',
+          )
+        }
+      } else if (!existingReady) {
+        this.requireAuthDriver()
+      }
+
+      await writeBrowserQuotaCredentials(target.staging, params.client, tokens)
+      if (updateCliStore || target.kind === 'add') {
+        clearIsolationUnverified(target.staging)
+      }
+      if (isStale()) {
+        await removePathQuietly(target.staging, this.log)
+        return
+      }
+
+      const autoActivated = await this.commitStagedAccount(
+        target,
+        email,
+        { authKind: 'oauth' },
+        isStale,
+        () => {
+          movedToTarget = true
+        },
+        false,
+        { publishBrowserQuota: true, updateCliStore },
+      )
+      if (autoActivated === undefined) return
+
+      if (this.activeOp === active) this.activeOp = undefined
+      const doneMessageKey =
+        target.kind === 'relogin'
+          ? 'rpc.auth.browserReloginDone'
+          : autoActivated
+            ? 'rpc.auth.browserDoneActivated'
+            : 'rpc.auth.browserDone'
+      const doneMessage =
+        target.kind === 'relogin'
+          ? 'Браузерный вход OAuth для квот ACP обновлён.'
+          : autoActivated
+            ? 'Браузерный вход OAuth выполнен. Аккаунт и доступ к квотам ACP активны.'
+            : 'Браузерный вход OAuth выполнен, доступ к квотам ACP сохранён.'
+      this.setAuth({
+        phase: 'done',
+        method: 'browser',
+        message: doneMessage,
+        messageKey: doneMessageKey,
+        accountId: target.id,
+      })
+      this.emitChange({ kind: 'login', accountId: target.id })
+    } catch (error) {
+      await active.listener.close().catch(() => undefined)
+      const ownedLock = this.activeOp === active
+      if (ownedLock) this.activeOp = undefined
+      await removePathQuietly(target.staging, this.log)
+      if (movedToTarget) await this.rollbackMovedTarget(target)
+      if (active.cancelled || this.disposed || !ownedLock) return
+      const message = redactSensitiveText(error instanceof Error ? error.message : String(error))
+      this.setAuth({ phase: 'failed', method: 'browser', message, accountId: target.id })
+      this.log?.warn?.('antigravity-acp: ошибка браузерного входа OAuth', message)
+    }
+  }
+
   private resolveRecordAuthKind(record: AccountRecord): AccountAuthKind {
     if (record.authKind) return record.authKind
     return readVerifiedGatewayConfig(resolveEffectiveAccountDir(record.dir)) ? 'gateway' : 'oauth'
@@ -1039,6 +1371,7 @@ export class AccountsManager {
     isStale: () => boolean,
     onMoved: () => void,
     throwOnCancel: boolean,
+    reloginOptions?: { publishBrowserQuota?: boolean; updateCliStore?: boolean },
   ): Promise<boolean | undefined> {
     const abortOrReturn = async (reason?: string): Promise<undefined> => {
       if (throwOnCancel) throw new Error(reason ?? (this.disposed ? '插件已停止，导入已取消' : '导入已取消'))
@@ -1061,7 +1394,8 @@ export class AccountsManager {
         return abortOrReturn('目标账号已删除，登录已取消')
       }
       assertReloginOwner(target, this.requireAccountKind(target.id, 'oauth'), email)
-      const verifiedStore = snapshotIsolatedStoreFiles(target.staging)
+      const shouldUpdateCli = reloginOptions?.updateCliStore !== false
+      const verifiedStore = shouldUpdateCli ? snapshotIsolatedStoreFiles(target.staging) : undefined
       await this.beforeReplaceOrRemoveAccountDir?.(target.id)
       if (isStale()) return abortOrReturn()
       this.syncFromDisk(true)
@@ -1070,7 +1404,9 @@ export class AccountsManager {
       }
       // После ожидания старого ACP не уступаем управление до фиксации. Реестр и привязка владельца не меняются.
       assertReloginOwner(target, this.requireAccountKind(target.id, 'oauth'), email)
-      publishRelogin(this.baseDir, target, verifiedStore)
+      publishRelogin(this.baseDir, target, verifiedStore, {
+        publishBrowserQuota: reloginOptions?.publishBrowserQuota === true,
+      })
       this.revisions.set(target.id, (this.revisions.get(target.id) ?? 0) + 1)
       void removePathQuietly(target.staging, this.log)
       return false
@@ -1144,6 +1480,13 @@ export class AccountsManager {
         if (this.auth === next) this.auth = { phase: 'idle' }
       }, AUTH_TERMINAL_RESET_MS)
       this.authReset.unref?.()
+    }
+    for (const listener of this.authListeners) {
+      try {
+        listener(next.accountId)
+      } catch {
+        /* изолируем подписчиков */
+      }
     }
   }
 

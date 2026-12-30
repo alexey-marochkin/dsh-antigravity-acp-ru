@@ -63,6 +63,7 @@ export interface AntigravityAdapterOptions {
   verifyMcpPreload?: boolean
   resolveAccount?: () => AdapterAccountRef | undefined
   isNewUserTurn?: (sessionId: string, messageId: string, since: number) => boolean
+  isActiveTurnDriver?: (sessionId: string, messageId: string, since: number) => boolean
   failoverAccountOnQuota?: (request: QuotaFailoverRequest) => Promise<QuotaFailoverResult | undefined>
   /** 在新回合、目录发现及冷探测读取账号前同步；不打断同一 prompt 的工具续轮。 */
   beforeResolveAccount?: () => Promise<void>
@@ -73,6 +74,8 @@ export interface AntigravityAdapterOptions {
   onEphemeralSessionClosed?: (sessionId: string, account?: AdapterAccountRef) => void
   /** 从 `session/new` 响应的 `_meta.antigravity.tier.name` 观察到当前账号订阅套餐名时的回调。 */
   onTierObserved?: (tierName: string, account?: AdapterAccountRef) => void
+  /** Уведомление о завершении шага `session/prompt` для оперативного обновления плашки квот. */
+  onPromptActivitySettled?: (account?: AdapterAccountRef) => void
   onLinkIdle?: (link: AgentLink) => void
   sessionStore?: SessionStore
   cwd?: string
@@ -132,7 +135,12 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
         this.#options.log?.warn(`antigravity-acp: MCP 桥 ${context}`, error)
       },
     })
-    this.#coordinator = new SessionCoordinator(this.#cwd, options.sessionStore, options.isNewUserTurn)
+    this.#coordinator = new SessionCoordinator(
+      this.#cwd,
+      options.sessionStore,
+      options.isNewUserTurn,
+      options.isActiveTurnDriver,
+    )
     this.#registry = new TurnRegistry({ onLinkIdle: options.onLinkIdle })
     this.#handlers = {
       onSessionUpdate: (notification) => this.#dispatchUpdate(notification),
@@ -183,6 +191,7 @@ export class AntigravityAcpAdapter extends LlmAdapter implements AsyncDisposable
       cleanupEphemeralSession: (link, sessionId, bridgeOwner, account) =>
         this.#cleanupEphemeralSession(link, sessionId, bridgeOwner, account),
       recycleLinkQuietly: (link) => this.#recycleLinkQuietly(link),
+      onPromptActivitySettled: options.onPromptActivitySettled,
       log: options.log,
     })
   }

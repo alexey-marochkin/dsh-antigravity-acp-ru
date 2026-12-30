@@ -34,6 +34,7 @@ import {
   outputHash,
   outputMatches,
   pendingHumanInput,
+  pendingTurnDriverInput,
   prefixHash,
   prefixMatches,
   ROUTE_FINGERPRINT_VERSION,
@@ -466,12 +467,14 @@ export class SessionCoordinator {
   readonly #compactionPendingReset = new Set<string>()
   readonly #cwd: string
   readonly #isNewUserTurn?: IsNewUserTurn
+  readonly #isActiveTurnDriver?: IsNewUserTurn
   #store: SessionStore | undefined
 
-  constructor(cwd: string, store?: SessionStore, isNewUserTurn?: IsNewUserTurn) {
+  constructor(cwd: string, store?: SessionStore, isNewUserTurn?: IsNewUserTurn, isActiveTurnDriver?: IsNewUserTurn) {
     this.#cwd = cwd
     this.#store = store
     this.#isNewUserTurn = isNewUserTurn
+    this.#isActiveTurnDriver = isActiveTurnDriver ?? isNewUserTurn
   }
 
   getLive(key: string): LiveSession | undefined {
@@ -489,9 +492,24 @@ export class SessionCoordinator {
 
     const entry = this.#store.peek(key)
     const legacy = entry?.routeVersion === DEVOS_LEGACY_VERSION
+    const reset = !legacy && entry?.resetPending === true && !entry.inFlight
     if (entry) {
-      if (!legacy && entry.routeVersion !== ROUTE_FINGERPRINT_VERSION) return false
-      if (entry.accountId !== (legacy ? `${accountId}::cli` : accountId)) return false
+      if (reset) {
+        if (
+          entry.routeVersion !== 3 &&
+          entry.routeVersion !== DEVOS_LEGACY_VERSION &&
+          entry.routeVersion !== ROUTE_FINGERPRINT_VERSION
+        ) {
+          return false
+        }
+        const baseAccount = entry.accountId?.endsWith('::cli')
+          ? entry.accountId.slice(0, -'::cli'.length)
+          : entry.accountId
+        if (!baseAccount || !isValidAccountId(baseAccount)) return false
+      } else {
+        if (!legacy && entry.routeVersion !== ROUTE_FINGERPRINT_VERSION) return false
+        if (entry.accountId !== (legacy ? `${accountId}::cli` : accountId)) return false
+      }
       if (!hasPriorConversation(messages) && !hasCompactionCheckpoint(messages)) {
         // После обрыва до первого ответа в префиксе могут остаться одни сообщения человека.
         const matches = legacy
@@ -508,7 +526,6 @@ export class SessionCoordinator {
     }
 
     // В v5 decide мог записать resetPending уже после начала хода. Для inFlight и v4 границу не ослабляем.
-    const reset = !legacy && entry?.resetPending && !entry.inFlight
     return hasNewHumanInput(options, entry, (messageId, since) => verify(sessionId, messageId, reset ? 0 : since))
   }
 
@@ -598,7 +615,7 @@ export class SessionCoordinator {
       live?: LiveSession
       entry?: SessionMapEntry
       allowFreshRetry?: boolean
-      /** Только подтверждённый отказ до вывода и вызова инструментов, не произвольная ошибка транспорта. */
+      /** Только подтверждённый отказ до вывода и инструментов может снять защиту прерванного хода. */
       confirmedQuotaRefusal?: boolean
     },
   ): void {
@@ -612,7 +629,7 @@ export class SessionCoordinator {
     if (!this.#store) return
     const existing = stored?.inFlight ? stored : (options?.entry ?? stored)
     const base = existing ?? (live ? this.snapshotEntry(live) : undefined)
-    if (!base || (base.inFlight && !options?.confirmedQuotaRefusal)) return
+    if (!base || (base.inFlight && options?.confirmedQuotaRefusal !== true)) return
     const { inFlight: _inFlight, ...entry } = base
     this.#store.set(key, {
       ...entry,
@@ -671,6 +688,25 @@ export class SessionCoordinator {
           return !!id && key === `${id}::chat` && this.#isNewUserTurn?.(id, messageId, since) === true
         }
       : undefined
+    const hasConfirmedLiveTurn = (): boolean => {
+      if (options.purpose !== undefined || !this.#isActiveTurnDriver) return false
+      const id = options.sessionId ?? key.slice(0, -'::chat'.length)
+      if (!id || key !== `${id}::chat`) return false
+      const driver = pendingTurnDriverInput(options.messages)
+      return !!driver && this.#isActiveTurnDriver(id, driver.id, 0) === true
+    }
+    const canRecoverStaleRecord = (record: EvaluatedRecord, reason: string): boolean => {
+      if (record.inFlight === true) return false
+      if (
+        reason === 'Нет новых сообщений после уже переданной истории.' ||
+        reason === '没有可发送的增量消息' ||
+        (options.messages.length === record.sentCount &&
+          prefixMatches(options.messages, record.sentCount, record.sentHash))
+      ) {
+        return false
+      }
+      return hasConfirmedLiveTurn()
+    }
     const protectedResult = entry && protectedDecision(entry, options, verify)
     if (protectedResult) {
       if (protectedResult.kind === 'reset-fresh') this.drop(key, false)
@@ -694,6 +730,14 @@ export class SessionCoordinator {
       }
       const check = evaluateRecordContinuity(live, options, effectiveCwd, currentAccountId)
       if (!check.ok) {
+        if (check.kind === 'unrecoverable' && canRecoverStaleRecord(live, check.reason)) {
+          this.markResetPending(key, { live })
+          await this.#store?.flush()
+          return {
+            kind: 'reset-fresh',
+            reason: `Прежняя сессия ACP устарела (${check.reason}); пересоздаём с сохранением истории DSH.`,
+          }
+        }
         // 仅 reset-fresh 需放弃旧句柄并写盘标记待重建（保留占位而非删空，防止重启后锁死）；
         // unrecoverable 仅拒绝本次异常请求，绝不顺手清空原本有效的会话映射。
         if (check.kind === 'reset-fresh') {
@@ -787,7 +831,7 @@ export class SessionCoordinator {
       }
     }
 
-    if (!entry && !isSeededSession && hasNewHumanInput(options, undefined, verify)) {
+    if (!entry && !isSeededSession && (hasNewHumanInput(options, undefined, verify) || hasConfirmedLiveTurn())) {
       return { kind: 'reset-fresh', reason: 'Привязка ACP отсутствует. Продолжаем новый запрос с историей DSH.' }
     }
     if (!resumeEnabled) {
@@ -813,6 +857,14 @@ export class SessionCoordinator {
     }
     const check = evaluateRecordContinuity(entry, options, effectiveCwd, currentAccountId)
     if (!check.ok) {
+      if (check.kind === 'unrecoverable' && canRecoverStaleRecord(entry, check.reason)) {
+        this.markResetPending(key, { entry })
+        await this.#store?.flush()
+        return {
+          kind: 'reset-fresh',
+          reason: `Прежняя привязка ACP устарела (${check.reason}); пересоздаём с сохранением истории DSH.`,
+        }
+      }
       if (check.kind === 'reset-fresh' && entry.resetPending !== true) {
         this.markResetPending(key, { entry })
         await this.#store?.flush()

@@ -9,6 +9,7 @@
  */
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { win32 } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
@@ -22,6 +23,7 @@ import { createAgyAuthDriver } from './accounts/agy-auth-driver.js'
 import { AccountQuotaFailover } from './accounts/failover.js'
 import { AccountsManager } from './accounts/manager.js'
 import { resolveAccountsDir } from './accounts/paths.js'
+import { OAUTH_AUTHORIZE_URL } from './auth/oauth-client.js'
 import type { QuotaStore } from './remote/quota-store.js'
 import { AntigravityRemoteService, registerAntigravityRemote, withStorageDirLock } from './remote/service.js'
 import { AcpRuntimeManager } from './runtime/acp-runtime.js'
@@ -53,6 +55,40 @@ export { Config } from './settings.js'
 
 export const name = 'llm-antigravity-acp'
 export const inject = ['llm', 'subprocess']
+
+const SAFE_OAUTH_URL_RE = /^https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth\?[^\s"'<>\\#]+$/
+
+/** Открывает проверенную страницу авторизации Google OAuth системным обработчиком без командной оболочки. */
+export async function openOAuthBrowser(
+  subprocess: Pick<Context['subprocess'], 'spawn'>,
+  url: string,
+  platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
+  if (!SAFE_OAUTH_URL_RE.test(url) || !URL.canParse(url)) return false
+  if (!url.startsWith(`${OAUTH_AUTHORIZE_URL}?`) && !url.startsWith('https://accounts.google.com/o/oauth2/auth?')) {
+    return false
+  }
+  try {
+    const argv =
+      platform === 'win32'
+        ? [
+            win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'rundll32.exe'),
+            'url.dll,FileProtocolHandler',
+            url,
+          ]
+        : [platform === 'darwin' ? 'open' : 'xdg-open', url]
+    const handle = subprocess.spawn({
+      argv,
+      cwd: homedir(),
+      stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 }, stderr: { maxBytes: 1024 } },
+      graceMs: 2_000,
+      signal: AbortSignal.timeout(5_000),
+    })
+    return (await handle.done).exitCode === 0
+  } catch {
+    return false
+  }
+}
 
 export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): void {
   const config = liveHostConfig(rawConfig)
@@ -109,6 +145,8 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   const accounts = new AccountsManager({
     baseDir: accountsDir,
     authDriver,
+    fetchImpl: pluginFetch,
+    openBrowser: (url) => openOAuthBrowser(ctx.subprocess, url),
     beforeReplaceOrRemoveAccountDir: async (accountId) => {
       await runtimeRef?.retireForAccount(accountId).catch(() => undefined)
     },
@@ -182,6 +220,7 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
   const adapter = new AntigravityAcpAdapter({
     catalog,
     isNewUserTurn: (id, messageId, since) => turns.isNew(id, messageId, since),
+    isActiveTurnDriver: (id, messageId, since) => turns.isActiveTurnDriver(id, messageId, since),
     // Устаревший опрос резервных карточек не должен переключить аккаунт после смены источника.
     failoverAccountOnQuota: (request) =>
       failover.failover({
@@ -195,6 +234,11 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     beforeResolveAccount,
     onTierObserved: (tierName, acc) => {
       if (acc?.id) accountTierNames.set(acc.id, tierName)
+    },
+    onPromptActivitySettled: (acc) => {
+      if (acc?.id && acc.authKind !== 'gateway') {
+        quotaStore?.scheduleRefresh(acc.id)
+      }
     },
     resolveSessionHeader: (id) => ctx.get('sessions')?.get(id)?.header,
     resolveSessionCwd: (dshSessionId) => {

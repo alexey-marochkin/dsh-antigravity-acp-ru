@@ -10,6 +10,17 @@ import { writeAtomicJsonSync } from '../storage/atomic-fs.js'
 const TOKEN_URL = 'https://oauth2.googleapis.com/token'
 const OWNER_URL = 'https://www.googleapis.com/oauth2/v1/userinfo'
 const MAX_FILE_BYTES = 64 * 1024
+const REFRESH_MARGIN_MS = 60_000
+const DEFAULT_TOKEN_TTL_MS = 3_600_000
+
+interface CachedBrowserAccess {
+  readonly access: string
+  readonly expiresAt: number
+  readonly refreshToken: string
+  readonly generation: string
+}
+
+const refreshedAccessCache = new Map<string, CachedBrowserAccess>()
 
 export interface QuotaAccessRequest {
   accountsDir: string
@@ -95,14 +106,31 @@ async function managedAccess(
   const current = () =>
     isolated() && doc.current() && (guard ? guard.current() : !lstatSync(guardPath, { throwIfNoEntry: false }))
 
+  const generation = field(guard?.data.generation) ?? 'legacy'
+
   // Продление разрешено лишь клиенту, сохранённому вместе с этим входом. Адрес из файла не вызываем.
-  const authorize = async (existing?: string): Promise<QuotaAccess> => {
+  const authorize = async (existing?: string, forceRefresh = false): Promise<QuotaAccess> => {
     let access = existing
     let replacement: string | undefined
+    let refreshedUntil: number | undefined
     signal.throwIfAborted()
     if (!current()) return 'httpMissing'
+    if (!access && !forceRefresh && browserPath) {
+      const cached = refreshedAccessCache.get(browserPath)
+      const refresh = field(data.refresh_token)
+      if (
+        cached &&
+        cached.refreshToken === refresh &&
+        cached.generation === generation &&
+        cached.expiresAt > Date.now() + REFRESH_MARGIN_MS
+      ) {
+        access = cached.access
+        existing = cached.access
+      }
+    }
     if (!access) {
       if (!browserPath) return 'httpExpired'
+      refreshedAccessCache.delete(browserPath)
       const clientId = field(data.client_id)
       const secret = field(data.client_secret)
       const refresh = field(data.refresh_token)
@@ -124,7 +152,7 @@ async function managedAccess(
       if (!current()) return 'httpMissing'
       // Отзыв относится только к сохранённому поколению. Сетевой сбой не блокирует следующий опрос.
       if (response.status === 400 && result?.error === 'invalid_grant') {
-        writeAtomicJsonSync(guardPath, { generation: guard?.data.generation ?? 'legacy', blocked: true })
+        writeAtomicJsonSync(guardPath, { generation, blocked: true })
         return 'acpExpired'
       }
       if (!response.ok || result?.error)
@@ -132,6 +160,11 @@ async function managedAccess(
       access = field(result?.access_token)
       if (!access) return 'httpFailed'
       replacement = field(result?.refresh_token)
+      const expiresIn =
+        typeof result?.expires_in === 'number' && Number.isFinite(result.expires_in) && result.expires_in > 0
+          ? result.expires_in * 1000
+          : DEFAULT_TOKEN_TTL_MS
+      refreshedUntil = Date.now() + expiresIn
     }
     signal.throwIfAborted()
     if (!current()) return 'httpMissing'
@@ -142,11 +175,15 @@ async function managedAccess(
     })
     if (!info.ok) {
       await info.body?.cancel()
-      if (info.status === 401) return existing ? authorize() : 'acpExpired'
+      if (browserPath) refreshedAccessCache.delete(browserPath)
+      if (info.status === 401) return existing ? authorize(undefined, true) : 'acpExpired'
       return 'httpFailed'
     }
     const user = asRecord(await info.json())
-    if (user?.verified_email !== true || field(user.email)?.toLowerCase() !== email) return 'acpOwner'
+    if (user?.verified_email !== true || field(user.email)?.toLowerCase() !== email) {
+      if (browserPath) refreshedAccessCache.delete(browserPath)
+      return 'acpOwner'
+    }
     signal.throwIfAborted()
     if (!current()) return 'httpMissing'
     // Как в 1.x, обычное продление остаётся в памяти. При ротации меняем только документ ACP.
@@ -156,9 +193,51 @@ async function managedAccess(
       if (!rotated || rotated.data.refresh_token !== replacement) return 'httpMissing'
       doc = rotated
     }
-    return { access, current, renew: browserPath && existing ? () => authorize() : undefined }
+    if (browserPath && refreshedUntil !== undefined) {
+      const activeRefresh = field(doc.data.refresh_token)
+      if (activeRefresh) {
+        refreshedAccessCache.set(browserPath, {
+          access,
+          expiresAt: refreshedUntil,
+          refreshToken: activeRefresh,
+          generation,
+        })
+      }
+    }
+    return {
+      access,
+      current,
+      renew:
+        browserPath && existing
+          ? () => {
+              refreshedAccessCache.delete(browserPath)
+              return authorize(undefined, true)
+            }
+          : undefined,
+    }
   }
-  return authorize(usableAccess(data, 60_000))
+  return authorize(usableAccess(data, REFRESH_MARGIN_MS))
+}
+
+/** Проверяет, настроен ли и не заблокирован ли браузерный OAuth для чтения квот ACP в корне карточки. */
+export function hasUsableBrowserQuotaAuth(accountsDir: string, rootDir: string): boolean {
+  try {
+    if (!isContainedDir(accountsDir, rootDir)) return false
+    const guardPath = join(rootDir, '.dsh-auth-state.json')
+    const guard = readDocument(accountsDir, guardPath)
+    if (guard && (guard.data.blocked !== false || !field(guard.data.generation))) return false
+    const browser = readDocument(accountsDir, join(rootDir, '.gemini', 'antigravity-acp', 'acp_token.json'))
+    if (!browser) return false
+    const { data } = browser
+    return !!(
+      field(data.client_id) &&
+      field(data.client_secret) &&
+      field(data.refresh_token) &&
+      data.token_uri === TOKEN_URL
+    )
+  } catch {
+    return false
+  }
 }
 
 // Корень берём из реестра, а не вычисляем из HOME чата. Не ищем входы в системном профиле.

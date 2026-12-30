@@ -42,7 +42,8 @@ import {
 } from './i18n.js'
 import type { ActiveAccountSummary, AntigravityClientApi, SettingsRemote } from './remote.js'
 
-const POLL_INTERVAL_MS = 300_000
+const POLL_INTERVAL_MS = 180_000
+const POPOVER_REFRESH_AGE_MS = 30_000
 const DEFAULT_T = createStaticTranslator()
 const SAFE_VERIFICATION_PREFIX = 'https://accounts.google.com/v3/signin/continue?'
 const GENERATED_ALIAS = /^(?:账号|Аккаунт|Account)\s+(\d+)$/i
@@ -530,7 +531,15 @@ function VisibleQuotaPill({
           compact="auto"
           showClose={false}
           open={open}
-          onOpenChange={setOpen}
+          onOpenChange={(nextOpen) => {
+            setOpen(nextOpen)
+            if (nextOpen && !paused && !refreshing) {
+              const updatedMs = data?.updatedAt ? Date.parse(data.updatedAt) : Number.NaN
+              if (!Number.isFinite(updatedMs) || Date.now() - updatedMs >= POPOVER_REFRESH_AGE_MS || data?.stale) {
+                void refresh(true)
+              }
+            }
+          }}
           headerAction={
             <>
               <ActionButton

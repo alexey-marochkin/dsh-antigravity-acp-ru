@@ -408,6 +408,19 @@
     "rpc.quota.httpInvalid": "无法识别 Google Code Assist 返回的额度数据。",
     "rpc.quota.httpForbidden": "Google 拒绝访问额度信息。",
     "rpc.quota.httpMissing": "隔离配置中没有有效的登录信息。请在 Antigravity ACP 设置中登录。",
-    "rpc.quota.gatewayUnsupported": "Enterprise LLM Gateway 账号不支持官方额度查询（额度由网关侧管理）"
+    "rpc.quota.gatewayUnsupported": "Enterprise LLM Gateway 账号不支持官方额度查询（额度由网关侧管理）",
+    "accounts.addBrowserLogin": "浏览器 OAuth 登录",
+    "accounts.connectBrowserOAuth": "浏览器登录（额度）",
+    "accounts.reloginBrowser": "通过浏览器重新登录（OAuth）",
+    "accounts.acpOAuthTag": "额度 OAuth",
+    "accounts.browserCallbackLabel": "浏览器回调地址（仅远程无头主机需要）",
+    "accounts.browserCallbackPlaceholder": "在远程服务器上请粘贴回调地址（http://localhost:51121/oauth-callback?...）",
+    "rpc.auth.preparingBrowser": "正在启动本地 OAuth 回调监听并打开浏览器…",
+    "rpc.auth.waitingBrowserLoopback": "已打开浏览器，完成 Google 授权后将自动完成登录；若在远程服务器上运行，请将回调地址粘贴到下方。",
+    "rpc.auth.waitingBrowserManual": "请在浏览器中打开下方链接完成 Google 登录；若 DSH 运行在远程主机，请将跳转后的 http://localhost 地址粘贴到下方。",
+    "rpc.auth.exchangingBrowser": "已收到授权，正在换取令牌并核对 Google 邮箱…",
+    "rpc.auth.browserDoneActivated": "浏览器 OAuth 登录成功，账号与 ACP 额度访问已激活。",
+    "rpc.auth.browserDone": "浏览器 OAuth 登录成功，已保存 ACP 额度访问凭据。",
+    "rpc.auth.browserReloginDone": "用于 ACP 额度的浏览器 OAuth 登录态已更新。"
   }
 }

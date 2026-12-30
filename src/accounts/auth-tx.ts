@@ -5,9 +5,15 @@
  * - 统一的暂存目录原子替换、回滚与失败日志告警。
  */
 import { randomBytes } from 'node:crypto'
-import { existsSync, readdirSync, renameSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { rename, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import {
+  ACP_SETTINGS_SUBPATH,
+  ACP_TOKEN_SUBPATH,
+  AUTH_GUARD_FILENAME,
+  type CallbackListener,
+} from '../auth/oauth-client.js'
 import type { AgyInteractiveLoginSession } from './agy-auth-driver.js'
 import {
   CLI_TOKEN_SUBPATH,
@@ -50,6 +56,15 @@ export type ActiveAuthOp =
       readonly target: LoginTarget
       readonly abort: AbortController
       readonly session: AgyInteractiveLoginSession
+      cancelled: boolean
+      done?: Promise<void>
+    }
+  | {
+      readonly kind: 'browser'
+      readonly target: LoginTarget
+      readonly abort: AbortController
+      readonly listener: CallbackListener
+      readonly submitManual: (raw: string) => void
       cancelled: boolean
       done?: Promise<void>
     }
@@ -108,6 +123,8 @@ export function abortAuthOp(op: ActiveAuthOp): Promise<void> | undefined {
   op.abort.abort()
   if (op.kind === 'interactive') {
     op.session.cancel()
+  } else if (op.kind === 'browser') {
+    op.listener.cancel()
   }
   return op.done
 }
@@ -173,25 +190,44 @@ export function assertReloginOwner(target: LoginTarget, record: AccountRecord, e
 export function publishRelogin(
   baseDir: string,
   target: LoginTarget,
-  verifiedStore: ReadonlyMap<string, StoreFileStat>,
+  verifiedStore?: ReadonlyMap<string, StoreFileStat>,
+  options?: { publishBrowserQuota?: boolean },
 ): void {
   const home = target.cliHome
   if (
     !home ||
     !isContainedDir(baseDir, home) ||
+    !isContainedDir(baseDir, target.home) ||
     !isContainedDir(baseDir, target.staging) ||
     resolveEffectiveAccountDir(target.staging) !== target.staging
   ) {
     throw new Error('Недопустимый каталог или файл входа CLI.')
   }
-  const current = snapshotIsolatedStoreFiles(target.staging)
-  if (!current.size || hasUpdatedIsolatedStoreFile(verifiedStore, current)) {
-    throw new Error('После проверки файл входа CLI изменился. Начните вход заново.')
+  if (verifiedStore !== undefined) {
+    const current = snapshotIsolatedStoreFiles(target.staging)
+    if (!current.size || hasUpdatedIsolatedStoreFile(verifiedStore, current)) {
+      throw new Error('После проверки файл входа CLI изменился. Начните вход заново.')
+    }
+    ensureAccountSubdirs(home)
+    renameSync(join(target.staging, ...CLI_TOKEN_SUBPATH), join(home, ...CLI_TOKEN_SUBPATH))
+    if (isIsolationUnverified(home)) clearIsolationUnverified(home)
+    if (home !== target.home && isIsolationUnverified(target.home)) clearIsolationUnverified(target.home)
   }
-  ensureAccountSubdirs(home)
-  renameSync(join(target.staging, ...CLI_TOKEN_SUBPATH), join(home, ...CLI_TOKEN_SUBPATH))
-  if (isIsolationUnverified(home)) clearIsolationUnverified(home)
-  if (home !== target.home && isIsolationUnverified(target.home)) clearIsolationUnverified(target.home)
+  if (options?.publishBrowserQuota === true) {
+    const stagedToken = join(target.staging, ...ACP_TOKEN_SUBPATH)
+    const stagedSettings = join(target.staging, ...ACP_SETTINGS_SUBPATH)
+    const stagedGuard = join(target.staging, AUTH_GUARD_FILENAME)
+    if (!existsSync(stagedToken) || !existsSync(stagedGuard)) {
+      throw new Error('Не подготовлен браузерный документ квот ACP.')
+    }
+    const destToken = join(target.home, ...ACP_TOKEN_SUBPATH)
+    mkdirSync(dirname(destToken), { recursive: true, mode: 0o700 })
+    renameSync(stagedToken, destToken)
+    if (existsSync(stagedSettings)) {
+      renameSync(stagedSettings, join(target.home, ...ACP_SETTINGS_SUBPATH))
+    }
+    renameSync(stagedGuard, join(target.home, AUTH_GUARD_FILENAME))
+  }
 }
 
 export function cleanupStagingDirs(baseDir: string, log?: AccountsLogger): void {

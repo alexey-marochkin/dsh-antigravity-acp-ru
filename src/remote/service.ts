@@ -164,7 +164,11 @@ export class AntigravityRemoteService extends TypertRemoteService {
       }
       this.emitEvent({ kind: 'accounts-changed', accountId: event.accountId, timestamp: Date.now() })
     })
+    const unsubAuth = options.accounts.subscribeAuth?.((accountId) => {
+      this.emitEvent({ kind: 'auth-changed', ...(accountId ? { accountId } : {}), timestamp: Date.now() })
+    })
     ctx.effect(() => () => {
+      unsubAuth?.()
       unsub()
       releaseMode?.()
       releaseQuota?.()

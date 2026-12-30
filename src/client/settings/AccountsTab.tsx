@@ -29,7 +29,14 @@ import {
 } from 'dsh-provider-ui'
 import React from 'react'
 import { errorMessage } from '../../shared/guards.js'
-import type { AccountAuthView, AccountsResult, AccountView, CliInstallProgress } from '../../shared/rpc-contract.js'
+import type {
+  AccountAuthView,
+  AccountLoginMethod,
+  AccountsResult,
+  AccountView,
+  CliInstallProgress,
+  ModelQuotaMode,
+} from '../../shared/rpc-contract.js'
 import { ActionButton } from '../ActionButton.js'
 import { ConfirmAction } from '../ConfirmAction.js'
 import { useQuotaSnapshot } from '../hooks.js'
@@ -110,14 +117,16 @@ function LoginProgress({
             >
               {url}
             </CodeBlock>
-            <Field label={t('accounts.callbackLabel')}>
+            <Field label={t(auth.method === 'browser' ? 'accounts.browserCallbackLabel' : 'accounts.callbackLabel')}>
               <TextInput
                 type="text"
                 autoComplete="off"
                 spellCheck={false}
                 disabled={busy}
                 aria-label={t('accounts.callbackLabel')}
-                placeholder={t('accounts.callbackPlaceholder')}
+                placeholder={t(
+                  auth.method === 'browser' ? 'accounts.browserCallbackPlaceholder' : 'accounts.callbackPlaceholder',
+                )}
                 value={callback}
                 onChange={(e) => setCallback(e.target.value)}
                 onKeyDown={(e) => {
@@ -210,6 +219,7 @@ function ManagedAccount({
   active,
   busy,
   authInFlight,
+  modelQuotaMode,
   onActivate,
   onRelogin,
   onEditGateway,
@@ -223,8 +233,9 @@ function ManagedAccount({
   active: boolean
   busy: boolean
   authInFlight: boolean
+  modelQuotaMode: ModelQuotaMode
   onActivate: () => void
-  onRelogin: () => void
+  onRelogin: (method?: AccountLoginMethod) => void
   onEditGateway: (trigger: HTMLButtonElement | null) => void
   onSyncHostGateway: () => void
   onToggleAutoSync: (enabled: boolean) => void
@@ -249,6 +260,13 @@ function ManagedAccount({
       : undefined
 
   const badge = isGateway ? t('accounts.gatewayTag') : data?.plan
+  const needsBrowserQuotaAuth =
+    !isGateway &&
+    account.ready &&
+    modelQuotaMode === 'acp' &&
+    (account.acpQuotaReady === false ||
+      data?.error?.messageKey === 'rpc.quota.acpExpired' ||
+      data?.error?.messageKey === 'rpc.quota.httpExpired')
   return (
     <AccountCard
       title={alias}
@@ -263,6 +281,7 @@ function ManagedAccount({
           ) : !account.active ? (
             t('accounts.readyTag')
           ) : null}
+          {!isGateway && account.acpQuotaReady ? <Tag>{t('accounts.acpOAuthTag')}</Tag> : null}
           {isGateway && account.hostSyncOutOfDate ? <Tag tone="warn">{t('accounts.hostSyncOutOfDateTag')}</Tag> : null}
         </Row>
       }
@@ -273,13 +292,18 @@ function ManagedAccount({
               variant="primary"
               size="sm"
               disabled={busy || authInFlight}
-              onClick={(event) => (isGateway ? onEditGateway(event.currentTarget) : onRelogin())}
+              onClick={(event) => (isGateway ? onEditGateway(event.currentTarget) : onRelogin('browser'))}
             >
               {isGateway ? t('accounts.updateGateway') : t('accounts.relogin')}
             </Button>
           ) : !account.active ? (
             <Button variant="primary" size="sm" disabled={busy} onClick={onActivate}>
               {t('accounts.useAccount')}
+            </Button>
+          ) : null}
+          {needsBrowserQuotaAuth ? (
+            <Button size="sm" disabled={busy || authInFlight} onClick={() => onRelogin('browser')}>
+              {t('accounts.connectBrowserOAuth')}
             </Button>
           ) : null}
           {isGateway ? (
@@ -307,16 +331,38 @@ function ManagedAccount({
             onOpenChange={setActionsOpen}
             align="end"
           >
-            <PopoverItem
-              disabled={busy || authInFlight}
-              onClick={() => {
-                setActionsOpen(false)
-                if (isGateway) onEditGateway(actionsButton.current)
-                else onRelogin()
-              }}
-            >
-              {isGateway ? t('accounts.updateGateway') : t('accounts.relogin')}
-            </PopoverItem>
+            {isGateway ? (
+              <PopoverItem
+                disabled={busy || authInFlight}
+                onClick={() => {
+                  setActionsOpen(false)
+                  onEditGateway(actionsButton.current)
+                }}
+              >
+                {t('accounts.updateGateway')}
+              </PopoverItem>
+            ) : (
+              <>
+                <PopoverItem
+                  disabled={busy || authInFlight}
+                  onClick={() => {
+                    setActionsOpen(false)
+                    onRelogin('browser')
+                  }}
+                >
+                  {t('accounts.reloginBrowser')}
+                </PopoverItem>
+                <PopoverItem
+                  disabled={busy || authInFlight}
+                  onClick={() => {
+                    setActionsOpen(false)
+                    onRelogin()
+                  }}
+                >
+                  {t('accounts.relogin')}
+                </PopoverItem>
+              </>
+            )}
             <ConfirmButton
               size="sm"
               label={t('accounts.delete')}
@@ -361,10 +407,12 @@ function ManagedAccount({
 export function AccountsTab({
   api,
   active = true,
+  modelQuotaMode = 'acp',
   t = DEFAULT_T,
 }: {
   api: AntigravityClientApi
   active?: boolean
+  modelQuotaMode?: ModelQuotaMode
   t?: TranslateFn
 }) {
   const [state, setState] = React.useState<AccountsResult | null>(null)
@@ -569,11 +617,17 @@ export function AccountsTab({
   const cliInstallActive = installingCli || installProgress !== null
   const installProgressView = installProgress ? formatInstallProgress(installProgress, t) : null
 
-  const startAddLogin = () => {
+  const startAddLogin = (method?: AccountLoginMethod) => {
     if (busy || authInFlight) return
     const alias = newAlias.trim()
     setNewAlias('')
-    void runAction(() => api.startAccountLogin({ mode: 'add', ...(alias ? { alias } : {}) }))
+    void runAction(() =>
+      api.startAccountLogin({
+        mode: 'add',
+        ...(method ? { method } : {}),
+        ...(alias ? { alias } : {}),
+      }),
+    )
   }
 
   const submitRtImport = () => {
@@ -796,7 +850,10 @@ export function AccountsTab({
             }
           }}
         />
-        <Button variant="primary" disabled={busy || authInFlight} onClick={startAddLogin}>
+        <Button variant="primary" disabled={busy || authInFlight} onClick={() => startAddLogin('browser')}>
+          {t('accounts.addBrowserLogin')}
+        </Button>
+        <Button disabled={busy || authInFlight} onClick={() => startAddLogin()}>
           {t('accounts.addLogin')}
         </Button>
         <Button
@@ -1097,12 +1154,19 @@ export function AccountsTab({
               active={active}
               busy={busy}
               authInFlight={authInFlight}
+              modelQuotaMode={modelQuotaMode}
               onActivate={() => {
                 if (!account.ready) return
                 void runAction(() => api.activateAccount(account.id), true)
               }}
-              onRelogin={() => {
-                void runAction(() => api.startAccountLogin({ mode: 'relogin', id: account.id }))
+              onRelogin={(method) => {
+                void runAction(() =>
+                  api.startAccountLogin({
+                    mode: 'relogin',
+                    ...(method ? { method } : {}),
+                    id: account.id,
+                  }),
+                )
               }}
               onEditGateway={(trigger) => {
                 openGatewayEditor(trigger, account)

@@ -82,6 +82,7 @@ export interface UseQuotaSnapshotOptions {
 
 const FALLBACK_REFRESH_DELAYS_MS = [1_500, 2_500, 4_000, 4_000, 5_000, 5_000, 5_000, 5_000] as const
 const STREAM_SAFETY_RESYNC_MS = 20_000
+const RESUME_REFRESH_THRESHOLD_MS = 30_000
 
 // Для меню, карточек и плашки очистка кэша квот так же важна, как смена аккаунта.
 export function subscribeQuotaReset(api: AntigravityClientApi, reset: () => void): () => void {
@@ -185,8 +186,8 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
     void load(false)
 
     let timer: ReturnType<typeof setInterval> | undefined
-    const onVisibilityChange = (): void => {
-      if (pollIntervalMs && !isPageHidden() && Date.now() - lastAttemptAtRef.current >= pollIntervalMs) {
+    const onResume = (): void => {
+      if (!isPageHidden() && Date.now() - lastAttemptAtRef.current >= RESUME_REFRESH_THRESHOLD_MS) {
         void load(false)
       }
     }
@@ -194,9 +195,12 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
       timer = setInterval(() => {
         if (!isPageHidden()) void load(false)
       }, pollIntervalMs)
-      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-        document.addEventListener('visibilitychange', onVisibilityChange)
-      }
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onResume)
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', onResume)
     }
 
     return () => {
@@ -206,8 +210,11 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
       offQuota()
       offReset()
       if (timer !== undefined) clearInterval(timer)
-      if (pollIntervalMs && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-        document.removeEventListener('visibilitychange', onVisibilityChange)
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', onResume)
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('focus', onResume)
       }
     }
   }, [api, accountId, enabled, pollIntervalMs, load, readCached])

@@ -172,6 +172,24 @@ export function pendingHumanInput(messages: readonly RequestMessage[]): { id: st
   return { id, index }
 }
 
+/** Ищет любой необработанный драйвер нового хода DSH (человек, goal, субагент, schedule, retry). */
+export function pendingTurnDriverInput(messages: readonly RequestMessage[]): { id: string; index: number } | undefined {
+  const index = messages.findLastIndex(
+    (message) =>
+      message.role === 'assistant' ||
+      message.role === 'tool' ||
+      isTurnDriverRequest(message) ||
+      isCompactionCheckpointMessage(message),
+  )
+  const input = messages[index]
+  if (input?.role !== 'user' || !isTurnDriverRequest(input)) return undefined
+  const id = input.id
+  if (typeof id !== 'string' || !id.trim() || messages.some((message, i) => i !== index && message.id === id)) {
+    return undefined
+  }
+  return { id, index }
+}
+
 function stripImageOffloadedBlock(block: ContentBlock): unknown {
   if (block.type !== 'image') return block
   const { offloaded: _ignored, ...rest } = block
@@ -637,11 +655,19 @@ export function outputHash(blocks: readonly ContentBlock[]): string {
 export function outputMatches(fresh: readonly RequestMessage[], expected: string | undefined): boolean {
   if (expected === undefined) return false
   const blocks: ContentBlock[] = []
+  let assistantSeen = false
   let inputSeen = false
   for (const message of fresh) {
     if (message.role === 'assistant') {
       if (inputSeen) return false
+      assistantSeen = true
       blocks.push(...message.content)
+    } else if (
+      !assistantSeen &&
+      (message.role === 'system' ||
+        message.role === 'developer' ||
+        (message.role === 'user' && !isDirectUserRequest(message) && !isCompactionCheckpointMessage(message)))
+    ) {
     } else {
       inputSeen = true
     }

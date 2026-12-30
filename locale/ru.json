@@ -409,6 +409,19 @@
     "rpc.quota.httpInvalid": "Не удалось распознать ответ Google Code Assist о квоте.",
     "rpc.quota.httpForbidden": "Google отказал в доступе к данным о квоте.",
     "rpc.quota.httpMissing": "В изолированном профиле нет действующего входа. Войдите в аккаунт в настройках Antigravity ACP.",
-    "rpc.quota.gatewayUnsupported": "Для аккаунтов Enterprise LLM Gateway квотой управляет шлюз."
+    "rpc.quota.gatewayUnsupported": "Для аккаунтов Enterprise LLM Gateway квотой управляет шлюз.",
+    "accounts.addBrowserLogin": "Войти через браузер",
+    "accounts.connectBrowserOAuth": "Вход в браузере (квоты)",
+    "accounts.reloginBrowser": "Войти заново через браузер (OAuth)",
+    "accounts.acpOAuthTag": "OAuth квот",
+    "accounts.browserCallbackLabel": "Адрес перенаправления из браузера (только для удалённого сервера)",
+    "accounts.browserCallbackPlaceholder": "На удалённом сервере вставьте адрес (http://localhost:51121/oauth-callback?...)",
+    "rpc.auth.preparingBrowser": "Запуск локального приёмника OAuth и открытие браузера…",
+    "rpc.auth.waitingBrowserLoopback": "Браузер открыт. Подтвердите вход в Google — страница вернёт управление автоматически. На удалённом сервере вставьте адрес перенаправления ниже.",
+    "rpc.auth.waitingBrowserManual": "Откройте ссылку в браузере и войдите через Google. Если DSH запущен на удалённом сервере, вставьте итоговый адрес http://localhost ниже.",
+    "rpc.auth.exchangingBrowser": "Авторизация получена. Обмен токенов и проверка адреса Google…",
+    "rpc.auth.browserDoneActivated": "Браузерный вход OAuth выполнен. Аккаунт и доступ к квотам ACP активны.",
+    "rpc.auth.browserDone": "Браузерный вход OAuth выполнен, доступ к квотам ACP сохранён.",
+    "rpc.auth.browserReloginDone": "Браузерный вход OAuth для квот ACP обновлён."
   }
 }

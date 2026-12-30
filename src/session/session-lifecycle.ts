@@ -762,11 +762,17 @@ export class SessionLifecycleService {
         // 远端明确返回 `-32002`（会话不存在）时将磁盘映射标记为 `resetPending: true`（不删除条目），
         // 确保同进程重试及进程重启后均可安全走 `reset-fresh` 自愈而非永久锁死（Issue #23）；
         // 其余失败（Unknown model ID、超时、断链等）保留原有效磁盘映射以便后续 resume（Issue #15）。
-        const notFound = isResourceNotFoundError(error)
+        const errText = error instanceof Error ? error.message : String(error)
+        const unreadableSession =
+          error instanceof AgentLinkError &&
+          error.code === AGY_LINK_ERROR.AGENT_REFUSED &&
+          error.jsonRpc?.code === -32603 &&
+          /Failed to read session |Session not found/i.test(error.jsonRpc.message ?? errText)
+        const notFound = isResourceNotFoundError(error) || unreadableSession
         if (notFound) {
           this.#options.coordinator.markResetPending(chatKey, { entry, allowFreshRetry: true })
           await this.#options.coordinator.flushStore()
-          // -32002 при resume — запрос ещё не отправлялся. После session/prompt такого повтора нет.
+          // -32002 / нечитаемая сессия при resume — запрос ещё не отправлялся. После session/prompt такого повтора нет.
           if (recoverMissing) return undefined
         } else {
           this.#options.coordinator.drop(chatKey, false)

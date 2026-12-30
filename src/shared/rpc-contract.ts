@@ -144,6 +144,9 @@ export interface HostGatewayView {
   defaultModelId?: string
 }
 
+export const ACCOUNT_LOGIN_METHODS = ['browser', 'cli'] as const
+export type AccountLoginMethod = (typeof ACCOUNT_LOGIN_METHODS)[number]
+
 export interface AccountView {
   id: string
   alias: string
@@ -153,6 +156,7 @@ export interface AccountView {
   gatewayUrl?: string
   autoSyncHostConfig?: boolean
   hostSyncOutOfDate?: boolean
+  acpQuotaReady?: boolean
   active: boolean
   ready: boolean
   createdAt: number
@@ -172,6 +176,7 @@ export type AccountAuthPhase = (typeof ACCOUNT_AUTH_PHASES)[number]
 
 export interface AccountAuthView extends LocalizedMessageFields {
   phase: AccountAuthPhase
+  method?: AccountLoginMethod
   message?: string
   authUrl?: string
   accountId?: string
@@ -272,6 +277,7 @@ export interface ListModelsRequest {
 
 export interface StartLoginRequest {
   mode: 'add' | 'relogin'
+  method?: AccountLoginMethod
   id?: string
   alias?: string
 }
@@ -317,6 +323,7 @@ export interface AccountIdRequest {
 const QUOTA_ERROR_CODE_SET = new Set<string>(QUOTA_ERROR_CODES)
 const AUTH_PHASE_SET = new Set<string>(ACCOUNT_AUTH_PHASES)
 const AUTH_KIND_SET = new Set<string>(ACCOUNT_AUTH_KINDS)
+const LOGIN_METHOD_SET = new Set<string>(ACCOUNT_LOGIN_METHODS)
 const IMPORT_GATEWAY_SOURCE_SET = new Set<string>(IMPORT_GATEWAY_SOURCES)
 const CLI_INSTALL_PHASE_SET = new Set<string>(CLI_INSTALL_PHASES)
 const EVENT_KIND_SET = new Set<string>(ANTIGRAVITY_EVENT_KINDS)
@@ -508,12 +515,16 @@ export function parseModelsResult(value: unknown): ModelsResult {
 export function parseStartLoginRequest(value: unknown): StartLoginRequest {
   if (!isRecord(value)) throw new TypeError('Invalid StartLoginRequest')
   if (value.mode !== 'add' && value.mode !== 'relogin') throw new TypeError('Invalid StartLoginRequest.mode')
-  const { id, alias } = value
+  const { id, alias, method } = value
+  if (method !== undefined && (typeof method !== 'string' || !LOGIN_METHOD_SET.has(method))) {
+    throw new TypeError('Invalid StartLoginRequest.method')
+  }
   if (id !== undefined && (typeof id !== 'string' || !id.trim())) throw new TypeError('Invalid StartLoginRequest.id')
   if (alias !== undefined && typeof alias !== 'string') throw new TypeError('Invalid StartLoginRequest.alias')
   if (value.mode === 'relogin' && !id) throw new TypeError('StartLoginRequest.id is required for relogin')
   return {
     mode: value.mode,
+    ...(method === undefined ? {} : { method: method as AccountLoginMethod }),
     ...(id === undefined ? {} : { id: id.trim() }),
     ...(alias === undefined ? {} : { alias: alias.slice(0, 80) }),
   }
@@ -647,6 +658,9 @@ function parseAccountView(value: unknown): AccountView {
   if (value.hostSyncOutOfDate !== undefined && typeof value.hostSyncOutOfDate !== 'boolean') {
     throw new TypeError('Invalid AccountView.hostSyncOutOfDate')
   }
+  if (value.acpQuotaReady !== undefined && typeof value.acpQuotaReady !== 'boolean') {
+    throw new TypeError('Invalid AccountView.acpQuotaReady')
+  }
   if (typeof value.active !== 'boolean') throw new TypeError('Invalid AccountView.active')
   if (typeof value.ready !== 'boolean') throw new TypeError('Invalid AccountView.ready')
   if (typeof value.createdAt !== 'number' || !Number.isFinite(value.createdAt)) {
@@ -661,6 +675,7 @@ function parseAccountView(value: unknown): AccountView {
     ...(gatewayUrl === undefined ? {} : { gatewayUrl }),
     ...(value.autoSyncHostConfig === undefined ? {} : { autoSyncHostConfig: value.autoSyncHostConfig }),
     ...(value.hostSyncOutOfDate === undefined ? {} : { hostSyncOutOfDate: value.hostSyncOutOfDate }),
+    ...(value.acpQuotaReady === undefined ? {} : { acpQuotaReady: value.acpQuotaReady }),
     active: value.active,
     ready: value.ready,
     createdAt: value.createdAt,
@@ -672,6 +687,10 @@ function parseAccountAuthView(value: unknown): AccountAuthView {
   if (typeof value.phase !== 'string' || !AUTH_PHASE_SET.has(value.phase)) {
     throw new TypeError('Invalid AccountAuthView.phase')
   }
+  const method = assertOptionalString(value.method, 'AccountAuthView.method')
+  if (method !== undefined && !LOGIN_METHOD_SET.has(method)) {
+    throw new TypeError('Invalid AccountAuthView.method')
+  }
   const message = assertOptionalString(value.message, 'AccountAuthView.message')
   const localized = parseLocalizedFields(value, 'AccountAuthView')
   const authUrl = assertOptionalString(value.authUrl, 'AccountAuthView.authUrl')
@@ -679,6 +698,7 @@ function parseAccountAuthView(value: unknown): AccountAuthView {
   const startedAt = assertOptionalFiniteNumber(value.startedAt, 'AccountAuthView.startedAt')
   return {
     phase: value.phase as AccountAuthPhase,
+    ...(method === undefined ? {} : { method: method as AccountLoginMethod }),
     ...(message === undefined ? {} : { message }),
     ...localized,
     ...(authUrl === undefined ? {} : { authUrl }),

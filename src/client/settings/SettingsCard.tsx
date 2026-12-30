@@ -71,7 +71,14 @@ export function AntigravitySettingsCard({
               id: 'account',
               label: t('settings.tab.account'),
               keepMounted: true,
-              content: <AccountsTab api={api} active={tab === 'account'} t={t} />,
+              content: (
+                <AccountsTab
+                  api={api}
+                  active={tab === 'account'}
+                  modelQuotaMode={settings.value.modelQuotaMode}
+                  t={t}
+                />
+              ),
             },
             {
               id: 'models',

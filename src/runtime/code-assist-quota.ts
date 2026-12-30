@@ -1,5 +1,5 @@
+import { buildAntigravityHarnessBootstrapHeaders } from '@cortexkit/antigravity-auth-core'
 import { type QuotaAccessRequest, type QuotaCredential, quotaAccess } from '../auth/quota-access.js'
-import { AGY_CLIENT_INFO } from '../protocol/acp-types.js'
 import { asRecord, isRecord } from '../shared/guards.js'
 import type { QuotaBucket, QuotaGroup, QuotaSnapshot } from '../shared/rpc-contract.js'
 import { isRegionUnavailable } from './agy-usage.js'
@@ -108,11 +108,10 @@ async function queryQuota(
       redirect: 'error',
       signal,
       headers: {
-        'User-Agent': `dsh-antigravity-acp-ru/${AGY_CLIENT_INFO.version}`,
+        ...buildAntigravityHarnessBootstrapHeaders(credential.access),
         Authorization: `Bearer ${credential.access}`,
         'Content-Type': 'application/json',
         Accept: 'application/json',
-        'Accept-Encoding': 'gzip',
       },
       body: JSON.stringify(payload),
     })

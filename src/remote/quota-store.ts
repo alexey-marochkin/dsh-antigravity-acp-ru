@@ -21,6 +21,10 @@ import { writeAtomicJson } from '../storage/atomic-fs.js'
 
 const QUOTA_CACHE_FILE = 'quota-snapshots.json'
 const QUOTA_CACHE_SCHEMA_VERSION = 2
+/** В режиме HTTP Code Assist (ACP) используем короткий TTL 30 с для оперативного обновления плашки. */
+export const ACP_QUOTA_CACHE_MS = 30_000
+const POST_TURN_DEBOUNCE_ACP_MS = 1_500
+const POST_TURN_MIN_INTERVAL_CLI_MS = 15_000
 /** 磁盘持久化快照最长保留 7 天，避免过老数据误导展示。 */
 const MAX_DISK_SNAPSHOT_AGE_MS = 7 * 24 * 60 * 60 * 1000
 /** 非强制刷新遇到错误后的最短重试冷却（防止高频抖动雪崩拉起子进程）。 */
@@ -153,6 +157,7 @@ export class QuotaStore {
   readonly #options: QuotaStoreOptions
   readonly #entries = new Map<string, QuotaCacheEntry>()
   readonly #disposeController = new AbortController()
+  readonly #refreshTimers = new Map<string, ReturnType<typeof setTimeout>>()
   readonly #cacheFilePath: string | undefined
   readonly #now: () => number
   #modelQuotaMode: ModelQuotaMode
@@ -190,14 +195,55 @@ export class QuotaStore {
     return { ...failedSnapshot(this.#now(), 'Чтение квоты отменено.'), stale: true, refreshing: false }
   }
 
+  #cacheTtlMs(): number {
+    return this.#modelQuotaMode === 'acp' ? ACP_QUOTA_CACHE_MS : QUOTA_CACHE_MS
+  }
+
+  /**
+   * Запускает отложенное фоновое обновление квоты после завершения шага/хода модели (с защитой от спама).
+   * Результат рассылается подписчикам через `onQuotaUpdated` → `watchEvents`.
+   */
+  scheduleRefresh(accountId?: string, delayMs?: number): void {
+    if (this.#disposeController.signal.aborted) return
+    const account = this.#resolveAccount(accountId, false)
+    if (!account || account.authKind === 'gateway') return
+    const prev = this.#refreshTimers.get(account.id)
+    if (prev !== undefined) clearTimeout(prev)
+
+    const entry = this.#entries.get(account.id)
+    let waitMs = delayMs ?? POST_TURN_DEBOUNCE_ACP_MS
+    if (this.#modelQuotaMode === 'cli' && entry?.quotaAt !== undefined) {
+      const elapsed = this.#now() - entry.quotaAt
+      waitMs = Math.max(waitMs, POST_TURN_MIN_INTERVAL_CLI_MS - elapsed)
+    }
+
+    const timer = setTimeout(
+      () => {
+        this.#refreshTimers.delete(account.id)
+        if (this.#disposeController.signal.aborted) return
+        void this.read({ accountId: account.id, force: true, mode: 'swr' }).catch(() => undefined)
+      },
+      Math.max(0, waitMs),
+    )
+    timer.unref?.()
+    this.#refreshTimers.set(account.id, timer)
+  }
+
   /** Сначала отвязываем кэш: обработчики отмены могут синхронно инициировать новое чтение. */
   invalidate(accountId?: string): void {
     if (accountId === undefined) {
+      for (const timer of this.#refreshTimers.values()) clearTimeout(timer)
+      this.#refreshTimers.clear()
       const entries = [...this.#entries.values()]
       this.#entries.clear()
       for (const entry of entries) entry.inflightAbort?.abort()
       this.#schedulePersist()
       return
+    }
+    const timer = this.#refreshTimers.get(accountId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      this.#refreshTimers.delete(accountId)
     }
     const existing = this.#entries.get(accountId)
     if (existing) {
@@ -210,6 +256,8 @@ export class QuotaStore {
   /** Останавливаем и HTTP-запросы, и чтения через дочерний процесс CLI. */
   dispose(): void {
     this.#disposeController.abort()
+    for (const timer of this.#refreshTimers.values()) clearTimeout(timer)
+    this.#refreshTimers.clear()
     for (const entry of this.#entries.values()) {
       entry.inflightAbort?.abort()
     }
@@ -236,7 +284,7 @@ export class QuotaStore {
     }
     const hasOkCache = cached?.status === 'ok'
     const isFreshOk =
-      hasOkCache && !entry.hydratedFromDisk && entry.quotaAt !== undefined && now - entry.quotaAt < QUOTA_CACHE_MS
+      hasOkCache && !entry.hydratedFromDisk && entry.quotaAt !== undefined && now - entry.quotaAt < this.#cacheTtlMs()
 
     if (!force && isFreshOk) {
       return this.#decorate(cached!, account.id, parsed.model, {
@@ -383,7 +431,7 @@ export class QuotaStore {
       !entry.lastError &&
       !entry.hydratedFromDisk &&
       entry.quotaAt !== undefined &&
-      this.#now() - entry.quotaAt < QUOTA_CACHE_MS
+      this.#now() - entry.quotaAt < this.#cacheTtlMs()
         ? entry.quota
         : undefined
     const abort = new AbortController()

@@ -408,6 +408,19 @@
     "rpc.quota.httpInvalid": "Google Code Assist returned an unrecognized quota response.",
     "rpc.quota.httpForbidden": "Google denied access to quota information.",
     "rpc.quota.httpMissing": "The isolated profile has no valid sign-in. Sign in under Antigravity ACP settings.",
-    "rpc.quota.gatewayUnsupported": "Official quota lookup is unavailable for Enterprise LLM Gateway accounts (quota is managed by the gateway)."
+    "rpc.quota.gatewayUnsupported": "Official quota lookup is unavailable for Enterprise LLM Gateway accounts (quota is managed by the gateway).",
+    "accounts.addBrowserLogin": "Sign in via browser",
+    "accounts.connectBrowserOAuth": "Browser sign-in (quota)",
+    "accounts.reloginBrowser": "Re-authenticate via browser (OAuth)",
+    "accounts.acpOAuthTag": "Quota OAuth",
+    "accounts.browserCallbackLabel": "Browser redirect URL (remote server only)",
+    "accounts.browserCallbackPlaceholder": "On a remote server, paste the redirect URL (http://localhost:51121/oauth-callback?...)",
+    "rpc.auth.preparingBrowser": "Starting local OAuth callback listener and opening browser…",
+    "rpc.auth.waitingBrowserLoopback": "Browser opened. Complete Google sign-in — it will finish automatically. On a remote server, paste the redirect URL below.",
+    "rpc.auth.waitingBrowserManual": "Open the link in your browser and sign in with Google. If DSH runs on a remote server, paste the final http://localhost URL below.",
+    "rpc.auth.exchangingBrowser": "Authorization received. Exchanging tokens and verifying Google email…",
+    "rpc.auth.browserDoneActivated": "Browser OAuth sign-in complete. Account and ACP quota access are active.",
+    "rpc.auth.browserDone": "Browser OAuth sign-in complete; ACP quota access saved.",
+    "rpc.auth.browserReloginDone": "Browser OAuth for ACP quota has been refreshed."
   }
 }
