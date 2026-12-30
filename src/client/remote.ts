@@ -26,6 +26,7 @@ import {
   type QuotaPillPlacement,
   type QuotaPillStyle,
   type QuotaSnapshot,
+  quotaAccessLost,
   type ReadQuotaRequest,
   type StartLoginRequest,
   type StorageMaintenanceAction,
@@ -298,6 +299,14 @@ export function createAntigravityClientApi(
     }
   }
 
+  // Отказ в доступе и отзыв данных хостом одинаково исключают поздние ответы старого входа.
+  const invalidateAccountQuota = (accountId: string): void => {
+    accountQuotaEpochs.set(accountId, accountEpochFor(accountId) + 1)
+    accountQuotaCache.delete(accountId)
+    clearInflightForAccount(accountId)
+    if (activeAccountIdCache === accountId || activeAccountIdCache === undefined) invalidateCurrentQuota()
+  }
+
   const emitCurrentQuota = (snapshot: QuotaSnapshot): void => {
     currentQuotaCache = snapshot
     for (const listener of quotaListeners) listener(snapshot)
@@ -408,12 +417,7 @@ export function createAntigravityClientApi(
     }
     if (event.kind === 'quota-invalidated') {
       if (event.accountId) {
-        accountQuotaEpochs.set(event.accountId, accountEpochFor(event.accountId) + 1)
-        accountQuotaCache.delete(event.accountId)
-        clearInflightForAccount(event.accountId)
-        if (activeAccountIdCache === event.accountId || activeAccountIdCache === undefined) {
-          invalidateCurrentQuota()
-        }
+        invalidateAccountQuota(event.accountId)
       } else {
         // Смена режима не меняет аккаунт. Каталог обновит отдельное событие models-changed.
         invalidateAllQuotas()
@@ -421,6 +425,7 @@ export function createAntigravityClientApi(
     } else if (event.kind === 'quota-updated' && event.snapshot) {
       const snapshot = event.snapshot
       if (event.accountId) {
+        if (quotaAccessLost(snapshot)) invalidateAccountQuota(event.accountId)
         if (snapshot.status === 'ok') emitAccountQuota(event.accountId, snapshot)
         else notifyAccountQuota(event.accountId, snapshot)
         if (activeAccountIdCache === event.accountId || activeAccountIdCache === undefined) {
@@ -489,6 +494,7 @@ export function createAntigravityClientApi(
           }
         }
         const effectiveAccountId = snapshot.accountId ?? (typeof activeAtStart === 'string' ? activeAtStart : undefined)
+        if (stillCurrent && effectiveAccountId && quotaAccessLost(snapshot)) invalidateAccountQuota(effectiveAccountId)
         if (snapshot.status === 'ok' && stillCurrent) {
           emitCurrentQuota(snapshot)
           if (
@@ -514,6 +520,7 @@ export function createAntigravityClientApi(
       const task = (async () => {
         const snapshot = await callRead<QuotaSnapshot>((face) => face.readQuota({ accountId, force, mode: 'swr' }))
         const stillValid = startGlobalEpoch === globalQuotaEpoch && accountEpochFor(accountId) === startAccountEpoch
+        if (stillValid && quotaAccessLost(snapshot)) invalidateAccountQuota(accountId)
         if (snapshot.status === 'ok' && stillValid) {
           emitAccountQuota(accountId, snapshot)
           if (activeAccountIdCache === accountId) emitCurrentQuota(snapshot)

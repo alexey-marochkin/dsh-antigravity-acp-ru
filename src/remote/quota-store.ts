@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { AccountsManager } from '../accounts/manager.js'
 import { isValidAccountId } from '../accounts/store.js'
+import type { ResolvedAccount } from '../accounts/types.js'
 import { withAbort } from '../core/abort.js'
 import { errorMessage, isRecord } from '../core/guards.js'
 import { type CliRun, fetchAgyUsage, QUOTA_CACHE_MS } from '../runtime/agy-cli.js'
@@ -13,6 +14,7 @@ import {
   parseQuotaSnapshot,
   parseReadQuotaRequest,
   type QuotaSnapshot,
+  quotaAccessLost,
   type ReadQuotaRequest,
 } from '../shared/rpc-contract.js'
 import { writeAtomicJson } from '../storage/atomic-fs.js'
@@ -27,6 +29,7 @@ const ERROR_RETRY_COOLDOWN_MS = 15_000
 interface ResolvedAccountRef {
   readonly id: string
   readonly home: string
+  readonly quotaProfile?: ResolvedAccount['quotaProfile']
   readonly revision: number
   readonly authKind?: 'oauth' | 'gateway'
 }
@@ -37,6 +40,8 @@ function sameAccount(current: ResolvedAccountRef | undefined, previous: Resolved
     current?.id === previous.id &&
     current.revision === previous.revision &&
     current.home === previous.home &&
+    current.quotaProfile?.root === previous.quotaProfile?.root &&
+    current.quotaProfile?.email === previous.quotaProfile?.email &&
     current.authKind === previous.authKind
   )
 }
@@ -64,7 +69,11 @@ interface PersistedQuotaFile {
   readonly entries: Record<string, PersistedQuotaEntry>
 }
 
-type QuotaLoader = (home: string, signal: AbortSignal) => Promise<QuotaSnapshot>
+type QuotaLoader = (
+  home: string,
+  signal: AbortSignal,
+  profile?: ResolvedAccount['quotaProfile'],
+) => Promise<QuotaSnapshot>
 
 export interface QuotaStoreOptions {
   readonly accounts: Pick<AccountsManager, 'active' | 'resolve'>
@@ -90,12 +99,7 @@ function failedSnapshot(now: number, message: string): QuotaSnapshot {
 
 /** Только для отображения: не выдаём предыдущие показатели за успешный ответ источника. */
 function withPreviousQuota(failure: QuotaSnapshot, previous?: QuotaSnapshot): QuotaSnapshot {
-  if (
-    !previous?.groups.length ||
-    failure.error?.code === 'gateway-unsupported' ||
-    failure.error?.code === 'account-missing'
-  )
-    return failure
+  if (!previous?.groups.length || quotaAccessLost(failure)) return failure
   return { ...failure, groups: previous.groups, ...(previous.plan ? { plan: previous.plan } : {}), stale: true }
 }
 
@@ -422,6 +426,12 @@ export class QuotaStore {
       delete entry.lastErrorAt
       this.#schedulePersist()
     } else if (result.status === 'error') {
+      if (quotaAccessLost(result) && entry.quota) {
+        delete entry.quota
+        delete entry.quotaAt
+        delete entry.hydratedFromDisk
+        this.#schedulePersist()
+      }
       entry.lastErrorAt = this.#now()
       entry.lastError = withPreviousQuota(result, entry.quota)
     }
@@ -442,7 +452,7 @@ export class QuotaStore {
     const signal = AbortSignal.any([this.#disposeController.signal, abortSignal])
     try {
       signal.throwIfAborted()
-      return await withAbort(source(account.home, signal), signal, 'Чтение квоты отменено.')
+      return await withAbort(source(account.home, signal, account.quotaProfile), signal, 'Чтение квоты отменено.')
     } catch (error) {
       if (signal.aborted) return failedSnapshot(this.#now(), 'Чтение квоты отменено.')
       const message = redactSensitiveText(errorMessage(error))
@@ -467,7 +477,8 @@ export class QuotaStore {
       return undefined
     }
     const authKind = found.gatewayDigest || found.gatewayHost ? 'gateway' : found.authKind
-    return { id: found.id, home: found.home, revision: found.revision, authKind }
+    const quotaProfile = this.#modelQuotaMode === 'acp' ? found.quotaProfile : undefined
+    return { id: found.id, home: found.home, revision: found.revision, authKind, quotaProfile }
   }
 
   /** Смена рабочего HOME изолированной карточки тоже меняет владельца данных и активного чтения. */

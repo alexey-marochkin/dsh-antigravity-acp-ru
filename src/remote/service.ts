@@ -49,7 +49,7 @@ import {
   type StorageDirLock,
   withStorageDirLock,
 } from '../storage/dir-lock.js'
-import { QuotaStore } from './quota-store.js'
+import { QuotaStore, type QuotaStoreOptions } from './quota-store.js'
 
 export { createStorageDirLock, type StorageDirLock, withStorageDirLock }
 
@@ -96,7 +96,7 @@ export interface AntigravityRemoteOptions {
   bindQuota?: (store: QuotaStore) => () => void
   bindModelQuotaMode?: (change: (mode: ModelQuotaMode) => void) => () => void
   modelQuotaMode?: ModelQuotaMode
-  loadHttpQuota?: (home: string, signal: AbortSignal) => Promise<QuotaSnapshot>
+  loadHttpQuota?: QuotaStoreOptions['loadHttpQuota']
   accounts: AccountsManager
   listModels: (force: boolean) => Promise<ModelsResult>
   installCli: (onProgress?: (progress: CliInstallProgress, stage: string) => void) => Promise<InstallCliResult>

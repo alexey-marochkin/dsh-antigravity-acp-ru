@@ -232,6 +232,32 @@ describe('Раздельные источники квоты', () => {
     store.dispose()
   })
 
+  it('при отказе во входе убирает старые проценты из события, SWR и диска', async () => {
+    using cache = mkdtempDisposableSync(join(tmpdir(), 'devos-quota-rejected-'))
+    const disk = () => JSON.parse(readFileSync(join(cache.path, 'quota-snapshots.json'), 'utf8'))
+    const { store, loadHttpQuota, onQuotaUpdated } = fixture({ cacheDir: cache.path })
+    try {
+      await store.read()
+      await vi.waitFor(() => expect(disk().entries.a.snapshot.plan).toBe('HTTP'))
+      loadHttpQuota.mockResolvedValueOnce({
+        status: 'error',
+        groups: [],
+        updatedAt: new Date().toISOString(),
+        error: { code: 'token-missing', messageKey: 'rpc.quota.acpOwner', message: 'Отказ' },
+      })
+      await store.read({ force: true })
+      const denied = await store.read({ mode: 'swr' })
+      expect(denied).toMatchObject({ status: 'error', groups: [], stale: false })
+      expect(onQuotaUpdated).toHaveBeenLastCalledWith(profile.id, denied)
+      await vi.waitFor(() => expect(disk().entries).toEqual({}))
+      loadHttpQuota.mockRejectedValueOnce(new Error('timeout'))
+      await store.read({ force: true })
+      expect((await store.read({ mode: 'swr' })).groups).toEqual([])
+    } finally {
+      store.dispose()
+    }
+  })
+
   it('восстанавливает диск только для исходного режима и очищает его при переключении', async () => {
     using cache = mkdtempDisposableSync(join(tmpdir(), 'devos-quota-mode-'))
     const disk = () => JSON.parse(readFileSync(join(cache.path, 'quota-snapshots.json'), 'utf8'))

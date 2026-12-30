@@ -35,5 +35,7 @@ export interface ResolvedAccount {
   /** Оба пути ведут в рабочий HOME CLI, а не обязательно в корень карточки из реестра. */
   home: string
   dir: string
+  /** Только для проверки браузерного входа 1.x на хосте. Не часть маршрута ACP. */
+  quotaProfile?: { readonly root: string; readonly email?: string }
   revision: number
 }

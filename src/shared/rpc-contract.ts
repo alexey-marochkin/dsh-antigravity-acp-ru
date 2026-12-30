@@ -125,6 +125,15 @@ export interface QuotaSnapshot {
   }
 }
 
+// Если принадлежность квоты больше не подтверждена, устаревшие проценты показывать нельзя.
+export function quotaAccessLost(snapshot: QuotaSnapshot): boolean {
+  const code = snapshot.error?.code
+  return (
+    snapshot.status === 'error' &&
+    (code === 'token-missing' || code === 'account-missing' || code === 'gateway-unsupported')
+  )
+}
+
 export const ACCOUNT_AUTH_KINDS = ['oauth', 'gateway'] as const
 export type AccountAuthKind = (typeof ACCOUNT_AUTH_KINDS)[number]
 

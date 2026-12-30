@@ -1,17 +1,14 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
-import { isIsolationUnverified, NATIVE_CLI_SUBDIR } from '../accounts/isolation.js'
-import { isContainedDir } from '../accounts/store.js'
+import { type QuotaAccessRequest, type QuotaCredential, quotaAccess } from '../auth/quota-access.js'
 import { AGY_CLIENT_INFO } from '../protocol/acp-types.js'
 import { asRecord, isRecord } from '../shared/guards.js'
 import type { QuotaBucket, QuotaGroup, QuotaSnapshot } from '../shared/rpc-contract.js'
-import { CLI_TOKEN_SUBPATH, isSafeCliHome } from './agy-paths.js'
 import { isRegionUnavailable } from './agy-usage.js'
 
 const CODE_ASSIST = 'https://daily-cloudcode-pa.googleapis.com/v1internal'
 const TIMEOUT_MS = 20_000
-const MAX_FILE_BYTES = 64 * 1024
 const errors = {
+  acpOwner: ['token-missing', 'Google не подтвердил владельца браузерного входа ACP этой карточки.'],
+  acpExpired: ['token-missing', 'Не удалось продлить браузерный вход ACP для квот. Вход чата не изменён.'],
   httpMissing: ['token-missing', 'В изолированном профиле нет действующего входа для чтения квот.'],
   httpExpired: ['token-missing', 'Срок действия входа истёк. После подключения к ACP обновите квоту.'],
   httpFailed: ['request-failed', 'Не удалось получить квоту Google Code Assist.'],
@@ -20,13 +17,6 @@ const errors = {
   regionUnavailable: ['region-unavailable', 'Google сообщил, что запрос квоты недоступен в текущем регионе.'],
 } as const
 type Failure = keyof typeof errors
-
-interface CodeAssistRequest {
-  accountsDir: string
-  home: string
-  signal: AbortSignal
-  fetchImpl: typeof fetch
-}
 
 // В ответах RPC нет данных из файла входа, текста HTTP-ошибки или заголовков транспорта.
 function failure(reason: Failure): QuotaSnapshot {
@@ -41,59 +31,6 @@ function failure(reason: Failure): QuotaSnapshot {
 
 function text(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined
-}
-
-// Используем только действующий access token выбранного CLI-профиля. Обновление входа — задача самого agy.
-function readAccess(accountsDir: string, home: string): { access: string } | { error: Failure } {
-  if (
-    !isContainedDir(accountsDir, home) ||
-    !isSafeCliHome(home) ||
-    isIsolationUnverified(home) ||
-    (basename(home) === NATIVE_CLI_SUBDIR && isIsolationUnverified(dirname(home)))
-  )
-    return { error: 'httpMissing' }
-  const path = join(home, ...CLI_TOKEN_SUBPATH)
-  const before = lstatSync(path, { throwIfNoEntry: false })
-  if (!before?.isFile() || before.nlink !== 1 || !before.size || before.size > MAX_FILE_BYTES)
-    return { error: 'httpMissing' }
-  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
-  try {
-    const stat = fstatSync(fd)
-    if (
-      !stat.isFile() ||
-      stat.nlink !== 1 ||
-      stat.dev !== before.dev ||
-      stat.ino !== before.ino ||
-      stat.size !== before.size
-    )
-      return { error: 'httpMissing' }
-    const bytes = Buffer.alloc(stat.size)
-    if (readSync(fd, bytes) !== stat.size || !isContainedDir(accountsDir, home) || !isSafeCliHome(home))
-      return { error: 'httpMissing' }
-    const current = lstatSync(path, { throwIfNoEntry: false })
-    if (
-      !current?.isFile() ||
-      current.ino !== stat.ino ||
-      current.dev !== stat.dev ||
-      current.ctimeMs !== stat.ctimeMs ||
-      current.size !== stat.size
-    )
-      return { error: 'httpMissing' }
-    const data: unknown = JSON.parse(bytes.toString('utf8'))
-    if (!isRecord(data)) return { error: 'httpMissing' }
-    const token = asRecord(data.token) ?? data
-    const access = text(token.access_token) ?? text(token.token) ?? text(data.access_token)
-    if (!access || /\s/.test(access)) return { error: 'httpMissing' }
-    const expiry = token.expiry ?? token.expiry_date ?? data.expiry ?? data.expiry_date
-    if (expiry !== undefined) {
-      const expiresAt =
-        typeof expiry === 'number' ? expiry : typeof expiry === 'string' ? Date.parse(expiry) : Number.NaN
-      if (!Number.isFinite(expiresAt) || expiresAt <= Date.now() + TIMEOUT_MS) return { error: 'httpExpired' }
-    }
-    return { access }
-  } finally {
-    closeSync(fd)
-  }
 }
 
 // Поля API Code Assist отличаются от snake_case команды usage. Неизвестный остаток не равен нулю.
@@ -136,35 +73,43 @@ function parseGroup(group: Record<string, unknown>): QuotaGroup {
   }
 }
 
-// Два фиксированных адреса прежнего канала DevOS. Не следуем за перенаправлениями и не повторяем отказы через CLI.
-export async function fetchCodeAssistQuota({
-  accountsDir,
-  home,
-  signal,
-  fetchImpl,
-}: CodeAssistRequest): Promise<QuotaSnapshot> {
-  if (signal.aborted) return failure('httpFailed')
-  let credential: ReturnType<typeof readAccess>
+// Одна попытка продления браузерного входа при 401. Не повторяем запросы при отказе по региону или через CLI.
+export async function fetchCodeAssistQuota(request: QuotaAccessRequest): Promise<QuotaSnapshot> {
+  const signal = AbortSignal.any([request.signal, AbortSignal.timeout(TIMEOUT_MS)])
   try {
-    credential = readAccess(accountsDir, home)
+    signal.throwIfAborted()
+    const credential = await quotaAccess({ ...request, signal })
+    if (typeof credential === 'string') return failure(credential)
+    const result = await queryQuota(credential, request.fetchImpl, signal)
+    if (result !== 'httpExpired' || !credential.renew) return typeof result === 'string' ? failure(result) : result
+    const renewed = await credential.renew()
+    if (typeof renewed === 'string') return failure(renewed)
+    const retry = await queryQuota(renewed, request.fetchImpl, signal)
+    return typeof retry === 'string' ? failure(retry) : retry
   } catch {
-    return failure('httpMissing')
+    return failure('httpFailed')
   }
-  if ('error' in credential) return failure(credential.error)
-  const access = credential.access
-  const limit = AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)])
+}
+
+// Получаем проект и его квоты под одним входом. После продления не используем прежний идентификатор проекта.
+async function queryQuota(
+  credential: QuotaCredential,
+  fetchImpl: typeof fetch,
+  signal: AbortSignal,
+): Promise<QuotaSnapshot | Failure> {
   const post = async (
     method: 'loadCodeAssist' | 'retrieveUserQuotaSummary',
     payload: Record<string, unknown>,
   ): Promise<Record<string, unknown> | Failure> => {
-    limit.throwIfAborted()
+    signal.throwIfAborted()
+    if (!credential.current()) return 'httpMissing'
     const response = await fetchImpl(`${CODE_ASSIST}:${method}`, {
       method: 'POST',
       redirect: 'error',
-      signal: limit,
+      signal,
       headers: {
         'User-Agent': `dsh-antigravity-acp-ru/${AGY_CLIENT_INFO.version}`,
-        Authorization: `Bearer ${access}`,
+        Authorization: `Bearer ${credential.access}`,
         'Content-Type': 'application/json',
         Accept: 'application/json',
         'Accept-Encoding': 'gzip',
@@ -186,27 +131,24 @@ export async function fetchCodeAssistQuota({
     const data: unknown = await response.json().catch(() => undefined)
     return isRecord(data) && !data.error ? data : 'httpInvalid'
   }
+  const project = await post('loadCodeAssist', { metadata: { ideType: 'ANTIGRAVITY' } })
+  if (typeof project === 'string') return project
+  const projectId = text(project.cloudaicompanionProject)
+  if (!projectId) return 'httpInvalid'
+  const summary = await post('retrieveUserQuotaSummary', { project: projectId })
+  if (typeof summary === 'string') return summary
+  signal.throwIfAborted()
+  if (!credential.current()) return 'httpMissing'
+  if (!Array.isArray(summary.groups) || !summary.groups.every(isRecord)) return 'httpInvalid'
+  const plan = text(asRecord(project.paidTier)?.name) ?? text(asRecord(project.currentTier)?.name)
   try {
-    const project = await post('loadCodeAssist', { metadata: { ideType: 'ANTIGRAVITY' } })
-    if (typeof project === 'string') return failure(project)
-    const projectId = text(project.cloudaicompanionProject)
-    if (!projectId) return failure('httpInvalid')
-    const summary = await post('retrieveUserQuotaSummary', { project: projectId })
-    if (typeof summary === 'string') return failure(summary)
-    if (limit.aborted) return failure('httpFailed')
-    if (!Array.isArray(summary.groups) || !summary.groups.every(isRecord)) return failure('httpInvalid')
-    const plan = text(asRecord(project.paidTier)?.name) ?? text(asRecord(project.currentTier)?.name)
-    try {
-      return {
-        status: 'ok',
-        groups: summary.groups.map(parseGroup),
-        updatedAt: new Date().toISOString(),
-        ...(plan ? { plan } : {}),
-      }
-    } catch {
-      return failure('httpInvalid')
+    return {
+      status: 'ok',
+      groups: summary.groups.map(parseGroup),
+      updatedAt: new Date().toISOString(),
+      ...(plan ? { plan } : {}),
     }
   } catch {
-    return failure('httpFailed')
+    return 'httpInvalid'
   }
 }

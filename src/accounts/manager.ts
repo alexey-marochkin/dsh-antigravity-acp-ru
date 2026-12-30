@@ -252,6 +252,7 @@ export class AccountsManager {
       ...(found.autoSyncHostConfig !== undefined ? { autoSyncHostConfig: found.autoSyncHostConfig } : {}),
       home,
       dir: home,
+      quotaProfile: { root: found.dir, email: found.email },
       revision: this.revisions.get(found.id) ?? 0,
     }
   }

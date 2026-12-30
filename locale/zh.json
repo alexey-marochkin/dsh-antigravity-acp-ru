@@ -401,6 +401,8 @@
     "rpc.quota.cliMissing": "未找到官方 agy CLI：请先安装 agy CLI 或在「连接与高级」中配置 agyCliPath",
     "rpc.quota.accountMissing": "尚未登录 Antigravity 账号：请前往设置 → 账号页添加并登录账号",
     "rpc.quota.regionUnavailable": "Google 限制了你所在地区的额度查询。此提示仅针对额度查询。",
+    "rpc.quota.acpOwner": "Google 无法确认 ACP 浏览器登录的账号与此账号一致。",
+    "rpc.quota.acpExpired": "无法续期用于查询额度的 ACP 浏览器登录。对话登录未更改。",
     "rpc.quota.httpExpired": "额度查询授权已过期。请在连接 ACP 后刷新额度。如果仍然报错，请重新登录。",
     "rpc.quota.httpFailed": "无法从 Google Code Assist 获取额度信息。",
     "rpc.quota.httpInvalid": "无法识别 Google Code Assist 返回的额度数据。",

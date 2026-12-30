@@ -27,6 +27,7 @@ import {
   normalizeQuotaPillPlacement,
   normalizeQuotaPillStyle,
   type QuotaSnapshot,
+  quotaAccessLost,
 } from '../shared/rpc-contract.js'
 import { resolveLocalizedMessage, type TranslateFn } from './i18n.js'
 import {
@@ -57,12 +58,7 @@ export function mergeQuotaUpdate(prev: QuotaSnapshot | null, next: QuotaSnapshot
     }
     return next
   }
-  if (
-    next.status === 'error' &&
-    (next.error?.code === 'account-missing' || next.error?.code === 'gateway-unsupported')
-  ) {
-    return next
-  }
+  if (quotaAccessLost(next)) return next
   if (prev && prev.groups.length > 0) {
     return {
       ...prev,
@@ -160,7 +156,13 @@ export function useQuotaSnapshot({ api, accountId, enabled, pollIntervalMs }: Us
     let alive = true
     setData(readCached())
     const update = (next: QuotaSnapshot) => {
-      if (alive) setData((prev) => mergeQuotaUpdate(prev, next))
+      if (!alive) return
+      // Ответ уже начатого RPC может прийти позже уведомления об отзыве доступа.
+      if (quotaAccessLost(next)) {
+        seqRef.current += 1
+        setLocalRefreshing(false)
+      }
+      setData((prev) => mergeQuotaUpdate(prev, next))
     }
     const offQuota = accountId ? api.subscribeAccountQuota(accountId, update) : api.subscribeCurrentQuota(update)
     const offReset = subscribeQuotaReset(api, () => {

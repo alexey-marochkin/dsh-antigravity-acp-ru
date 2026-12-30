@@ -47,7 +47,9 @@ async function setup(withCache = true) {
   put(join(accountsDir, 'accounts.json'), {
     version: 1,
     activeAccountId: accountId,
-    accounts: [{ id: accountId, dir: root, alias: 'Тест', createdAt: 1, lastUsedAt: 2 }],
+    accounts: [
+      { id: accountId, dir: root, email: 'owner@example.invalid', alias: 'Тест', createdAt: 1, lastUsedAt: 2 },
+    ],
   })
   put(join(native, ...CLI_TOKEN_SUBPATH), { token: { access_token: 'local-fixture', expiry: '2036-01-01T00:00:00Z' } })
   if (withCache) put(legacy, { format: 4, accountId: oldKey, acpVersion: '1.5.2', models: oldModels })
@@ -100,7 +102,7 @@ async function setup(withCache = true) {
     updateVolatile(config.modelQuotaMode, next.modelQuotaMode)
     ctx.emit('loader/volatile-update', [['modelQuotaMode']])
   }
-  return { adapter, rpc, run, prompt, open, close, spawn, switchMode, fetchImpl, cache, legacy, native }
+  return { adapter, rpc, run, prompt, open, close, spawn, switchMode, fetchImpl, cache, legacy, native, root, put }
 }
 
 afterEach(async () => {
@@ -140,6 +142,67 @@ it('после перехода с 1.2.13 видит модели до сете�
   expect((await t.rpc.listAccounts()).activeAccountId).toBe(accountId)
   expect(readFileSync(t.legacy)).toEqual(initial)
   expect(existsSync(join(t.cache, 'sessions.d'))).toBe(false)
+})
+
+it('ACP → CLI → ACP: плашка и карточка используют браузерный вход 1.2.13, а CLI — свой HOME', async () => {
+  const t = await setup()
+  const browser = join(t.root, '.gemini', 'antigravity-acp', 'acp_token.json')
+  const native = join(t.native, ...CLI_TOKEN_SUBPATH)
+  t.put(browser, {
+    client_id: 'browser-client',
+    client_secret: 'browser-secret',
+    refresh_token: 'browser-renew',
+    token_uri: 'https://oauth2.googleapis.com/token',
+  })
+  t.put(join(t.root, ...CLI_TOKEN_SUBPATH), { token: { access_token: 'legacy-cli' } })
+  const initial = [browser, native].map((file) => readFileSync(file, 'utf8'))
+  const calls: string[] = []
+  t.fetchImpl.mockImplementation(async (url, init) => {
+    calls.push(String(url))
+    if (url === 'https://oauth2.googleapis.com/token') {
+      const body = new URLSearchParams(String(init?.body))
+      if (body.get('refresh_token') !== 'browser-renew' || body.get('client_id') !== 'browser-client') {
+        return new Response(null, { status: 400 })
+      }
+      return Response.json({ access_token: 'browser-access', expires_in: 3600 })
+    }
+    const browserAuth = new Headers(init?.headers).get('authorization') === 'Bearer browser-access'
+    if (url === 'https://www.googleapis.com/oauth2/v1/userinfo') {
+      return Response.json({
+        email: browserAuth ? 'Owner@example.invalid' : 'other@example.invalid',
+        verified_email: true,
+      })
+    }
+    if (String(url).endsWith(':loadCodeAssist')) return Response.json({ cloudaicompanionProject: 'test' })
+    return Response.json({
+      groups: [{ displayName: browserAuth ? 'Gemini' : 'Claude', buckets: [{ window: '5h', remainingFraction: 0.6 }] }],
+    })
+  })
+  const stream = t.rpc.watchEvents()
+  const pending = stream.next()
+  try {
+    expect(await t.rpc.readQuota({ mode: 'swr' })).toMatchObject({ status: 'loading' })
+    const { value } = await pending
+    expect(value).toMatchObject({
+      kind: 'quota-updated',
+      accountId,
+      snapshot: { status: 'ok', groups: [{ name: 'Gemini', buckets: [{ window: '5h', remainingPct: 60 }] }] },
+    })
+    expect(JSON.stringify(value)).not.toMatch(/browser-|local-fixture|legacy-cli|@example/)
+  } finally {
+    await stream.return()
+  }
+  const before = calls.length
+  t.switchMode('cli')
+  expect((await t.rpc.readQuota()).groups[0]?.name).toBe('CLI')
+  expect(t.run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ homeDir: t.native }))
+  expect(calls).toHaveLength(before)
+  t.switchMode('acp')
+  expect((await t.rpc.readQuota({ accountId })).groups[0]?.name).toBe('Gemini')
+  expect(t.run).toHaveBeenCalledTimes(1)
+  expect(t.open).not.toHaveBeenCalled()
+  expect(t.spawn).not.toHaveBeenCalled()
+  expect([browser, native].map((file) => readFileSync(file, 'utf8'))).toEqual(initial)
 })
 
 it('выбор CLI между ходами не меняет сессию ACP и не отправляет историю заново', async () => {

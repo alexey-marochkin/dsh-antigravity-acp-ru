@@ -401,6 +401,8 @@
     "rpc.quota.cliMissing": "Official agy CLI not found: install agy CLI or set agyCliPath under Connection & Advanced.",
     "rpc.quota.accountMissing": "No Antigravity account signed in. Go to Settings → Accounts to sign in.",
     "rpc.quota.regionUnavailable": "Google restricts quota requests in your region. This message applies only to the quota check.",
+    "rpc.quota.acpOwner": "Google could not verify that this account owns the ACP browser sign-in.",
+    "rpc.quota.acpExpired": "Could not renew the ACP browser sign-in for quotas. Your chat sign-in has not changed.",
     "rpc.quota.httpExpired": "Access to quota information has expired. Refresh the quota after connecting to ACP. If the error persists, sign in again.",
     "rpc.quota.httpFailed": "Could not retrieve quota information from Google Code Assist.",
     "rpc.quota.httpInvalid": "Google Code Assist returned an unrecognized quota response.",

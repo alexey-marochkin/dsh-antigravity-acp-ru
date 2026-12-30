@@ -1,6 +1,6 @@
 {
   "name": "@devos-dsh/dsh-antigravity-acp-ru",
-  "version": "3.0.3-devos.5",
+  "version": "3.0.3-devos.6",
   "description": "Antigravity ACP для DeepSeek Harness: изолированные аккаунты, квоты и восстановление сессий. Русская редакция DevOS.",
   "displayName": "Antigravity ACP",
   "keywords": [

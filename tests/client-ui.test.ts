@@ -239,6 +239,8 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
         'rpc.models.refreshFailed',
         'rpc.models.regionUnavailable',
         'rpc.quota.regionUnavailable',
+        'rpc.quota.acpOwner',
+        'rpc.quota.acpExpired',
         'rpc.quota.httpExpired',
         'rpc.quota.httpFailed',
         'rpc.quota.httpInvalid',
@@ -609,6 +611,64 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
     expect(mergeQuotaUpdate(old, next)).toEqual(next)
     expect(mergeQuotaUpdate(old, { ...next, status: 'error' }).groups).toHaveLength(0)
     expect(mergeQuotaUpdate(old, { ...next, accountId: 'old', status: 'error' }).groups).toEqual(old.groups)
+  })
+
+  it('не возвращает старые проценты при отказе в доступе к квотам ACP', async () => {
+    const old = makeQuota({ accountId: 'acc-1' })
+    const denied = makeQuota({
+      accountId: 'acc-1',
+      status: 'error',
+      groups: [],
+      error: { code: 'token-missing', messageKey: 'rpc.quota.acpOwner', message: 'Отказ' },
+    })
+    const api = clientForHost({ readQuota: vi.fn().mockResolvedValueOnce(old).mockResolvedValue(denied) })
+    expect(mergeQuotaUpdate(old, denied)).toEqual(denied)
+    await api.readCurrentQuota()
+    expect(api.getCachedAccountQuota('acc-1')?.groups).toEqual(old.groups)
+    await api.readAccountQuota('acc-1', true)
+    expect(api.getCachedCurrentQuota()).toBeNull()
+    expect(api.getCachedAccountQuota('acc-1')).toBeNull()
+  })
+
+  it('плашка не принимает запоздалый результат чтения после отзыва браузерного входа', async () => {
+    const pending = Promise.withResolvers<QuotaSnapshot>()
+    const revoke = Promise.withResolvers<void>()
+    const readQuota = vi.fn(() => pending.promise)
+    const api = clientForHost({
+      readQuota,
+      listAccounts: async () => makeAccounts(),
+      async *watchEvents(signal: AbortSignal) {
+        await revoke.promise
+        yield {
+          kind: 'quota-updated',
+          accountId: 'acc-1',
+          timestamp: Date.now(),
+          snapshot: makeQuota({
+            accountId: 'acc-1',
+            status: 'error',
+            groups: [],
+            error: { code: 'token-missing', messageKey: 'rpc.quota.acpExpired', message: 'Отказ' },
+          }),
+        }
+        await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }))
+      },
+    })
+    const store = createModelStore({ provider: PROVIDER_ID, model: 'gemini-4-neon' })
+    const { remote } = createFakeSettingsRemote({ quotaPillPlacement: 'composer-dock' })
+    const stop = api.startEventStream()
+    const mounted = await mountInDom(React.createElement(AgYQuotaPill, { store, api, remote }))
+    try {
+      expect(readQuota).toHaveBeenCalledOnce()
+      await React.act(async () => revoke.resolve())
+      expect(mounted.container.textContent).toContain(tRu('quota.readFailed'))
+      await React.act(async () => pending.resolve(makeQuota({ accountId: 'acc-1' })))
+      expect(mounted.container.textContent).toContain(tRu('quota.readFailed'))
+      expect(mounted.container.textContent).not.toContain('86%')
+      expect(api.getCachedCurrentQuota()).toBeNull()
+    } finally {
+      stop()
+      await mounted.unmount()
+    }
   })
 
   it('сохраняет независимые настройки плашки и автопереключения, откатывает неудачную запись', async () => {
@@ -1602,6 +1662,23 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       await mounted.flush(20)
       expect(mounted.container.textContent).toContain('74%')
       expect(mounted.container.textContent).not.toContain('读取失败')
+
+      // Отзыв доступа, в отличие от временного HTTP 502, должен убрать проценты и из плашки, и из кэша.
+      pushEvent({
+        kind: 'quota-updated',
+        accountId: 'acc-1',
+        timestamp: Date.now(),
+        snapshot: makeQuota({
+          accountId: 'acc-1',
+          status: 'error',
+          groups: [],
+          error: { code: 'token-missing', messageKey: 'rpc.quota.acpExpired', message: 'Отказ' },
+        }),
+      })
+      await mounted.flush(40)
+      expect(mounted.container.textContent).not.toContain('74%')
+      expect(api.getCachedCurrentQuota()).toBeNull()
+      expect(api.getCachedAccountQuota('acc-1')).toBeNull()
     } finally {
       stopStream()
       await mounted.unmount()

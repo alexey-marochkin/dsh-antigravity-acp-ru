@@ -296,7 +296,8 @@ export function apply(ctx: Context, rawConfig: AntigravityPluginConfig = {}): vo
     accounts,
     cacheDir,
     modelQuotaMode,
-    loadHttpQuota: (home, signal) => fetchCodeAssistQuota({ accountsDir, home, signal, fetchImpl: pluginFetch }),
+    loadHttpQuota: (home, signal, profile) =>
+      fetchCodeAssistQuota({ accountsDir, home, profile, signal, fetchImpl: pluginFetch }),
     bindModelQuotaMode: (change) => {
       updateQuotaMode = change
       change(modelQuotaMode)

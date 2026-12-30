@@ -46,6 +46,198 @@ describe('Квоты Code Assist для профиля ACP', () => {
     return fetchCodeAssistQuota({ accountsDir, home: profile, signal, fetchImpl })
   }
 
+  // В 1.x автоматический возврат и ручная вставка ссылки сохраняли одинаковый документ ACP.
+  function browserProfile(extra = {}) {
+    const root = dirname(home)
+    const path = join(root, '.gemini', 'antigravity-acp', 'acp_token.json')
+    const guard = join(root, '.dsh-auth-state.json')
+    const data = {
+      token_uri: 'https://oauth2.googleapis.com/token',
+      client_id: 'saved-client',
+      client_secret: 'saved-secret',
+      refresh_token: 'saved-refresh',
+      ...extra,
+    }
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, JSON.stringify(data))
+    const profile = { root, email: 'owner@example.invalid' }
+    const read = (fetchImpl: typeof fetch, signal = new AbortController().signal) =>
+      fetchCodeAssistQuota({ accountsDir, home, profile, signal, fetchImpl })
+    return { path, guard, data, profile, read }
+  }
+
+  const owner = { email: 'Owner@example.invalid', verified_email: true }
+  const userInfo = 'https://www.googleapis.com/oauth2/v1/userinfo'
+
+  it('без документа ACP проверяет старый вход в корне карточки раньше отдельного HOME чата', async () => {
+    const root = dirname(home)
+    const legacy = join(root, ...CLI_TOKEN_SUBPATH)
+    mkdirSync(dirname(legacy), { recursive: true })
+    const record = { token: { access_token: 'legacy-access', refresh_token: 'never-refresh' } }
+    writeFileSync(legacy, JSON.stringify(record))
+    const send = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(owner))
+      .mockResolvedValueOnce(Response.json(project))
+      .mockResolvedValueOnce(Response.json(summary))
+    const request = {
+      accountsDir,
+      home,
+      profile: { root, email: owner.email },
+      signal: new AbortController().signal,
+      fetchImpl: send,
+    }
+    expect((await fetchCodeAssistQuota(request)).status).toBe('ok')
+    expect(send.mock.calls.map(([url]) => url)).toEqual([
+      userInfo,
+      `${rootUrl}loadCodeAssist`,
+      `${rootUrl}retrieveUserQuotaSummary`,
+    ])
+    for (const [, init] of send.mock.calls) {
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer legacy-access')
+      expect(JSON.stringify(init)).not.toMatch(/never-refresh|fixture-access/)
+    }
+    expect(JSON.parse(readFileSync(legacy, 'utf8'))).toEqual(record)
+    writeFileSync(legacy, JSON.stringify({ token: { ...record.token, expiry: '2000-01-01' } }))
+    expect((await fetchCodeAssistQuota(request)).error?.code).toBe('token-missing')
+    expect(send).toHaveBeenCalledTimes(3)
+  })
+
+  it('не использует старый файл CLI вместо повреждённого документа ACP', async () => {
+    const { read, path, profile } = browserProfile()
+    const legacy = join(profile.root, ...CLI_TOKEN_SUBPATH)
+    mkdirSync(dirname(legacy), { recursive: true })
+    writeFileSync(legacy, JSON.stringify(base))
+    writeFileSync(path, '{')
+    const send = vi.fn<typeof fetch>()
+    expect((await read(send)).error?.code).toBe('token-missing')
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it('продлевает вход его клиентом, сверяет владельца и записывает только ротацию ACP', async () => {
+    const { read, path, data } = browserProfile({ project_id: 'keep', expiry: '2000-01-01', token: 'expired' })
+    const send = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ access_token: 'renewed', refresh_token: 'rotated' }))
+      .mockResolvedValueOnce(Response.json(owner))
+      .mockResolvedValueOnce(Response.json(project))
+      .mockResolvedValueOnce(Response.json(summary))
+    const result = await read(send)
+    expect(result.status).toBe('ok')
+    expect(send.mock.calls.map(([url]) => url)).toEqual([
+      data.token_uri,
+      userInfo,
+      `${rootUrl}loadCodeAssist`,
+      `${rootUrl}retrieveUserQuotaSummary`,
+    ])
+    expect(send.mock.calls.every(([, init]) => init?.redirect === 'error')).toBe(true)
+    expect(Object.fromEntries(new URLSearchParams(String(send.mock.calls[0]?.[1]?.body)))).toEqual({
+      client_id: data.client_id,
+      client_secret: data.client_secret,
+      refresh_token: data.refresh_token,
+      grant_type: 'refresh_token',
+    })
+    for (const [, init] of send.mock.calls.slice(1)) {
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer renewed')
+      expect(JSON.stringify(init)).not.toMatch(/saved-|rotated|never-send/)
+    }
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ ...data, refresh_token: 'rotated' })
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(base)
+    expect(JSON.stringify(result)).not.toMatch(/saved-|renewed|rotated|@example/)
+  })
+
+  it.each([
+    { ...owner, verified_email: false },
+    { ...owner, email: 'other@example.invalid' },
+  ])('не использует вход с неподтверждённым владельцем и не переключается на CLI: %o', async (identity) => {
+    const { read, path, data } = browserProfile()
+    const send = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ access_token: 'renewed', refresh_token: 'rotated' }))
+      .mockResolvedValueOnce(Response.json(identity))
+    expect(await read(send)).toMatchObject({ groups: [], error: { messageKey: 'rpc.quota.acpOwner' } })
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual(data)
+  })
+
+  it.each([undefined, 'first'])(
+    'останавливает повторы invalid_grant только для прежнего входа (%s)',
+    async (generation) => {
+      const { read, guard } = browserProfile()
+      if (generation) writeFileSync(guard, JSON.stringify({ generation, blocked: false }))
+      const send = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json({ error: 'invalid_grant', error_description: 'private' }, { status: 400 }))
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const failure = await read(send)
+        expect(failure.error?.messageKey).toBe('rpc.quota.acpExpired')
+        expect(JSON.stringify(failure)).not.toMatch(/private|saved-/)
+      }
+      expect(send).toHaveBeenCalledOnce()
+      expect(JSON.parse(readFileSync(guard, 'utf8'))).toEqual({ generation: generation ?? 'legacy', blocked: true })
+      writeFileSync(guard, JSON.stringify({ generation: 'new', blocked: false }))
+      send
+        .mockResolvedValueOnce(Response.json({ access_token: 'updated' }))
+        .mockResolvedValueOnce(Response.json(owner))
+        .mockResolvedValueOnce(Response.json(project))
+        .mockResolvedValueOnce(Response.json(summary))
+      expect((await read(send)).status).toBe('ok')
+    },
+  )
+
+  it.each(['abort', 'relogin', 'temporary'])('не блокирует вход при отмене, его замене или сбое: %s', async (mode) => {
+    const { read, guard } = browserProfile()
+    const ac = new AbortController()
+    const state = { generation: 'before', blocked: false }
+    writeFileSync(guard, JSON.stringify(state))
+    const send = vi.fn<typeof fetch>(async () => {
+      if (mode === 'abort') ac.abort()
+      if (mode === 'relogin') {
+        state.generation = 'after'
+        writeFileSync(guard, JSON.stringify(state))
+      }
+      return Response.json({ error: 'invalid_grant' }, { status: mode === 'temporary' ? 503 : 400 })
+    })
+    expect((await read(send, ac.signal)).status).toBe('error')
+    expect(send).toHaveBeenCalledOnce()
+    expect(JSON.parse(readFileSync(guard, 'utf8'))).toEqual(state)
+  })
+
+  it('после 401 получает проект заново, но не повторяет продление бесконечно', async () => {
+    const { read, data } = browserProfile({ token: 'existing', expiry: '2036-01-01' })
+    const send = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(owner))
+      .mockResolvedValueOnce(Response.json(project))
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(Response.json({ access_token: 'second' }))
+      .mockResolvedValueOnce(Response.json(owner))
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+    expect((await read(send)).status).toBe('error')
+    expect(send.mock.calls.map(([url]) => url)).toEqual([
+      userInfo,
+      `${rootUrl}loadCodeAssist`,
+      `${rootUrl}retrieveUserQuotaSummary`,
+      data.token_uri,
+      userInfo,
+      `${rootUrl}loadCodeAssist`,
+    ])
+  })
+
+  it('не обращается в сеть при подмене URI, ссылке на файл или несовпадении каталога', async () => {
+    const { read, path, data, profile } = browserProfile({ token_uri: 'https://other.invalid/token' })
+    const send = vi.fn<typeof fetch>()
+    expect((await read(send)).status).toBe('error')
+    writeFileSync(path, JSON.stringify({ ...data, token_uri: 'https://oauth2.googleapis.com/token' }))
+    const root = profile.root
+    profile.root = join(accountsDir, 'another')
+    expect((await read(send)).status).toBe('error')
+    profile.root = root
+    linkSync(path, join(scratch, 'linked-acp'))
+    expect((await read(send)).status).toBe('error')
+    expect(send).not.toHaveBeenCalled()
+  })
+
   it.each([base, { access_token: 'fixture-access', expiry_date: Date.parse('2036-01-01') }])(
     'два запроса HTTP и ни одного обновления файла входа',
     async (data) => {
