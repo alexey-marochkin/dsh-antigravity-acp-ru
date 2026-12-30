@@ -552,8 +552,8 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       const inline = pills()[0]!
       expect(inline.closest('[data-placement]')?.getAttribute('data-placement')).toBe('composer-dock')
       expect(inline.querySelectorAll('svg.antigravity-usage-ring')).toHaveLength(2)
-      expect(inline.textContent).toContain('a@example')
-      expect(inline.textContent).not.toContain('a@example.com')
+      expect(inline.textContent).not.toContain('a@example')
+      expect(inline.textContent).not.toContain('Gemini')
       expect(inline.getAttribute('aria-label')).toContain('a@example.com')
       expect(inline.getAttribute('aria-label')).toContain('Неделя 23%')
       expect(readQuota).toHaveBeenCalledTimes(1)
@@ -563,7 +563,8 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
         activeId = 'acc-2'
         change.resolve()
       })
-      expect(inline.textContent).toContain('Backup')
+      expect(inline.textContent).not.toContain('Backup')
+      expect(inline.textContent).not.toContain('Gemini')
       expect(inline.getAttribute('aria-label')).toContain('Backup (a@work.example)')
       expect(inline.getAttribute('aria-label')).not.toContain('a@example.com')
       expect(inline.textContent).toContain('77%')
@@ -571,6 +572,7 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       const dialog = mounted.container.querySelector('#host-portal [role="dialog"]')
       expect(dialog?.textContent).toContain('Аккаунт')
       expect(dialog?.textContent).toContain('Backup (a@work.example)')
+      expect(dialog?.textContent).toContain('Gemini')
       const refresh = dialog?.querySelector('button[aria-label="Обновить"]')
       expect(refresh?.getAttribute('title')).toBe('Обновить')
       expect(refresh?.querySelector('svg[aria-hidden="true"]')).not.toBeNull()
@@ -582,6 +584,8 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       expect(compact.querySelector('.dp2-quota-pill-bars, .antigravity-usage-ring')).toBeNull()
       expect(compact.textContent).toContain('77%')
       expect(compact.textContent).not.toContain('86%')
+      expect(compact.textContent).not.toContain('Backup')
+      expect(compact.textContent).not.toContain('Gemini')
       expect(readQuota).toHaveBeenCalledTimes(reads)
 
       await React.act(async () => settings.setValue({}))
@@ -591,6 +595,15 @@ describe('Web Client UI (happy-dom + dsh-provider-ui)', () => {
       expect(bars.querySelectorAll('.dp2-quota-mini-bar')).toHaveLength(2)
       expect(bars.textContent).toContain('86%')
       expect(bars.textContent).toContain('77%')
+      expect(bars.textContent).not.toContain('Backup')
+      expect(bars.textContent).not.toContain('Gemini')
+      const pillStyle = [...mounted.container.querySelectorAll('style')]
+        .map((el) => el.textContent ?? '')
+        .find((txt) => txt.includes('.antigravity-usage-pill'))
+      expect(pillStyle).toContain('grid-template-columns: minmax(0, 1fr)')
+      expect(pillStyle).toContain('justify-content: stretch')
+      expect(pillStyle).toContain('[data-tone="error"]')
+      expect(pillStyle).toContain('[data-tone="warn"]')
       await React.act(async () => settings.setValue({ showComposerQuota: false }))
       expect(pills()).toHaveLength(0)
       const lastReads = readQuota.mock.calls.length

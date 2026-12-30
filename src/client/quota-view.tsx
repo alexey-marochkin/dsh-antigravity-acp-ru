@@ -98,33 +98,20 @@ export function windowLabel(bucket: QuotaBucket, t: TranslateFn = DEFAULT_T, sho
   return bucket.name || t('quota.windowDefault')
 }
 
-/** Не теряем общее семейство, если несколько моделей расходуют одну квоту. */
-function shortGroupName(name: string): string {
-  if (/claude.*gpt|gpt.*claude/i.test(name)) return 'Claude/GPT'
-  if (/gemini/i.test(name)) return 'Gemini'
-  if (/claude/i.test(name)) return 'Claude'
-  if (/gpt/i.test(name)) return 'GPT'
-  return name
-}
-
 /** Исторические нумерованные имена переводим только для отображения, не меняя запись на хосте. */
 export function displayAccountAlias(alias: string, t: TranslateFn) {
   const number = GENERATED_ALIAS.exec(alias)?.[1]
   return number ? t('accounts.numbered', { number }) : alias
 }
 
-/** В подсказке показываем полный адрес, на самой плашке предпочитаем пользовательское имя. */
-function accountLabels(account: ActiveAccountSummary | undefined, t: TranslateFn) {
+/** Полное имя активного аккаунта для всплывающей подсказки и поповера по нажатию на плашку. */
+function formatFullAccountLabel(account: ActiveAccountSummary | undefined, t: TranslateFn): string | undefined {
   if (!account) return undefined
-  const { email, duplicateEmailLocalPart } = account
+  const { email } = account
   const alias = account.alias.trim()
   const name = displayAccountAlias(alias, t)
   const custom = name && name.toLowerCase() !== email?.toLowerCase()
-  const full = custom && email ? `${name} (${email})` : email || name || account.id
-  if (custom && !GENERATED_ALIAS.test(alias)) return { full, short: name }
-  const [local, domain] = (email || name).split('@')
-  const short = duplicateEmailLocalPart && domain ? `${local}@${domain.split('.')[0]}` : local
-  return { full, short: short || full }
+  return custom && email ? `${name} (${email})` : email || name || account.id
 }
 
 /** Кольцо отражает только известный процент; штуки и недоступные окна обозначаются текстом. */
@@ -411,24 +398,91 @@ export function AgYQuotaPill({
 }
 
 const PILL_CSS = `
-  .antigravity-usage-pill { min-width: 40px; min-height: 40px; max-width: min(26rem, 50vw); }
+  .antigravity-usage-pill {
+    min-height: 26px;
+    height: auto;
+    max-width: min(24rem, 50vw);
+    padding: 1px 9px;
+    gap: 6px;
+    color: var(--dsw-alias-label-primary, var(--dpui-text));
+  }
+  .antigravity-usage-pill[data-compact="true"] { padding: 1px 7px; gap: 5px; }
   .antigravity-usage-pill:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
   .antigravity-usage-pill .dp2-quota-pill-label { min-width: 0; overflow: hidden; }
-  .antigravity-pill-name, .antigravity-pill-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .antigravity-pill-name { max-width: 16ch; flex-shrink: 2; }
-  .antigravity-usage-inline { border-color: transparent; padding-inline: 5px; }
+  .antigravity-pill-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+  .antigravity-usage-inline { border-color: transparent; background: transparent; padding-inline: 5px; }
+  .antigravity-usage-pill:not(.antigravity-usage-inline)[data-tone="warn"] {
+    border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warning-primary, #d99b28)) 55%, transparent);
+    background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warning-primary, #d99b28)) 12%, transparent);
+  }
+  .antigravity-usage-pill:not(.antigravity-usage-inline)[data-tone="warn"]:is(:hover:not(:disabled), [aria-expanded="true"]) {
+    border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warning-primary, #d99b28)) 75%, transparent);
+    background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warning-primary, #d99b28)) 18%, transparent);
+  }
+  .antigravity-usage-pill:not(.antigravity-usage-inline)[data-tone="error"] {
+    border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5534b) 58%, transparent);
+    background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5534b) 12%, transparent);
+  }
+  .antigravity-usage-pill:not(.antigravity-usage-inline)[data-tone="error"]:is(:hover:not(:disabled), [aria-expanded="true"]) {
+    border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5534b) 78%, transparent);
+    background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5534b) 18%, transparent);
+  }
   .antigravity-inline-window { display: inline-flex; align-items: center; gap: 3px; }
-  .antigravity-usage-percentages { display: grid; line-height: 11px; font-size: 11px; text-align: end; }
+  .antigravity-usage-percentages {
+    display: grid;
+    line-height: 11px;
+    font-size: 10.5px;
+    font-weight: 600;
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+  }
+  .antigravity-usage-pill .dp2-quota-pill-bars {
+    width: 30px;
+    flex: 0 0 30px;
+  }
   .antigravity-usage-pill:has(.antigravity-usage-percentages) .dp2-quota-pill-bars {
-    display: grid; grid-auto-rows: 11px; gap: 0; align-items: center;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-auto-rows: 11px;
+    justify-content: stretch;
+    justify-items: stretch;
+    gap: 0;
+    align-items: center;
+  }
+  .antigravity-usage-pill .dp2-quota-mini-bar {
+    display: block;
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--dsw-alias-label-primary, currentColor) 18%, transparent);
+    overflow: hidden;
+  }
+  .antigravity-usage-pill .dp2-quota-pill-bars[data-count="1"] .dp2-quota-mini-bar { height: 5px; }
+  .antigravity-usage-pill .dp2-quota-pill-bars[data-count="3"] .dp2-quota-mini-bar { height: 3.5px; }
+  .antigravity-usage-pill .dp2-quota-mini-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+  }
+  .antigravity-usage-pill .dp2-quota-mini-fill:not([style*="width: 0%"]):not([style*="width:0%"]) {
+    min-width: 2px;
+  }
+  .antigravity-usage-pill .dp2-quota-mini-bar[data-tone="ok"] .dp2-quota-mini-fill {
+    background: var(--dsw-alias-state-success-primary, #25b879);
+  }
+  .antigravity-usage-pill .dp2-quota-mini-bar[data-tone="warn"] .dp2-quota-mini-fill {
+    background: var(--dsw-alias-state-warn-primary, var(--dsw-alias-state-warning-primary, #d99b28));
+  }
+  .antigravity-usage-pill .dp2-quota-mini-bar[data-tone="error"] .dp2-quota-mini-fill {
+    background: var(--dsw-alias-state-error-primary, #e5534b);
   }
   .antigravity-usage-pill .antigravity-narrow-value { display: none; }
   @container (max-width: 620px) {
-    .antigravity-usage-pill :is(.antigravity-pill-name, .antigravity-inline-window) { display: none; }
+    .antigravity-usage-pill .antigravity-inline-window { display: none; }
     .antigravity-usage-pill .antigravity-narrow-value { display: inline; }
   }
   @media (max-width: 620px) {
-    .antigravity-usage-pill :is(.antigravity-pill-name, .antigravity-inline-window) { display: none; }
+    .antigravity-usage-pill .antigravity-inline-window { display: none; }
     .antigravity-usage-pill .antigravity-narrow-value { display: inline; }
   }
 `
@@ -456,7 +510,7 @@ function VisibleQuotaPill({
     enabled: !paused,
     pollIntervalMs: POLL_INTERVAL_MS,
   })
-  const account = accountLabels(useActiveAccount(api, paused, data?.accountId), t)
+  const accountFull = formatFullAccountLabel(useActiveAccount(api, paused, data?.accountId), t)
 
   const { matched, buckets, worst, failed, stale, unavailable, familyName, value, tone } = summarizeModelQuota(
     data,
@@ -469,7 +523,7 @@ function VisibleQuotaPill({
   const quotaLabel = failed
     ? `${familyName} ${t('quota.readFailed')}${errorText ? `${t('quota.separator')}${errorText}` : ''}`
     : `${familyName}${fallbackSuffix} ${value}${buckets.length ? ` · ${buckets.map((b) => `${windowLabel(b, t)} ${formatBucketValue(b, t)}`).join(' · ')}` : ''}`
-  const ariaLabel = [account?.full, quotaLabel, stale && t('ui.stale')].filter(Boolean).join(' · ')
+  const ariaLabel = [accountFull, quotaLabel, stale && t('ui.stale')].filter(Boolean).join(' · ')
   const windows = unavailable ? [] : buckets.slice(0, 5)
   const showRings = style === 'inline' && windows.length > 0 && !failed
   const showPercentages =
@@ -492,8 +546,6 @@ function VisibleQuotaPill({
 
   const label = (
     <>
-      {account ? <span className="antigravity-pill-name">{account.short}</span> : null}
-      <span className="antigravity-pill-name">{style === 'bars' ? familyName : shortGroupName(familyName)}</span>
       {showRings
         ? windows.map((bucket) => (
             <span key={`${bucket.window}:${bucket.name}`} className="antigravity-inline-window">
@@ -565,10 +617,10 @@ function VisibleQuotaPill({
             </>
           }
         >
-          {account ? (
+          {accountFull ? (
             <KeyValueRow
               label={t('quota.accountLabel')}
-              value={<span style={{ overflowWrap: 'anywhere' }}>{account.full}</span>}
+              value={<span style={{ overflowWrap: 'anywhere' }}>{accountFull}</span>}
             />
           ) : null}
           <QuotaDetails data={data} t={t} />
